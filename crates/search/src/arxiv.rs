@@ -87,38 +87,72 @@ pub struct ArxivQuery {
     pub broad: Option<String>,
 }
 
-impl ArxivQuery {
-    /// Build a query from free text: drop stop words, search quoted and
-    /// hyphenated words as phrases. `None` when nothing is left to search for.
-    pub fn from_text(text: &str) -> Option<Self> {
-        fn split(s: &str) -> Vec<&str> {
-            s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect()
+/// Blank out punctuation, but keep what is part of a word or number: the
+/// hyphen and slash between letters, the point in "3.5", the end of "C++".
+fn clean(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let at = |i: Option<usize>| i.and_then(|i| chars.get(i)).copied().unwrap_or(' ');
+    let symbol = |c: char| c == '+' || c == '#';
+    let keep = |i: usize| {
+        let (before, after) = (at(i.checked_sub(1)), at(Some(i + 1)));
+        match chars[i] {
+            '"' => true,
+            c if c.is_alphanumeric() => true,
+            '-' | '/' => {
+                (before.is_alphanumeric() || symbol(before)) && after.is_alphanumeric()
+            }
+            '.' => before.is_ascii_digit() && after.is_ascii_digit(),
+            c if symbol(c) => {
+                (before.is_alphanumeric() || before == c) && !after.is_alphanumeric()
+            }
+            _ => false,
         }
+    };
+    (0..chars.len()).map(|i| if keep(i) { chars[i] } else { ' ' }).collect()
+}
+
+impl ArxivQuery {
+    /// Build a query from free text: drop stop words, search quoted, hyphenated
+    /// and "A/B" words as phrases. `None` when nothing is left to search for.
+    pub fn from_text(text: &str) -> Option<Self> {
+        let text = clean(text);
         let mut terms: Vec<String> = Vec::new();
         let mut add = |words: Vec<&str>| {
-            let term = match words.as_slice() {
-                [] => return,
-                [word] => format!("all:{}", word.to_lowercase()),
-                phrase => format!("all:\"{}\"", phrase.join(" ").to_lowercase()),
+            let term = words.join(" ").to_lowercase();
+            if term.is_empty() {
+                return;
+            }
+            // A bare term may hold only letters and digits.
+            let term = if term.chars().all(char::is_alphanumeric) {
+                format!("all:{term}")
+            } else {
+                format!("all:\"{term}\"")
             };
             if !terms.contains(&term) {
                 terms.push(term);
             }
         };
+        let joined = |c: char| c == '-' || c == '/' || c.is_whitespace();
         // Every second piece sits between quotes. An unclosed quote is not one.
         let pieces: Vec<&str> = text.split('"').collect();
         for (i, piece) in pieces.iter().enumerate() {
             if i % 2 == 1 && i + 1 < pieces.len() {
-                add(split(piece));
+                add(piece.split(joined).filter(|w| !w.is_empty()).collect());
                 continue;
             }
-            for word in piece.split(|c: char| !c.is_alphanumeric() && c != '-') {
-                let parts = split(word);
-                let topic = |w: &&str| {
-                    w.chars().count() > 1 && !STOP_WORDS.contains(&w.to_lowercase().as_str())
-                };
-                if parts.len() > 1 || parts.iter().all(topic) {
-                    add(parts);
+            for token in piece.split_whitespace() {
+                // "A/B" is one term. "CRISPR/Cas9" is two.
+                let letters = token.split('/').all(|side| side.chars().count() == 1);
+                let sides: Vec<&str> =
+                    if letters { vec![token] } else { token.split('/').collect() };
+                for side in sides {
+                    let parts: Vec<&str> = side.split(joined).filter(|w| !w.is_empty()).collect();
+                    let topic = |w: &&str| {
+                        w.chars().count() > 1 && !STOP_WORDS.contains(&w.to_lowercase().as_str())
+                    };
+                    if parts.len() > 1 || parts.iter().all(topic) {
+                        add(parts);
+                    }
                 }
             }
         }
@@ -858,5 +892,24 @@ mod tests {
             crate::lit_gateway::RetryAdvice::Retry { .. }
         ));
         assert!(client.search_up_to("bees", 5).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn names_with_symbols_keep_them() {
+        let strict = |text| ArxivQuery::from_text(text).unwrap().strict;
+        assert_eq!(
+            strict("GPT-4 vs GPT-3.5 for code review"),
+            "all:\"gpt 4\" AND all:\"gpt 3.5\" AND all:code AND all:review"
+        );
+        assert_eq!(strict("C++ memory safety"), "all:\"c++\" AND all:memory AND all:safety");
+        assert_eq!(strict("C/C++ and C#"), "all:\"c++\" AND all:\"c#\"");
+        assert_eq!(strict("A/B testing"), "all:\"a b\" AND all:testing");
+        assert_eq!(
+            strict("CRISPR/Cas9 off-target effects"),
+            "all:crispr AND all:cas9 AND all:\"off target\" AND all:effects"
+        );
+        // Ordinary punctuation still goes.
+        assert_eq!(strict("sleep, memory. (Naps?) e.g. dreams -"), "all:sleep AND all:memory AND all:naps AND all:dreams");
+        assert_eq!(strict("\"chain-of-thought\" 3.5% gains"), "all:\"chain of thought\" AND all:\"3.5\" AND all:gains");
     }
 }
