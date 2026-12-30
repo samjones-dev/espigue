@@ -681,7 +681,7 @@ async fn run_three_lane_fusion(
                                 source_agent: h.metadata.source_agent.clone(),
                                 source_date: h.metadata.source_date.clone(),
                                 domain: h.metadata.domain.clone(),
-                                content: h.metadata.content_preview.clone(),
+                                content: h.content.unwrap_or_else(|| h.metadata.content_preview.clone()),
                                 content_preview: h.metadata.content_preview,
                                 relevance: h.similarity,
                             })
@@ -1195,7 +1195,7 @@ async fn run_arxiv_lane_for_synthesize(
             arxiv_id: h.metadata.source_id.clone(),
             title: h.metadata.section.clone().unwrap_or_else(|| h.metadata.source_id.clone()),
             section: h.metadata.section.unwrap_or_default(),
-            content: h.metadata.content_preview.clone(),
+            content: h.content.unwrap_or_else(|| h.metadata.content_preview.clone()),
             content_preview: base::truncate_for_preview(&h.metadata.content_preview),
             relevance: h.similarity,
         })
@@ -1708,6 +1708,42 @@ fn fold_note(degraded: bool, notice: String, note: Option<String>) -> (bool, Str
     }
 }
 
+/// Characters of paper text that one gap search may add to a prompt.
+///
+/// At the default of 10 hits each source gets 3,000: more than nearly every
+/// abstract, and about two thirds of a median body chunk. A step that brings back 30
+/// papers then adds about 90,000 characters, well inside the model's window.
+const GAP_TEXT_BUDGET: usize = 30_000;
+
+/// Turn the hits for one gap into prompt text, sharing the budget equally.
+fn gap_contexts(hits: Vec<FusedHit>) -> Vec<orchestration::ttd::stages::RetrievedContext> {
+    let per_source = GAP_TEXT_BUDGET / hits.len().max(1);
+    hits.into_iter()
+        .map(|h| orchestration::ttd::stages::RetrievedContext {
+            content: cut_at_sentence(&h.content, per_source).to_string(),
+            source_id: h.source_id,
+            section: h.section,
+        })
+        .collect()
+}
+
+/// The start of `text`, at most `max_chars` long, ending at a sentence end.
+/// When the last one falls in the first half, ends at a word instead.
+fn cut_at_sentence(text: &str, max_chars: usize) -> &str {
+    // The character after the cut shows whether the last word is whole.
+    let Some((limit, next)) = text.char_indices().nth(max_chars) else {
+        return text;
+    };
+    let window = &text[..limit + next.len_utf8()];
+    let spaces = || window.char_indices().rev().filter(|(_, c)| c.is_whitespace()).map(|(i, _)| i);
+    let end = spaces()
+        .take_while(|&i| i >= limit / 2)
+        .find(|&i| window[..i].ends_with(['.', '!', '?']))
+        .or_else(|| spaces().next())
+        .unwrap_or(limit);
+    text[..end].trim_end()
+}
+
 /// Tell the reader how much of the panel was read in full, when only part was.
 /// A panel with no full text at all is a degradation and has its own notice.
 fn partial_coverage_note(n_fulltext: usize, n_experts: usize) -> Option<String> {
@@ -1840,15 +1876,7 @@ async fn run_engine_and_finish(
                         (Vec::new(), None, Vec::new())
                     }
                 };
-                let contexts: Vec<orchestration::ttd::stages::RetrievedContext> = hits
-                    .into_iter()
-                    .map(|h| orchestration::ttd::stages::RetrievedContext {
-                        source_id: h.source_id,
-                        content: h.content,
-                        section: h.section,
-                    })
-                    .collect();
-                Ok(contexts)
+                Ok(gap_contexts(hits))
             }
         })
     };
@@ -2635,6 +2663,101 @@ mod tests {
     }
 
     // ── Note-class notices: inform, never degrade ─────────────────────────────
+
+    /// Every text gets the same vector, so any query finds every chunk.
+    struct FlatEmbedder;
+
+    #[async_trait::async_trait]
+    impl base::EmbeddingService for FlatEmbedder {
+        async fn embed(&self, _: &str, _: EmbeddingTask) -> base::AlzinaResult<Vec<f32>> {
+            Ok(vec![1.0, 0.0, 0.0, 0.0])
+        }
+        async fn embed_batch(
+            &self,
+            texts: &[String],
+            _: EmbeddingTask,
+        ) -> base::AlzinaResult<Vec<Vec<f32>>> {
+            Ok(vec![vec![1.0, 0.0, 0.0, 0.0]; texts.len()])
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+    }
+
+    /// A gap search must hand the model the stored chunk, not its preview.
+    #[tokio::test]
+    async fn local_gap_search_returns_the_chunk_not_its_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lit.db");
+        let mut ctx = LitContext::open(crate::context::ContextConfig {
+            embedding_dim: 4,
+            rerank_model: None,
+            ..crate::context::ContextConfig::new(&db, "unused".into())
+        })
+        .await
+        .unwrap();
+        ctx.embedder = Arc::new(FlatEmbedder);
+        let text = format!("{}The finding is here.", "Some words come first. ".repeat(130));
+        assert!(text.len() > 3_000);
+        sqlx::query(
+            "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at) \
+             VALUES ('arxiv:2501.00001', 'arxiv', 'T', '', '[]', '')",
+        )
+        .execute(ctx.lit_pool.as_ref())
+        .await
+        .unwrap();
+        let chunk = search::LitChunk {
+            section: "1 Results".into(),
+            section_id: String::new(),
+            content: text.clone(),
+            chunk_index: 1,
+        };
+        search::persist_chunks_for_paper(
+            &ctx.lit_pool, &ctx.lit_store, &FlatEmbedder, "arxiv:2501.00001", "arxiv", "T",
+            None, &[chunk],
+        )
+        .await
+        .unwrap();
+
+        let (hits, notice, _) =
+            run_three_lane_fusion(&ctx, "query", 10, RetrievalPolicy::LocalOnly).await;
+        assert_eq!(notice, None);
+        assert_eq!(hits[0].content_preview.len(), 200, "the reranker's input is unchanged");
+        let contexts = gap_contexts(hits);
+
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].content, text);
+    }
+
+    #[test]
+    fn gap_text_shares_one_budget_and_ends_at_a_sentence() {
+        let long = "One short sentence is here. ".repeat(400);
+        for n in [10, 50] {
+            let hits = synthetic_hits_for_ids(&vec!["arxiv:1".to_string(); n])
+                .into_iter()
+                .map(|h| FusedHit { content: long.clone(), ..h })
+                .collect();
+            let contexts = gap_contexts(hits);
+            let total: usize = contexts.iter().map(|c| c.content.len()).sum();
+            assert!(total <= GAP_TEXT_BUDGET && total > GAP_TEXT_BUDGET * 9 / 10, "{n}: {total}");
+            assert!(contexts.iter().all(|c| c.content.ends_with("here.")));
+        }
+    }
+
+    #[test]
+    fn cut_at_sentence_never_splits_a_word() {
+        assert_eq!(cut_at_sentence("Short.", 100), "Short.");
+        assert_eq!(cut_at_sentence("One two. Three four five.", 16), "One two.");
+        // The sentence ends exactly at the limit.
+        assert_eq!(cut_at_sentence("One two. Three", 8), "One two.");
+        // A decimal point is not a sentence end.
+        assert_eq!(cut_at_sentence("It rose by 3.14 points today", 17), "It rose by 3.14");
+        // The only sentence end would throw away most of the text.
+        assert_eq!(cut_at_sentence("Hi. A long run of words with no stop", 20), "Hi. A long run of");
+        // Characters count, not bytes, and a cut never lands inside one.
+        assert_eq!(cut_at_sentence("ééé ééé ééé", 7), "ééé ééé");
+        assert_eq!(cut_at_sentence("éééééé", 3), "ééé");
+    }
 
     #[test]
     fn partial_coverage_is_reported_as_a_ratio() {
