@@ -1149,6 +1149,10 @@ impl Merger<ArgumentationGraph> for GraphMerger {
         // For Phase 23, the "merge" is the best-first candidate selection.
         Ok(candidates[0].clone())
     }
+
+    fn needs_ranking(&self) -> bool {
+        true
+    }
 }
 
 // ── GraphEvalFitness ──────────────────────────────────────────────────────────

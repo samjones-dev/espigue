@@ -203,10 +203,11 @@ pub(crate) async fn post_json_with_retry<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// `error.metadata.limit_source`: which limit OpenRouter says refused the call.
-fn limit_source(body: &str) -> Option<String> {
+/// A string field of `error.metadata`, where OpenRouter says which limit
+/// refused the call (`limit_source`) and why (`reason`).
+fn error_metadata(body: &str, field: &str) -> Option<String> {
     let body: serde_json::Value = serde_json::from_str(body).ok()?;
-    Some(body.pointer("/error/metadata/limit_source")?.as_str()?.to_string())
+    Some(body.pointer("/error/metadata")?.get(field)?.as_str()?.to_string())
 }
 
 /// True for the one 402 that OpenRouter documents as temporary: the calls now
@@ -214,18 +215,22 @@ fn limit_source(body: &str) -> Option<String> {
 /// so it is handled like a 429.
 fn is_in_flight_budget(status: reqwest::StatusCode, body: &str) -> bool {
     status == reqwest::StatusCode::PAYMENT_REQUIRED
-        && limit_source(body).as_deref() == Some("openrouter_in_flight_budget")
+        && error_metadata(body, "limit_source").as_deref() == Some("openrouter_in_flight_budget")
 }
 
 /// True when the key or the account was refused, so that no later call can
 /// succeed: a bad key, no credit, or a spent budget. OpenRouter sends a spent
-/// budget as a 403. Any other 403 can be about one prompt.
+/// budget as a 403. Any other 403 can be about one prompt, and a 402 with the
+/// reason `weight_exceeds_budget` is about one request that is too large.
 pub(crate) fn is_account_refused(status: reqwest::StatusCode, body: &str) -> bool {
     match status.as_u16() {
         401 => true,
-        402 => !is_in_flight_budget(status, body),
+        402 => {
+            !is_in_flight_budget(status, body)
+                && error_metadata(body, "reason").as_deref() != Some("weight_exceeds_budget")
+        }
         403 => matches!(
-            limit_source(body).as_deref(),
+            error_metadata(body, "limit_source").as_deref(),
             Some("openrouter_key_limit" | "openrouter_guardrail_budget" | "openrouter_workspace_budget")
         ),
         _ => false,

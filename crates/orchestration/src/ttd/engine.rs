@@ -2340,6 +2340,141 @@ mod tests {
         }
     }
 
+    /// Two drafts, "WEAK" and then "STRONG", that the Stage 1 judges can tell
+    /// apart. `fails` decides which calls hit an ordinary outage.
+    struct TwoDrafts<F> {
+        extracts: AtomicUsize,
+        fails: F,
+    }
+    #[async_trait]
+    impl<F: Fn(&str, &str) -> bool + Send + Sync> AgentExecutor for TwoDrafts<F> {
+        async fn execute(
+            &self,
+            agent_id: &base::identity::AgentId,
+            instruction: &str,
+            model: &str,
+            task: &str,
+        ) -> base::AlzinaResult<String> {
+            // Let the other draft take its turn, as a real call would.
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            if (self.fails)(task, instruction) {
+                return Err(stub_err("HTTP 503"));
+            }
+            let graph = |claim: &str| {
+                format!(
+                    r#"<graph><node id="n1"><text>{claim}</text><source>arxiv:2105.14103</source><quote>Permafrost thaw releases</quote></node></graph>"#
+                )
+            };
+            let weak = instruction.contains("WEAK");
+            match task {
+                "extract_single" if self.extracts.fetch_add(1, Ordering::SeqCst) == 0 => Ok(graph("WEAK claim")),
+                "extract_single" => Ok(graph("STRONG claim")),
+                "gap_identify" => {
+                    Ok("<gaps><gap><description>d</description><query>q</query></gap></gaps>".into())
+                }
+                "gap_resolve_patch" | "gap_resolve" => {
+                    Ok(graph(if weak { "WEAK claim refined" } else { "STRONG claim refined" }))
+                }
+                _ if weak => Ok("<fitness_evaluation><score>1</score></fitness_evaluation>".into()),
+                _ => ThreeStageStubExecutor.execute(agent_id, instruction, model, task).await,
+            }
+        }
+    }
+
+    /// Run two drafts for two steps. Returns the result and the saved graph.
+    async fn run_two_drafts(
+        profile: PromptProfile,
+        fails: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
+    ) -> (Result<EngineResult, TtdError>, Option<ArgumentationGraph>) {
+        let store = Arc::new(RecordingCheckpointStore::new());
+        let saves = store.saves.clone();
+        let retriever = CountingRetriever { name: "s2", calls: Arc::new(AtomicUsize::new(0)) };
+        let mut config = checkpoint_test_config("weave-cp-unranked")
+            .with_profile(profile)
+            .with_checkpoint_store(store)
+            .with_retriever(Arc::new(retriever));
+        config.ttd_config.n_initial_drafts = 2;
+        config.ttd_config.n_denoise_steps = 2;
+        let executor = TwoDrafts { extracts: AtomicUsize::new(0), fails };
+        let result = run_engine(&stub_panel(), &config, Arc::new(executor)).await;
+        let saved = saves
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(stage, _)| stage == "graph")
+            .map(|(_, payload)| decode_checkpoint_payload(payload).unwrap().0);
+        (result, saved)
+    }
+
+    /// #11: the Stage 1 merger takes the best-ranked draft and makes no call, so
+    /// it finishes even in a full outage. Without any score it would save
+    /// whichever draft came first. The stage must end, so that a resume runs it.
+    #[tokio::test]
+    async fn stage1_without_any_final_score_saves_no_graph() {
+        for profile in [PromptProfile::V1Delphi, PromptProfile::V3LitReviewLong] {
+            // Control: without an outage the stronger, refined draft is saved.
+            let (result, saved) = run_two_drafts(profile, |_, _| false).await;
+            assert!(result.unwrap().degradations.is_empty(), "{profile:?}");
+            assert_eq!(saved.unwrap().nodes[0].claim, "STRONG claim refined", "{profile:?}");
+
+            // The outage starts at the nth call of a task and does not end.
+            // `lose_weak`: the weak draft also fails its first step on its own.
+            let judge = match profile {
+                PromptProfile::V1Delphi => crate::ttd::weights::GRAPH_WEIGHTS[0].0,
+                _ => crate::ttd::term_sheet::V2_JUDGE_DIMS[0].name,
+            };
+            for (case, from, nth, lose_weak) in [
+                ("both drafts fail in step two", "gap_identify", 3, false),
+                ("only one draft was ever refined", "gap_identify", 3, true),
+                ("step one only pasted raw snippets", "gap_resolve_patch", 1, false),
+                ("only the final judges fail", judge, 5, false),
+            ] {
+                let seen = AtomicUsize::new(0);
+                let down = std::sync::atomic::AtomicBool::new(false);
+                let (result, saved) = run_two_drafts(profile, move |task, instruction| {
+                    if task == from && seen.fetch_add(1, Ordering::SeqCst) + 1 == nth {
+                        down.store(true, Ordering::SeqCst);
+                    }
+                    down.load(Ordering::SeqCst)
+                        || (lose_weak && task == "gap_identify" && instruction.contains("WEAK"))
+                })
+                .await;
+                assert!(saved.is_none(), "{profile:?}, {case}: saved {saved:?}");
+                let err = result.err().expect("the stage ends").to_string();
+                assert!(err.contains("stage graph: the judges scored no draft"), "{case}: {err}");
+            }
+        }
+    }
+
+    /// #11: a missing score for some drafts costs only those drafts their rank.
+    /// Stages 2 and 3 fold all drafts in a model call, so they carry on even
+    /// without any score. Each loss is reported.
+    #[tokio::test]
+    async fn a_missing_final_score_is_reported_and_the_run_goes_on() {
+        let v1 = PromptProfile::V1Delphi;
+        let is_graph_judge = |task: &str| {
+            crate::ttd::weights::GRAPH_WEIGHTS.iter().any(|(name, _)| *name == task)
+        };
+        let (result, saved) = run_two_drafts(v1, move |task, instruction| {
+            is_graph_judge(task) && instruction.contains("WEAK")
+        })
+        .await;
+        assert_eq!(saved.unwrap().nodes[0].claim, "STRONG claim refined");
+        let lost = result.unwrap().degradations;
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert!(lost[0].contains("stage graph trajectory") && lost[0].contains("got no score"), "{lost:?}");
+
+        let (result, _) = run_two_drafts(v1, |task, _| {
+            crate::ttd::weights::SYNTHESIS_WEIGHTS.iter().any(|(name, _)| *name == task)
+        })
+        .await;
+        let lost = result.expect("stages 2 and 3 can merge unranked drafts").degradations;
+        let of = |stage: &str| lost.iter().filter(|r| r.contains(stage) && r.contains("no score")).count();
+        assert_eq!((of("stage synthesis"), of("stage narrative")), (2, 2), "{lost:?}");
+    }
+
     /// #11: the user reads the error of the run, so every draft and merge must
     /// pass up what the provider said, and an account refusal must stay typed.
     #[tokio::test]

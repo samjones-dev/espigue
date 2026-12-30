@@ -278,12 +278,14 @@ fn build_run_record(
 // ── Seed-query decomposition ───────────────────────────────────────────────
 
 /// Decompose the research question into 3-6 short literature search queries via
-/// one executor spawn. Falls back to the raw question on any failure (loudly).
+/// one executor spawn. Falls back to the raw question on any failure (loudly),
+/// except a refused account (#11): no later call can succeed, so the run must
+/// end before it records a panel that was found with the raw question alone.
 async fn decompose_seed_queries(
     executor: &Arc<dyn AgentExecutor>,
     question: &str,
     model: &str,
-) -> Vec<String> {
+) -> base::AlzinaResult<Vec<String>> {
     use base::identity::AgentId;
 
     // Example-bleed guard (live probe 2026-07-02): the illustration below is
@@ -335,7 +337,7 @@ async fn decompose_seed_queries(
                     "seed query decomposition returned nothing usable — \
                      falling back to the raw question"
                 );
-                vec![question.to_string()]
+                Ok(vec![question.to_string()])
             } else {
                 tracing::info!(
                     target: "ttd_perf",
@@ -344,16 +346,34 @@ async fn decompose_seed_queries(
                     duration_ms = started.elapsed().as_millis() as u64,
                     "ttd_perf: seed query decomposition"
                 );
-                queries
+                Ok(queries)
             }
         }
+        Err(e @ base::error::AlzinaError::AccountRejected(_)) => Err(e),
         Err(e) => {
             tracing::warn!(
                 error = %e,
                 "seed query decomposition spawn failed — falling back to the raw question"
             );
-            vec![question.to_string()]
+            Ok(vec![question.to_string()])
         }
+    }
+}
+
+/// The result of a run whose account was refused before its panel was recorded.
+fn refused_before_review(run_id: String, error: &base::error::AlzinaError) -> ReviewResult {
+    tracing::warn!(run_id = %run_id, error = %error, "synthesize: account refused before the review");
+    ReviewResult {
+        synthesis_yaml: String::new(),
+        graph_markdown: String::new(),
+        run_id,
+        bib_count: 0,
+        narrative: String::new(),
+        degraded: true,
+        notice: format!(
+            "⚠ Synthesis degraded: {error}. The run stopped before the review began, so there \
+             is nothing to resume."
+        ),
     }
 }
 
@@ -372,16 +392,19 @@ fn parse_keep_indices(raw: &str, n: usize) -> std::collections::BTreeSet<usize> 
 /// Loud-degrade: a spawn failure, an unparseable reply, or a verdict that would
 /// empty the panel keeps EVERY candidate and returns a notice. Returns
 /// `(survivors, Option<notice>)`.
+///
+/// A refused account is the only error (#11). No later call can succeed, so the
+/// run must end before it records a panel that this gate never screened.
 async fn topicality_gate(
     executor: &Arc<dyn AgentExecutor>,
     question: &str,
     hits: Vec<FusedHit>,
     model: &str,
-) -> (Vec<FusedHit>, Option<String>) {
+) -> base::AlzinaResult<(Vec<FusedHit>, Option<String>)> {
     use base::identity::AgentId;
 
     if hits.len() < 2 {
-        return (hits, None);
+        return Ok((hits, None));
     }
     let n = hits.len();
 
@@ -428,12 +451,13 @@ async fn topicality_gate(
         .await
     {
         Ok(r) => r,
+        Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(e),
         Err(e) => {
             tracing::warn!(error = %e, "topicality gate spawn failed — keeping all candidates");
-            return (
+            return Ok((
                 hits,
                 Some(format!("topicality gate unavailable: {e} — all sources kept")),
-            );
+            ));
         }
     };
 
@@ -446,13 +470,13 @@ async fn topicality_gate(
             duration_ms = started.elapsed().as_millis() as u64,
             "topicality gate named no on-topic candidates — keeping all (loud-degrade)"
         );
-        return (
+        return Ok((
             hits,
             Some(format!(
                 "topicality gate flagged all {n} candidates off-topic or did not parse \
                  — kept all (retrieval may be off-target)"
             )),
-        );
+        ));
     }
     if keep.len() == n {
         tracing::info!(
@@ -461,7 +485,7 @@ async fn topicality_gate(
             duration_ms = started.elapsed().as_millis() as u64,
             "ttd_perf: topicality gate — all candidates on-topic, no drops"
         );
-        return (hits, None);
+        return Ok((hits, None));
     }
 
     let dropped = n - keep.len();
@@ -478,10 +502,10 @@ async fn topicality_gate(
         duration_ms = started.elapsed().as_millis() as u64,
         "ttd_perf: topicality gate dropped {dropped} off-topic candidate(s)"
     );
-    (
+    Ok((
         kept_hits,
         Some(format!("topicality gate dropped {dropped} off-topic source(s)")),
-    )
+    ))
 }
 
 // ── Stage-2 panel refresher ────────────────────────────────────────────────
@@ -1519,7 +1543,10 @@ pub async fn run_review(
         if opts.scope == Scope::CorpusPlusWeb {
             let stage0_start = std::time::Instant::now();
             let explore_cfg = search::ExploreConfig::from_env();
-            let seed_queries = decompose_seed_queries(&executor, &trimmed, model).await;
+            let seed_queries = match decompose_seed_queries(&executor, &trimmed, model).await {
+                Ok(queries) => queries,
+                Err(e) => return Ok(refused_before_review(run_id, &e)),
+            };
             let stats = search::explore_from_queries(
                 &trimmed,
                 &seed_queries,
@@ -1580,7 +1607,10 @@ pub async fn run_review(
 
         // Lever A: topicality gate (LLM, binary drop).
         let (fused_hits, topicality_notice) = if topicality_enabled() {
-            topicality_gate(&executor, &trimmed, fused_hits, model).await
+            match topicality_gate(&executor, &trimmed, fused_hits, model).await {
+                Ok(screened) => screened,
+                Err(e) => return Ok(refused_before_review(run_id, &e)),
+            }
         } else {
             (fused_hits, None)
         };
@@ -2659,5 +2689,122 @@ mod tests {
         let (degraded, notice) = fold_note(degraded, notice, Some("seed".into()));
         assert!(!degraded);
         assert_eq!(notice, "⚠ Synthesis note: topicality; seed");
+    }
+
+    /// #11: a refusal at the topicality gate must end the run before the panel
+    /// is recorded: a resume would use the unscreened panel and not say so. An
+    /// ordinary failure still keeps every source and says that.
+    #[tokio::test]
+    async fn refused_account_at_the_topicality_gate_records_no_run() {
+        use async_trait::async_trait;
+        use base::error::AlzinaError;
+
+        struct FlatEmbedder;
+        #[async_trait]
+        impl base::EmbeddingService for FlatEmbedder {
+            async fn embed(&self, _t: &str, _k: EmbeddingTask) -> base::AlzinaResult<Vec<f32>> {
+                Ok(vec![0.5; 8])
+            }
+            async fn embed_batch(
+                &self,
+                texts: &[String],
+                _k: EmbeddingTask,
+            ) -> base::AlzinaResult<Vec<Vec<f32>>> {
+                Ok(vec![vec![0.5; 8]; texts.len()])
+            }
+            fn dimensions(&self) -> usize {
+                8
+            }
+        }
+        /// Every model call fails, and the tasks are recorded in order.
+        struct Down {
+            refused: bool,
+            tasks: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl AgentExecutor for Down {
+            async fn execute(
+                &self,
+                _a: &base::identity::AgentId,
+                _i: &str,
+                _m: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                self.tasks.lock().unwrap().push(task.to_string());
+                Err(if self.refused {
+                    AlzinaError::AccountRejected("HTTP 402".into())
+                } else {
+                    AlzinaError::Orchestration("HTTP 503".into())
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        for (name, text) in [
+            ("thaw.md", "Permafrost thaw releases methane under warming. "),
+            ("food.md", "Canned food shelf life depends on heat and storage. "),
+        ] {
+            std::fs::write(docs.join(name), text.repeat(20)).unwrap();
+        }
+        let db = Box::leak(tmp.path().join("t.db").into_boxed_path());
+        let mut cfg = crate::context::ContextConfig::new(db, "k".into());
+        cfg.embedding_dim = 8;
+        cfg.rerank_model = None;
+        let mut ctx = LitContext::open(cfg).await.unwrap();
+        ctx.embedder = Arc::new(FlatEmbedder);
+        assert_eq!(crate::ingest::ingest_dir(&docs, &ctx).await.unwrap().files_ingested, 2);
+        let opts = ReviewOptions {
+            scope: Scope::CorpusOnly,
+            embedding_dim: 8,
+            ..ReviewOptions::default()
+        };
+
+        for refused in [true, false] {
+            let model = Arc::new(Down { refused, tasks: Default::default() });
+            ctx.executor = model.clone();
+            let result =
+                run_review("Does permafrost thaw release methane?", &opts, &ctx).await.unwrap();
+            let tasks = model.tasks.lock().unwrap().clone();
+            assert_eq!(tasks[0], "topicality_gate", "the gate must have run");
+            assert_eq!(tasks.len() == 1, refused, "{tasks:?}");
+            assert!(result.degraded);
+            let store = SqliteCheckpointStore::new((*ctx.lit_pool).clone());
+            let recorded = store.load_run(&result.run_id).await.unwrap().is_some();
+            assert_eq!(recorded, !refused, "{}", result.notice);
+            let told = if refused { "model account rejected" } else { "all sources kept" };
+            assert!(result.notice.contains(told), "{}", result.notice);
+        }
+    }
+
+    /// #11: the seed query passes a refusal up too. Only the function is tested:
+    /// the step after it searches the web.
+    #[tokio::test]
+    async fn refused_account_at_the_seed_query_is_an_error() {
+        struct Fails(bool);
+        #[async_trait::async_trait]
+        impl AgentExecutor for Fails {
+            async fn execute(
+                &self,
+                _a: &base::identity::AgentId,
+                _i: &str,
+                _m: &str,
+                _t: &str,
+            ) -> base::AlzinaResult<String> {
+                Err(if self.0 {
+                    base::error::AlzinaError::AccountRejected("HTTP 402".into())
+                } else {
+                    base::error::AlzinaError::Orchestration("HTTP 503".into())
+                })
+            }
+        }
+        let refused: Arc<dyn AgentExecutor> = Arc::new(Fails(true));
+        let result = decompose_seed_queries(&refused, "the question", "m").await;
+        assert!(matches!(result, Err(base::error::AlzinaError::AccountRejected(_))), "{result:?}");
+
+        let outage: Arc<dyn AgentExecutor> = Arc::new(Fails(false));
+        let queries = decompose_seed_queries(&outage, "the question", "m").await.unwrap();
+        assert_eq!(queries, vec!["the question"]);
     }
 }
