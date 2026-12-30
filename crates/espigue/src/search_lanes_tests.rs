@@ -175,14 +175,11 @@ async fn arxiv_lane_returns_the_feed_in_feed_order() {
     )
     .await;
 
-    let (hits, degraded) = run_arxiv_lane_for_synthesize(
+    let (hits, _, degraded) = run_arxiv_lane_for_synthesize(
         &["bee waggle dance".to_string()],
         7,
         soon(),
         &r.ctx.arxiv_client,
-        &r.ctx.lit_store,
-        r.ctx.embedder.as_ref(),
-        Some(r.ctx.lit_pool.as_ref()),
         &r.ctx.gateway,
     )
     .await;
@@ -344,14 +341,11 @@ async fn thin_strict_search_falls_back_to_any_term() {
         .mount(&r.arxiv)
         .await;
 
-    let (hits, notice) = run_arxiv_lane_for_synthesize(
+    let (hits, _, notice) = run_arxiv_lane_for_synthesize(
         &["bee dance".to_string()],
         10,
         soon(),
         &r.ctx.arxiv_client,
-        &r.ctx.lit_store,
-        r.ctx.embedder.as_ref(),
-        Some(r.ctx.lit_pool.as_ref()),
         &r.ctx.gateway,
     )
     .await;
@@ -594,4 +588,42 @@ async fn a_hanging_service_costs_the_limit_and_nothing_else() {
     let notice = notice.unwrap();
     assert!(notice.contains("arXiv search failed for 4 of 4 queries: no answer"), "{notice}");
     assert_eq!(r.ctx.gateway.snapshot().await.arxiv_calls, 1, "no slot spent after the limit");
+}
+
+// ── Every fetched abstract is saved ────────────────────────────────────────
+
+/// The best paper comes back last, below the cut. It is saved like the rest,
+/// so the local search finds it and it reaches the panel.
+#[tokio::test]
+async fn a_paper_below_the_cut_is_saved_and_can_win() {
+    let r = rig(20).await;
+    let off_topic = [
+        ("2401.00001", "tax law"),
+        ("2401.00002", "tax rate"),
+        ("2401.00003", "tax audit"),
+        ("2401.00004", "tax form"),
+    ];
+    mount_arxiv(&r.arxiv, feed(&[&off_topic[..], &[("2401.00005", "bee waggle dance")]].concat()))
+        .await;
+    let mut no_abstract = json!({"data": []});
+    for i in 0..3 {
+        no_abstract["data"].as_array_mut().unwrap().push(
+            json!({"paperId": format!("p{i}"), "title": "tax", "abstract": null, "authors": []}),
+        );
+    }
+    mount_s2(&r.s2, ResponseTemplate::new(200).set_body_json(no_abstract)).await;
+
+    let (hits, _, _) =
+        run_three_lane_fusion(&r.ctx, "bee waggle dance", 2, RetrievalPolicy::Live).await;
+    assert!(ids(&hits).contains(&"arxiv:2401.00005"), "{:?}", ids(&hits));
+
+    // All five abstracts, and only the two bare papers the S2 lane put forward.
+    let mut saved: Vec<String> = sqlx::query_scalar("SELECT paper_id FROM papers")
+        .fetch_all(r.ctx.lit_pool.as_ref())
+        .await
+        .unwrap();
+    saved.sort();
+    let abstracts = (1..=5).map(|i| format!("arxiv:2401.0000{i}"));
+    let bare = ["s2:p0".to_string(), "s2:p1".to_string()];
+    assert_eq!(saved, abstracts.chain(bare).collect::<Vec<_>>());
 }
