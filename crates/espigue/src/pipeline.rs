@@ -1308,6 +1308,20 @@ async fn in_time<T>(
 /// Fewer distinct arXiv papers than this, and the lane searches again with
 /// looser queries.
 const ARXIV_ENOUGH: usize = 5;
+/// Papers to ask for in one live search. A call costs the same for 10 or 30,
+/// every paper fetched is saved, and Stage 0 asks for as many.
+const LIVE_RESULTS: usize = 30;
+/// Short queries that share one arXiv call. In six live pairs, 30 results held
+/// 93 of the 96 papers that the two halves had in their own top tens.
+const ARXIV_QUERIES_PER_CALL: usize = 2;
+
+/// One arXiv expression that matches what any of `parts` matches.
+fn any_of(parts: &[&str]) -> String {
+    match parts {
+        [one] => one.to_string(),
+        many => many.iter().map(|p| format!("({p})")).collect::<Vec<_>>().join(" OR "),
+    }
+}
 
 /// What a live lane says about its losses, or `None` when it has none.
 ///
@@ -1349,13 +1363,14 @@ async fn run_arxiv_lane_for_synthesize(
     // paced slot (1 req/3s courtesy rate), so retrying can never exceed the
     // API rate. Only the first attempt spends budget.
     let search_start = std::time::Instant::now();
+    let limit = top_k.max(LIVE_RESULTS);
     let ask = |expression: String| async move {
         gateway
             .arxiv_searches
             .get_or_fetch(&expression, || {
                 gateway.call(Endpoint::ArxivSearch, || async {
                     client
-                        .search_up_to(&expression, top_k)
+                        .search_up_to(&expression, limit)
                         .await
                         .map_err(|e| e.into_retry_advice())
                 })
@@ -1367,10 +1382,11 @@ async fn run_arxiv_lane_for_synthesize(
 
     let mut errors: Vec<String> = Vec::new();
     let mut strict = Vec::new();
-    for form in &forms {
-        match in_time(deadline, ask(form.strict.clone())).await {
+    for shared in forms.chunks(ARXIV_QUERIES_PER_CALL) {
+        let parts: Vec<&str> = shared.iter().map(|f| f.strict.as_str()).collect();
+        match in_time(deadline, ask(any_of(&parts))).await {
             Ok(papers) => strict.push(papers),
-            Err(e) => errors.push(e),
+            Err(e) => errors.extend(shared.iter().map(|_| e.clone())),
         }
     }
     let mut arxiv_results = search::merge_ranked(strict, by_id);
@@ -1378,10 +1394,11 @@ async fn run_arxiv_lane_for_synthesize(
     // failure is not a lack of matches, so it does not set this off.
     if errors.is_empty() && arxiv_results.len() < ARXIV_ENOUGH.min(top_k) {
         let mut broad = Vec::new();
-        for expression in forms.iter().filter_map(|f| f.broad.clone()) {
-            match in_time(deadline, ask(expression)).await {
+        let forms: Vec<&str> = forms.iter().filter_map(|f| f.broad.as_deref()).collect();
+        for shared in forms.chunks(ARXIV_QUERIES_PER_CALL) {
+            match in_time(deadline, ask(any_of(shared))).await {
                 Ok(papers) => broad.push(papers),
-                Err(e) => errors.push(e),
+                Err(e) => errors.extend(shared.iter().map(|_| e.clone())),
             }
         }
         arxiv_results.extend(search::merge_ranked(broad, by_id));
@@ -1428,9 +1445,8 @@ async fn run_s2_lane_for_synthesize(
         return (vec![], vec![], None);
     }
 
-    // One call may return up to 100 papers for the same price, so ask for as
-    // many as Stage 0 does: the two share answers.
-    let limit = top_k.max(search::ExploreConfig::default().seed_search_limit);
+    // Stage 0 asks for as many, so the two share answers.
+    let limit = top_k.max(LIVE_RESULTS);
     let mut errors: Vec<String> = Vec::new();
     let mut answers = Vec::new();
     for query in queries {

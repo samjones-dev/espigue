@@ -195,9 +195,8 @@ async fn arxiv_lane_returns_the_feed_in_feed_order() {
         ]
     );
     assert_eq!(hits[0].content, "Abstract of Third");
-    // The lane asks arXiv for as many papers as the caller wants.
-    let sent = &r.arxiv.received_requests().await.unwrap()[0];
-    assert!(sent.url.query().unwrap().contains("max_results=7"), "{}", sent.url);
+    // A call costs the same for 30 papers as for 7. The lane puts 7 forward.
+    assert_eq!(sent(&r.arxiv, "max_results").await[0], "30");
 }
 
 /// The local lane searches after the live lanes save, so a paper new today can
@@ -319,7 +318,7 @@ async fn first_search_sends_the_short_queries_never_the_question() {
 
     assert_eq!(
         sent(&r.arxiv, "search_query").await,
-        ["all:bee AND all:waggle AND all:dance", "all:honeybee AND all:foraging"]
+        ["(all:bee AND all:waggle AND all:dance) OR (all:honeybee AND all:foraging)"]
     );
     // Stage 0 asked first, and the first search reused its answers.
     assert_eq!(sent(&r.s2, "query").await, ["bee waggle dance", "honeybee foraging"]);
