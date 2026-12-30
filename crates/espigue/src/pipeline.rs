@@ -1416,6 +1416,55 @@ async fn fetch_paper_meta(
     map
 }
 
+/// Names to publish for papers added from disk: `(stored id, public id)`.
+///
+/// A stored id holds the path below the folder that was added, such as
+/// `local:Client/2026/plan.pdf`. Folder names are private, so only the file name
+/// goes out. Files that share a name are numbered. Longest ids come first, so
+/// that no id is replaced inside a longer one.
+async fn public_local_ids(pool: &sqlx::SqlitePool) -> anyhow::Result<Vec<(String, String)>> {
+    let stored: Vec<String> =
+        sqlx::query_scalar("SELECT paper_id FROM papers WHERE source = 'local' ORDER BY paper_id")
+            .fetch_all(pool)
+            .await?;
+    let mut used: std::collections::BTreeSet<String> =
+        stored.iter().filter(|id| !id.contains(['/', '\\'])).cloned().collect();
+    let mut ids = Vec::new();
+    for id in stored.into_iter().filter(|id| id.contains(['/', '\\'])) {
+        let name = id.rsplit(['/', '\\']).next().unwrap_or_default();
+        let public = (1..)
+            .map(|n| if n == 1 { format!("local:{name}") } else { format!("local:{name} ({n})") })
+            .find(|candidate| !used.contains(candidate))
+            .expect("numbers do not run out");
+        used.insert(public.clone());
+        ids.push((id, public));
+    }
+    ids.sort_by_key(|(id, _)| std::cmp::Reverse(id.len()));
+    Ok(ids)
+}
+
+fn replace_ids(text: &str, ids: &[(String, String)]) -> String {
+    ids.iter().fold(text.to_string(), |text, (stored, public)| text.replace(stored, public))
+}
+
+/// `synthesis` with every stored id, in any of its texts, replaced.
+fn with_public_ids(
+    synthesis: &SynthesisArtifact,
+    ids: &[(String, String)],
+) -> anyhow::Result<SynthesisArtifact> {
+    fn walk(value: &mut serde_json::Value, ids: &[(String, String)]) {
+        match value {
+            serde_json::Value::String(text) => *text = replace_ids(text, ids),
+            serde_json::Value::Array(items) => items.iter_mut().for_each(|v| walk(v, ids)),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(|v| walk(v, ids)),
+            _ => {}
+        }
+    }
+    let mut value = serde_json::to_value(synthesis)?;
+    walk(&mut value, ids);
+    Ok(serde_json::from_value(value)?)
+}
+
 // ── Orchestration ──────────────────────────────────────────────────────────
 
 /// Run one literature review end to end: Stage-0 exploration → three-lane fusion
@@ -2029,7 +2078,8 @@ async fn run_engine_and_finish(
     let (engine_yaml, graph_markdown, narrative, run_degraded, run_notice) = match engine_result {
         Ok(mut result) => {
             engine_degradations = std::mem::take(&mut result.degradations);
-            let graph_markdown = result.graph.to_markdown();
+            let public_ids = public_local_ids(ctx.lit_pool.as_ref()).await?;
+            let graph_markdown = replace_ids(&result.graph.to_markdown(), &public_ids);
             let narrative = result.synthesis.narrative.clone();
             let mut cited: Vec<String> = Vec::new();
             for c in &result.synthesis.claims {
@@ -2039,7 +2089,15 @@ async fn run_engine_and_finish(
                     }
                 }
             }
-            let meta = fetch_paper_meta(ctx.lit_pool.as_ref(), &cited).await;
+            let mut meta = fetch_paper_meta(ctx.lit_pool.as_ref(), &cited).await;
+            if !public_ids.is_empty() {
+                result.synthesis = with_public_ids(&result.synthesis, &public_ids)?;
+                result.yaml = result.synthesis.to_yaml()?;
+                meta = meta
+                    .into_iter()
+                    .map(|(id, m)| (replace_ids(&id, &public_ids), m))
+                    .collect();
+            }
             let citations = apply_author_year_citations(&mut result.synthesis, &meta);
             leftover_ids = citations.leftover_ids;
             unknown_papers = citations.unknown_papers;
@@ -2436,6 +2494,14 @@ mod tests {
         let mut cfg = crate::context::ContextConfig::new(&db, "unused".into());
         cfg.rerank_model = None;
         let ctx = LitContext::open(cfg).await.unwrap();
+        sqlx::query(
+            "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at) VALUES \
+             ('local:Secret/a.pdf', 'local', 'a.pdf', '/Users/me/Secret/a.pdf', '[]', 'now'), \
+             ('local:Other/a.pdf', 'local', 'a.pdf', '/Users/me/Other/a.pdf', '[]', 'now')",
+        )
+        .execute(ctx.lit_pool.as_ref())
+        .await
+        .unwrap();
         for (id, name) in [("arxiv:p1", "Ann Lee"), ("arxiv:p2", "Bo Roy"), ("arxiv:p3", "Cy Fox")] {
             sqlx::query(
                 "INSERT INTO papers (paper_id, source, title, url, year, authors, fetched_at) \
@@ -2464,8 +2530,13 @@ mod tests {
         }
         let mut done = SynthesisArtifact::new("s", "r", "q", "small", "v3");
         done.claims = serde_yaml::from_str(synthesis).unwrap();
+        let mut graph = ArgumentationGraph::new("s", "r", "q", "small", "v3");
+        graph.nodes = serde_yaml::from_str(
+            "[{id: n1, claim: A node., expert_id: 'local:Secret/a.pdf'}]",
+        )
+        .unwrap();
         let resume = ResumeState {
-            graph: Some(ArgumentationGraph::new("s", "r", "q", "small", "v3")),
+            graph: Some(graph),
             synthesis: Some(done),
             narrative: Some("## Introduction\n\nIt helps [C1].".to_string()),
             ..ResumeState::default()
@@ -2512,6 +2583,22 @@ mod tests {
         let r = publish(PreNotices::default(), &typo).await;
         assert!(r.notice.contains("match no paper in the store") && r.notice.ends_with(": arxiv:p"));
         assert!(r.review_markdown.contains(&r.notice), "{}", r.review_markdown);
+    }
+
+    /// A file added from disk is published by its name, never by its folders.
+    #[tokio::test]
+    async fn local_paths_stay_out_of_the_files() {
+        let claims = ONE_CLAIM
+            .replace("'arxiv:p1'", "'local:Secret/a.pdf'")
+            .replace("'arxiv:p2'", "'local:Other/a.pdf'");
+        let r = publish(PreNotices::default(), &claims).await;
+        for file in [&r.review_markdown, &r.synthesis_yaml, &r.graph_markdown] {
+            assert!(!file.contains("Secret") && !file.contains("/Users"), "{file}");
+        }
+        assert!(r.graph_markdown.contains("local:a.pdf"), "{}", r.graph_markdown);
+        assert!(!r.notice.contains("match no paper"), "{}", r.notice);
+        assert_eq!(r.quoted_citations, (1, 2));
+        assert!(r.review_markdown.contains("(a.pdf (2); a.pdf†)"), "{}", r.review_markdown);
     }
 
     const ONE_CLAIM: &str = "- text: It helps.

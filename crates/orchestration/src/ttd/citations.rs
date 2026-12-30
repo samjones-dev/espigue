@@ -118,8 +118,8 @@ fn cited_sources(synthesis: &SynthesisArtifact) -> Vec<String> {
 /// Give each cited paper one label for the whole review, keyed by paper id.
 ///
 /// Papers that share an author-year label get "a", "b" and so on, in
-/// reference-list order. A paper with no usable metadata keeps its raw id, so
-/// the citation stays traceable.
+/// reference-list order. A paper with no authors keeps its raw id, so the
+/// citation stays traceable, and a file added from disk goes by its name.
 fn assign_labels(
     cited: &[String],
     meta: &BTreeMap<String, PaperMeta>,
@@ -130,7 +130,8 @@ fn assign_labels(
         match meta.get(sid).and_then(render_author_year) {
             Some(label) => by_label.entry(label).or_default().push(sid),
             None => {
-                labels.insert(sid.clone(), sid.clone());
+                let label = sid.strip_prefix("local:").unwrap_or(sid);
+                labels.insert(sid.clone(), label.to_string());
             }
         }
     }
@@ -361,7 +362,8 @@ fn build_references(
                 title: text(&m.title),
                 authors: m.authors,
                 year: m.year,
-                url: text(&m.url),
+                // A paper added from disk has its path here, which is nobody else's business.
+                url: text(&m.url).filter(|u| u.starts_with("https://") || u.starts_with("http://")),
                 full_text: m.full_text,
                 quoted: synthesis.claims.iter().any(|c| is_quoted(c, id)),
             }
@@ -385,7 +387,8 @@ fn render_references(references: &[Reference]) -> String {
         let lines: Vec<String> = group
             .iter()
             .map(|r| {
-                let parts = [Some(&r.label), r.title.as_ref(), r.url.as_ref()];
+                let title = r.title.as_ref().filter(|t| **t != r.label);
+                let parts = [Some(&r.label), title, r.url.as_ref()];
                 let parts: Vec<&str> = parts.into_iter().flatten().map(String::as_str).collect();
                 let text = if r.full_text == Some(false) { " (abstract only)" } else { "" };
                 format!("- {}{text}", parts.join(". "))
