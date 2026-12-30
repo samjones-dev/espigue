@@ -270,24 +270,13 @@ fn figures(text: &str) -> BTreeSet<String> {
     found
 }
 
-/// True when `chars[start..end]` is a year: a whole number from 1900 to 2035 with
-/// no unit after it. A word may follow only when one such as "in" comes before:
-/// "in 2026 the" is a year, "with 2000 agents" is not.
+/// True when `chars[start..end]` is a year: a whole number from 1950 to 2035 with
+/// no unit joined to it, as in "2024%". 2000 is left out, because here it is far
+/// more often a count.
 fn is_year(chars: &[char], start: usize, end: usize) -> bool {
     let number: String = chars[start..end].iter().collect();
-    if number.len() != 4 || !number.parse().is_ok_and(|n: u32| (1900..=2035).contains(&n)) {
-        return false;
-    }
-    let rest: String = chars[end..].iter().take(2).collect();
-    if rest.starts_with(|c: char| c == '%' || c.is_alphanumeric()) {
-        return false;
-    }
-    let word_follows = rest.starts_with([' ', '-']) && rest.ends_with(char::is_alphabetic);
-    let before: String = chars[..start].iter().collect();
-    let last = before.split_whitespace().next_back().unwrap_or("").to_lowercase();
-    !word_follows
-        || ["in", "since", "by", "from", "to", "until", "before", "after", "of", "late", "early"]
-            .contains(&last.as_str())
+    let in_range = number.parse().is_ok_and(|n: u32| (1950..=2035).contains(&n) && n != 2000);
+    in_range && !chars.get(end).is_some_and(|c| *c == '%' || c.is_alphanumeric())
 }
 
 /// Put [`UNQUOTED_FIGURE_MARK`] after the last claim marker of each sentence with
@@ -758,10 +747,14 @@ mod tests {
     fn only_a_bare_year_is_a_year() {
         let list = |t: &str| figures(t).into_iter().collect::<Vec<_>>();
         for (text, figure) in [("19.5% more", "19.5"), ("20.3 points", "20.3"), ("2048 tokens", "2048"),
-            ("with 2000 agents", "2000"), ("2000%", "2000"), ("at 1,950", "1950")] {
+            ("context of 2000 tokens", "2000"), ("to 2000 agents", "2000"), ("2024%", "2024"),
+            ("2024x", "2024"), ("at 1,950", "1950"), ("1949 items", "1949"), ("2036 items", "2036")] {
             assert_eq!(list(text), [figure], "{text}");
         }
-        assert!(list("In 2026 the field grew, as in 2024. Lee (2025) and since 2019-era work").is_empty());
+        for text in ["the 2024 survey", "a 2025 benchmark", "between 2023 and 2025", "during 2024",
+            "In 2026 the field grew. Lee (2025) and 2019-era work"] {
+            assert!(list(text).is_empty(), "{text}");
+        }
     }
 
     /// A quote too short to count does not vouch for a figure either.
