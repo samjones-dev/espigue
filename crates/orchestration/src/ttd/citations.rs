@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ttd::artifact::{Claim, ClaimQuote, SynthesisArtifact};
 use crate::ttd::emit::Reference;
+use crate::ttd::engine::split_sentences;
 
 /// Resolved metadata for one paper, parsed from the `papers` table row.
 ///
@@ -227,6 +228,108 @@ fn cite_group(pairs: &[Pair], labels: &BTreeMap<String, String>) -> Option<Strin
     Some(format!("({})", parts.join("; ")))
 }
 
+/// Follows a citation when the sentence holds a figure that is in none of the
+/// checked quotes of its findings.
+pub const UNQUOTED_FIGURE_MARK: &str = "‡";
+
+/// The figures in `text`, written one way: "2,071" as "2071", "45.70" as "45.7".
+///
+/// Years are left out, and so are digits that belong to a name, such as "Mem0",
+/// "GPT-4" or "2WikiMultiHop".
+fn figures(text: &str) -> BTreeSet<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
+    let letter = |i: usize| chars.get(i).is_some_and(|c| c.is_alphabetic());
+    let mut found = BTreeSet::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !digit(i) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut number = String::new();
+        while digit(i) || (matches!(chars.get(i), Some('.' | ',')) && digit(i + 1)) {
+            if chars[i] != ',' {
+                number.push(chars[i]);
+            }
+            i += 1;
+        }
+        let in_name = (start > 0 && (letter(start - 1) || chars[start - 1] == '_'))
+            || (start > 1 && chars[start - 1] == '-' && letter(start - 2))
+            || (letter(i) && letter(i + 1) && letter(i + 2));
+        let year = i - start == 4 && (number.starts_with("19") || number.starts_with("20"));
+        if in_name || year {
+            continue;
+        }
+        if number.contains('.') {
+            number.truncate(number.trim_end_matches('0').trim_end_matches('.').len());
+        }
+        found.insert(number);
+    }
+    found
+}
+
+/// Put [`UNQUOTED_FIGURE_MARK`] after the last claim marker of each sentence with
+/// a figure that no checked quote of its claims holds. `text` still has its raw
+/// `[Cx]` markers.
+///
+/// A sentence whose papers all lack a passage is left alone: each of them gets
+/// [`CITED_ONLY_MARK`].
+fn mark_unquoted_figures(text: &str, claims: &[Claim]) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let mut rest = line;
+        for sentence in split_sentences(line) {
+            let at = rest.find(&sentence).unwrap_or(0);
+            out.push_str(&rest[..at]);
+            rest = &rest[at + sentence.len()..];
+            match unquoted_figure_position(&sentence, claims) {
+                Some(end) => {
+                    out.push_str(&sentence[..end]);
+                    out.push_str(UNQUOTED_FIGURE_MARK);
+                    out.push_str(&sentence[end..]);
+                }
+                None => out.push_str(&sentence),
+            }
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
+/// Where the mark goes in one sentence, or `None` when it needs none.
+fn unquoted_figure_position(sentence: &str, claims: &[Claim]) -> Option<usize> {
+    let mut cited: Vec<&Claim> = Vec::new();
+    let mut prose = String::new();
+    let mut end = None;
+    let mut from = 0;
+    while let Some(open) = sentence[from..].find('[').map(|i| from + i) {
+        let Some(close) = sentence[open..].find(']').map(|i| open + i) else { break };
+        prose.push_str(&sentence[from..open]);
+        for id in sentence[open + 1..close].split(',') {
+            if let Some(InternalId::Claim(n)) = parse_internal_id(id.trim())
+                && let Some(claim) = n.checked_sub(1).and_then(|i| claims.get(i))
+            {
+                cited.push(claim);
+                end = Some(close + 1);
+            }
+        }
+        from = close + 1;
+    }
+    prose.push_str(&sentence[from..]);
+    if !cited.iter().any(|c| c.sources.iter().any(|s| is_quoted(c, s))) {
+        return None;
+    }
+    let quoted: BTreeSet<String> = cited
+        .iter()
+        .flat_map(|c| &c.quotes)
+        .filter(|q| q.status.as_deref() == Some("verified"))
+        .flat_map(|q| figures(&q.text))
+        .collect();
+    if figures(&prose).is_subset(&quoted) { None } else { end }
+}
+
 /// An id the pipeline uses inside itself and a reader never sees defined.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum InternalId {
@@ -388,7 +491,9 @@ fn render_references(references: &[Reference]) -> String {
     let (quoted, cited_only): (Vec<&Reference>, Vec<&Reference>) =
         references.iter().partition(|r| r.quoted);
     let mut blocks = vec![format!(
-        "In the text, {CITED_ONLY_MARK} marks a paper cited with no checked quote for that point."
+        "In the text, {CITED_ONLY_MARK} marks a paper with no checked quote for that finding. \
+         {UNQUOTED_FIGURE_MARK} marks a sentence with a figure that is in none of the checked \
+         quotes for its findings. No mark does not mean that a quote backs the sentence."
     )];
     for (heading, group) in [("Quoted", quoted), ("Cited, not quoted", cited_only)] {
         if group.is_empty() {
@@ -442,9 +547,11 @@ pub fn apply_author_year_citations(
     let terms = source_terms(synthesis, meta);
 
     // 2. Replace inline markers in the narrative and its parsed statements (fork 1).
-    synthesis.narrative = replace_markers(&synthesis.narrative, &claim_pairs, &labels, &terms);
+    let marked = mark_unquoted_figures(&synthesis.narrative, &synthesis.claims);
+    synthesis.narrative = replace_markers(&marked, &claim_pairs, &labels, &terms);
     for stmt in &mut synthesis.narrative_statements {
-        stmt.text = replace_markers(&stmt.text, &claim_pairs, &labels, &terms);
+        let marked = mark_unquoted_figures(&stmt.text, &synthesis.claims);
+        stmt.text = replace_markers(&marked, &claim_pairs, &labels, &terms);
     }
 
     let leftover_ids = leftover_ids(&synthesis.narrative, &terms);
@@ -604,6 +711,34 @@ mod tests {
         assert!(is_quoted(&one, "p1"));
         one.quotes[0].text = "one two three four five six seven eight nine".into();
         assert!(!is_quoted(&one, "p1"));
+    }
+
+    #[test]
+    fn figures_are_read_one_way_and_names_are_not_figures() {
+        let list = |t: &str| figures(t).into_iter().collect::<Vec<_>>();
+        assert_eq!(list("2,071 items, 45.70%, 6–12% and 2.91x."), ["12", "2.91", "2071", "45.7", "6"]);
+        assert!(list("Mem0, GPT-4, WikiText-2 and 2WikiMultiHop in 2026.").is_empty());
+    }
+
+    /// The mark shows when no quote holds a figure, and only then.
+    #[test]
+    fn a_figure_in_no_quote_is_marked() {
+        let mut m = BTreeMap::new();
+        m.insert("p1".to_string(), meta(&["A Smith"], Some(2020)));
+        m.insert("p2".to_string(), meta(&["B Jones"], Some(2020)));
+        let mut one = claim("one", &["p1"]);
+        one.quotes[0].text = "It rose by 45.7 percent in all of the ten tests".into();
+        let mut two = claim("two", &["p2"]);
+        two.quotes.clear();
+        let raw = "It rose 45.70% [C1]. It worked in 252 of 270 tries [C1], they say.\n\n\
+                   It rose [C1]. It fell 9% [C2].";
+        let mut art = artifact_with(vec![one, two], raw);
+        apply_author_year_citations(&mut art, &m);
+        assert_eq!(
+            art.narrative.split("\n\n## References").next().unwrap(),
+            "It rose 45.70% (Smith, 2020). It worked in 252 of 270 tries (Smith, 2020)‡, they say.\n\n\
+             It rose (Smith, 2020). It fell 9% (Jones, 2020†)."
+        );
     }
 
     /// Smith is C1 and Jones is C2.
