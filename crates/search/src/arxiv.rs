@@ -153,9 +153,18 @@ impl ArxivClient {
     ///
     /// On HTTP non-2xx returns `Err(AlzinaError::Search { degraded: true, ... })`.
     pub async fn search(&self, query: &str) -> AlzinaResult<Vec<ArxivResult>> {
+        self.search_up_to(query, self.config.limit).await
+    }
+
+    /// [`search`](Self::search) with a caller-chosen result limit.
+    pub async fn search_up_to(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> AlzinaResult<Vec<ArxivResult>> {
         self.rate_limit_gate().await;
 
-        let limit_str = self.config.limit.to_string();
+        let limit_str = limit.to_string();
         let url = format!("{}/query", self.config.base_url.trim_end_matches('/'));
 
         let resp = self

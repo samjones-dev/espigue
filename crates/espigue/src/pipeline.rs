@@ -29,6 +29,10 @@ use search::{
 
 use crate::context::LitContext;
 
+#[cfg(test)]
+#[path = "search_lanes_tests.rs"]
+mod search_lanes_tests;
+
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 /// Hard server-side cap on `top_k`.
@@ -611,7 +615,7 @@ async fn run_three_lane_fusion(
     let top_k = top_k.clamp(1, TOP_K_HARD_CAP);
     let fusion_start = std::time::Instant::now();
 
-    // Embed query once (shared across arxiv + S2 cosine ranking).
+    // Embed query once, for the local lane.
     let embed_start = std::time::Instant::now();
     let query_vec = match embedder.embed(query, EmbeddingTask::Query).await {
         Ok(v) => v,
@@ -637,13 +641,8 @@ async fn run_three_lane_fusion(
 
     let arxiv_start = std::time::Instant::now();
     let s2_start = std::time::Instant::now();
-    let internal_start = std::time::Instant::now();
 
-    let (
-        (arxiv_hits, arxiv_degraded),
-        (s2_hits, s2_degraded),
-        (internal_hits, internal_degraded),
-    ) = tokio::join!(
+    let ((arxiv_hits, arxiv_degraded), (s2_hits, s2_degraded)) = tokio::join!(
         // ── arxiv lane ──────────────────────────────────────────────────────
         async {
             if policy == RetrievalPolicy::LocalOnly {
@@ -651,7 +650,8 @@ async fn run_three_lane_fusion(
             } else {
                 run_arxiv_lane_for_synthesize(
                     query,
-                    &query_vec,
+                    top_k,
+                    &ctx.arxiv_client,
                     lit_store,
                     embedder.as_ref(),
                     Some(ctx.lit_pool.as_ref()),
@@ -678,40 +678,43 @@ async fn run_three_lane_fusion(
                 .await
             }
         },
-        // ── Lit-corpus kNN lane ─────────────────────────────────────────────
-        async {
-            if policy == RetrievalPolicy::LocalOnly || warm_internal_lane_enabled() {
-                match lit_store
-                    .search(&query_vec, top_k, &VectorFilters::default())
-                    .await
-                {
-                    Ok(vec_hits) => {
-                        let hits: Vec<base::SearchResultHit> = vec_hits
-                            .into_iter()
-                            .map(|h| base::SearchResultHit {
-                                source_type: h.metadata.source_type.clone(),
-                                source_id: h.metadata.source_id.clone(),
-                                source_agent: h.metadata.source_agent.clone(),
-                                source_date: h.metadata.source_date.clone(),
-                                domain: h.metadata.domain.clone(),
-                                content: h.metadata.content_preview.clone(),
-                                content_preview: h.metadata.content_preview,
-                                relevance: h.similarity,
-                            })
-                            .collect();
-                        (hits, None)
-                    }
-                    Err(e) => {
-                        let reason = format!("lit kNN lane failed: {e}");
-                        tracing::warn!(query = %query, error = %e, "synthesize: lit kNN lane error");
-                        (vec![], Some(reason))
-                    }
-                }
-            } else {
-                (vec![], None)
+    );
+
+    // ── Lit-corpus kNN lane ─────────────────────────────────────────────────
+    // Runs after the live lanes have saved their papers, so papers new today
+    // and papers from earlier runs compete for the same local votes.
+    let internal_start = std::time::Instant::now();
+    let search_local = policy == RetrievalPolicy::LocalOnly || warm_internal_lane_enabled();
+    let (internal_hits, internal_degraded) = if search_local {
+        match lit_store
+            .search(&query_vec, top_k, &VectorFilters::default())
+            .await
+        {
+            Ok(vec_hits) => {
+                let hits: Vec<base::SearchResultHit> = vec_hits
+                    .into_iter()
+                    .map(|h| base::SearchResultHit {
+                        source_type: h.metadata.source_type.clone(),
+                        source_id: h.metadata.source_id.clone(),
+                        source_agent: h.metadata.source_agent.clone(),
+                        source_date: h.metadata.source_date.clone(),
+                        domain: h.metadata.domain.clone(),
+                        content: h.metadata.content_preview.clone(),
+                        content_preview: h.metadata.content_preview,
+                        relevance: h.similarity,
+                    })
+                    .collect();
+                (hits, None)
+            }
+            Err(e) => {
+                let reason = format!("lit kNN lane failed: {e}");
+                tracing::warn!(query = %query, error = %e, "synthesize: lit kNN lane error");
+                (vec![], Some(reason))
             }
         }
-    );
+    } else {
+        (vec![], None)
+    };
 
     tracing::info!(
         target: "ttd_perf",
@@ -1086,27 +1089,18 @@ fn spawn_fulltext_promotion(
     promotion_handles
 }
 
-/// arxiv lane — abstract-first, skip-if-ingested. Full-text promotion fires
-/// later on top-k hits.
+/// arxiv lane — returns arXiv's own hits in arXiv's order, and saves their
+/// abstracts (skip-if-ingested). Full-text promotion fires later on top-k hits.
 async fn run_arxiv_lane_for_synthesize(
     query: &str,
-    query_vec: &[f32],
+    top_k: usize,
+    client: &search::ArxivClient,
     lit_store: &search::SqliteVecStore,
     embedder: &dyn base::EmbeddingService,
     lit_pool: Option<&sqlx::SqlitePool>,
     gateway: &Arc<search::LitGateway>,
 ) -> (Vec<search::ArxivHit>, Option<String>) {
-    use base::{VectorFilters, VectorStore};
-    use search::{Acquire, ArxivClient, ArxivConfig, Endpoint};
-
-    let client = match ArxivClient::new(ArxivConfig::default()) {
-        Ok(c) => c,
-        Err(e) => {
-            let r = format!("arxiv client build failed: {e}");
-            tracing::warn!(error = %e, "synthesize: arxiv client init failed");
-            return (vec![], Some(r));
-        }
-    };
+    use search::{Acquire, Endpoint};
 
     // Live probes 2026-07-02/03: this call was single-shot — one transport
     // blip degraded the arXiv lane for the whole run, twice in a row. Route
@@ -1121,7 +1115,7 @@ async fn run_arxiv_lane_for_synthesize(
                 Acquire::BudgetExhausted => Err(search::RetryAdvice::Fatal(
                     "arxiv per-run call budget exhausted — lane degraded to local".into(),
                 )),
-                Acquire::Proceed => client.search(query).await.map_err(|e| {
+                Acquire::Proceed => client.search_up_to(query, top_k).await.map_err(|e| {
                     let msg = e.to_string();
                     if live_lane_error_is_transient(&msg) {
                         search::RetryAdvice::Retry { error: msg, retry_after: None }
@@ -1192,25 +1186,16 @@ async fn run_arxiv_lane_for_synthesize(
         );
     }
 
-    let filters = VectorFilters::default();
-    let vec_hits = match lit_store.search(query_vec, 10, &filters).await {
-        Ok(h) => h,
-        Err(e) => {
-            let r = format!("arxiv kNN search failed: {e}");
-            tracing::warn!(error = %e, "synthesize: arxiv kNN failed");
-            return (vec![], Some(r));
-        }
-    };
-
-    let hits = vec_hits
+    let hits = arxiv_results
         .into_iter()
-        .map(|h| search::ArxivHit {
-            arxiv_id: h.metadata.source_id.clone(),
-            title: h.metadata.section.clone().unwrap_or_else(|| h.metadata.source_id.clone()),
-            section: h.metadata.section.unwrap_or_default(),
-            content: h.metadata.content_preview.clone(),
-            content_preview: base::truncate_for_preview(&h.metadata.content_preview),
-            relevance: h.similarity,
+        .enumerate()
+        .map(|(i, r)| search::ArxivHit {
+            arxiv_id: format!("arxiv:{}", r.arxiv_id),
+            title: r.title,
+            section: "Abstract".to_string(),
+            content_preview: base::truncate_for_preview(&r.abstract_text),
+            content: r.abstract_text,
+            relevance: 1.0 / (i + 1) as f32,
         })
         .collect();
 

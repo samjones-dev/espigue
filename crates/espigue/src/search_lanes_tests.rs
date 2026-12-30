@@ -1,0 +1,230 @@
+//! Tests of the path from live search to the panel, against mock services.
+//! A child of `pipeline` so it can reach the private lane functions.
+
+use super::*;
+use crate::context::ContextConfig;
+use base::error::AlzinaResult;
+use search::{ArxivClient, ArxivConfig, ArxivResult, LitGateway, S2Client, S2Config};
+use serde_json::json;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const DIM: usize = 256;
+
+/// Embeds text as a bag of words, so similarity is word overlap.
+struct WordEmbedder;
+
+#[async_trait::async_trait]
+impl base::EmbeddingService for WordEmbedder {
+    async fn embed(&self, text: &str, _task: EmbeddingTask) -> AlzinaResult<Vec<f32>> {
+        let mut v = vec![0.0f32; DIM];
+        for w in text
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+        {
+            let h = w
+                .bytes()
+                .fold(5381usize, |h, b| h.wrapping_mul(33) ^ b as usize);
+            v[h % DIM] += 1.0;
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        Ok(v.into_iter().map(|x| x / norm).collect())
+    }
+
+    async fn embed_batch(
+        &self,
+        texts: &[String],
+        task: EmbeddingTask,
+    ) -> AlzinaResult<Vec<Vec<f32>>> {
+        let mut out = Vec::new();
+        for t in texts {
+            out.push(self.embed(t, task).await?);
+        }
+        Ok(out)
+    }
+
+    fn dimensions(&self) -> usize {
+        DIM
+    }
+}
+
+/// Mock arXiv and Semantic Scholar servers plus a context that points at them.
+struct Rig {
+    arxiv: MockServer,
+    s2: MockServer,
+    ctx: LitContext,
+    _dir: tempfile::TempDir,
+}
+
+/// `calls` is the per-run budget of each search service. Full-text budgets are
+/// zero, so nothing here can reach a real host.
+async fn rig(calls: usize) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lit.db");
+    let mut cfg = ContextConfig::new(&db, "test-key".into());
+    cfg.embedding_dim = DIM;
+    cfg.rerank_model = None;
+    let mut ctx = LitContext::open(cfg).await.unwrap();
+
+    let arxiv = MockServer::start().await;
+    let s2 = MockServer::start().await;
+    ctx.embedder = Arc::new(WordEmbedder);
+    ctx.arxiv_client = Arc::new(
+        ArxivClient::new(ArxivConfig {
+            base_url: arxiv.uri(),
+            min_interval_ms: 0,
+            ..ArxivConfig::default()
+        })
+        .unwrap(),
+    );
+    ctx.s2_client = Arc::new(
+        S2Client::with_config(
+            S2Config { base_url: s2.uri(), min_interval_ms: 0, ..S2Config::default() },
+            true,
+        )
+        .unwrap(),
+    );
+    ctx.gateway = Arc::new(LitGateway::new_with_pdf(calls, 0, calls, 0, true));
+    Rig { arxiv, s2, ctx, _dir: dir }
+}
+
+/// An Atom feed of `(arxiv id, title)` in the given order.
+fn feed(papers: &[(&str, &str)]) -> ResponseTemplate {
+    let entries: String = papers
+        .iter()
+        .map(|(id, title)| {
+            format!(
+                "<entry><id>http://arxiv.org/abs/{id}v1</id><title>{title}</title>\
+                 <summary>Abstract of {title}</summary>\
+                 <published>2024-01-01T00:00:00Z</published>\
+                 <author><name>A. Author</name></author></entry>"
+            )
+        })
+        .collect();
+    ResponseTemplate::new(200).set_body_string(format!(
+        "<?xml version=\"1.0\"?><feed xmlns=\"http://www.w3.org/2005/Atom\">{entries}</feed>"
+    ))
+}
+
+/// A Semantic Scholar search reply of `(id, arxiv id, title)`.
+fn s2_reply(papers: &[(&str, Option<&str>, &str)]) -> ResponseTemplate {
+    let data: Vec<_> = papers
+        .iter()
+        .map(|(id, arxiv, title)| {
+            json!({
+                "paperId": id,
+                "title": title,
+                "abstract": format!("Abstract of {title}"),
+                "year": 2024,
+                "citationCount": 1,
+                "authors": [{"name": "A. Author"}],
+                "externalIds": arxiv.map(|a| json!({"ArXiv": a})).unwrap_or(json!({})),
+            })
+        })
+        .collect();
+    ResponseTemplate::new(200).set_body_json(json!({ "data": data }))
+}
+
+async fn mount_arxiv(server: &MockServer, reply: ResponseTemplate) {
+    Mock::given(method("GET")).and(path("/query")).respond_with(reply).mount(server).await;
+}
+
+async fn mount_s2(server: &MockServer, reply: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path("/paper/search"))
+        .respond_with(reply)
+        .mount(server)
+        .await;
+}
+
+/// Store one abstract in the local corpus.
+async fn store_paper(ctx: &LitContext, arxiv_id: &str, title: &str, abstract_text: &str) {
+    let meta = ArxivResult {
+        arxiv_id: arxiv_id.into(),
+        title: title.into(),
+        abstract_text: abstract_text.into(),
+        authors: vec!["A. Author".into()],
+        published: "2020-01-01T00:00:00Z".into(),
+    };
+    search::persist_arxiv_abstract(&ctx.lit_pool, &ctx.lit_store, ctx.embedder.as_ref(), &meta)
+        .await
+        .unwrap();
+}
+
+fn ids(hits: &[FusedHit]) -> Vec<&str> {
+    hits.iter().map(|h| h.source_id.as_str()).collect()
+}
+
+// ── #38: the arXiv lane returns arXiv's papers ─────────────────────────────
+
+#[tokio::test]
+async fn arxiv_lane_returns_the_feed_in_feed_order() {
+    let r = rig(5).await;
+    // The local corpus matches the query far better than the feed does.
+    for i in 0..12 {
+        store_paper(&r.ctx, &format!("1001.{i:05}"), "bee waggle dance", "bee waggle dance").await;
+    }
+    mount_arxiv(
+        &r.arxiv,
+        feed(&[("2401.00003", "Third"), ("2401.00001", "First"), ("2401.00002", "Second")]),
+    )
+    .await;
+
+    let (hits, degraded) = run_arxiv_lane_for_synthesize(
+        "bee waggle dance",
+        7,
+        &r.ctx.arxiv_client,
+        &r.ctx.lit_store,
+        r.ctx.embedder.as_ref(),
+        Some(r.ctx.lit_pool.as_ref()),
+        &r.ctx.gateway,
+    )
+    .await;
+
+    assert_eq!(degraded, None);
+    let got: Vec<_> = hits.iter().map(|h| (h.arxiv_id.as_str(), h.title.as_str())).collect();
+    assert_eq!(
+        got,
+        [
+            ("arxiv:2401.00003", "Third"),
+            ("arxiv:2401.00001", "First"),
+            ("arxiv:2401.00002", "Second"),
+        ]
+    );
+    assert_eq!(hits[0].content, "Abstract of Third");
+    // The lane asks arXiv for as many papers as the caller wants.
+    let sent = &r.arxiv.received_requests().await.unwrap()[0];
+    assert!(sent.url.query().unwrap().contains("max_results=7"), "{}", sent.url);
+}
+
+/// The local lane searches after the live lanes save, so a paper new today can
+/// win a local vote: here it overtakes the off-topic paper arXiv put first.
+#[tokio::test]
+async fn todays_papers_compete_for_local_votes() {
+    let r = rig(5).await;
+    for i in 0..3 {
+        store_paper(&r.ctx, &format!("1001.0000{i}"), "bee foraging", "bee foraging").await;
+    }
+    mount_arxiv(&r.arxiv, feed(&[("2401.00009", "Other"), ("2401.00001", "bee dance")])).await;
+    mount_s2(&r.s2, s2_reply(&[])).await;
+
+    let (hits, _, _) =
+        run_three_lane_fusion(&r.ctx, "bee dance", 10, RetrievalPolicy::Live).await;
+    assert_eq!(ids(&hits)[..2], ["arxiv:2401.00001", "arxiv:2401.00009"]);
+}
+
+/// A paper new today, found by both services and then by the local search over
+/// what they saved, is one entry and comes first.
+#[tokio::test]
+async fn paper_found_by_every_lane_appears_once_and_first() {
+    let r = rig(5).await;
+    store_paper(&r.ctx, "1001.00001", "bee foraging", "bee foraging").await;
+    mount_arxiv(&r.arxiv, feed(&[("2401.00009", "Other"), ("2401.00001", "bee dance")])).await;
+    mount_s2(&r.s2, s2_reply(&[("abc", Some("2401.00001"), "bee dance")])).await;
+
+    let (hits, _, _) =
+        run_three_lane_fusion(&r.ctx, "bee dance", 10, RetrievalPolicy::Live).await;
+
+    assert_eq!(ids(&hits), ["arxiv:2401.00001", "arxiv:2401.00009", "arxiv:1001.00001"]);
+}

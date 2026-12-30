@@ -11,8 +11,8 @@
 //! - Inlines the `1/(k + rank)` math rather than exposing `hybrid.rs`'s private
 //!   `fuse_rrf_with_recency` function (Open Question 1, RESOLVED in
 //!   21-RESEARCH.md). `hybrid.rs` is NOT modified.
-//! - Dedup is by `(source_type, source_id)` key. Keys `"internal"`, `"arxiv"`,
-//!   `"s2"` never collide (21-RESEARCH.md Pattern 6 key constraint).
+//! - Dedup is by canonical paper id (`arxiv:…`, `s2:…`, `local:…`), so a paper
+//!   found by several lanes is one entry with a vote from each.
 //! - The quality gate uses `QualityThresholds::default()` (per-result floor
 //!   0.3, mean 0.48, concentration 0.6, unique sources 3). The 0.3 floor is
 //!   locked for the lit path; do NOT construct a custom threshold or raise to
@@ -35,11 +35,11 @@ pub const RRF_K_DEFAULT: f32 = 60.0;
 
 // ── Input hit types ───────────────────────────────────────────────────────────
 
-/// A ranked arxiv or ar5iv hit with its cosine similarity to the query.
+/// One paper as arXiv ranked it.
 ///
-/// `arxiv_id` is the bare arxiv identifier (no URL prefix, no version suffix),
-/// e.g. `"2105.14103"`. The `content` and `content_preview` fields hold the
-/// raw chunk text and truncated preview respectively.
+/// `arxiv_id` is the canonical paper id, e.g. `"arxiv:2105.14103"`. The
+/// `content` and `content_preview` fields hold the abstract and its truncated
+/// preview.
 #[derive(Debug, Clone)]
 pub struct ArxivHit {
     pub arxiv_id: String,
@@ -50,10 +50,10 @@ pub struct ArxivHit {
     pub relevance: f32,
 }
 
-/// A ranked Semantic Scholar hit with its cosine similarity to the query.
+/// One paper as Semantic Scholar ranked it.
 ///
-/// `paper_id` is the bare S2 identifier (no `"s2:"` prefix), e.g.
-/// `"204e3073870fae3d05bcbc2f6a8e263d9b72e776"`. The `content` and
+/// `paper_id` is the canonical paper id: `"arxiv:…"` when S2 knows the arXiv
+/// id, else `"s2:…"`. The `content` and
 /// `content_preview` fields hold the abstract text and truncated preview.
 #[derive(Debug, Clone)]
 pub struct S2Hit {
@@ -86,8 +86,6 @@ pub struct FusedHit {
 
 // ── Internal ──────────────────────────────────────────────────────────────────
 
-type SourceKey = (String, String);
-
 /// Reciprocal Rank Fusion kernel: the score contribution of a hit at 1-based
 /// `rank` under smoothing constant `rrf_k`. Single source for the `1/(k+rank)`
 /// math previously inlined once per lane in [`fuse_rrf_three_lane`].
@@ -100,10 +98,12 @@ fn rrf_delta(rrf_k: f32, rank: usize) -> f32 {
     1.0 / (rrf_k + rank as f32)
 }
 
-// Accumulates RRF scoring data for a unique (source_type, source_id) pair.
+// Accumulates RRF scoring data for one paper.
 struct AccRow {
     rrf_score: f32,
-    // Payload: whichever lane contributed first wins for display fields.
+    source_type: String,
+    // Payload: the first lane to know the title sets it; the fullest text wins,
+    // so a local 200-character preview never hides a live lane's abstract.
     title: String,
     section: Option<String>,
     content: String,
@@ -117,73 +117,88 @@ struct AccRow {
 /// `rrf_k` is the rank-smoothing constant (use `60.0` per synthesis §5.7).
 ///
 /// The returned hits are sorted by RRF score descending and normalised so the
-/// top hit has `relevance = 1.0`. Dedup is by `(source_type, source_id)`.
+/// top hit has `relevance = 1.0`.
 ///
-/// ## Key constraint
-///
-/// `"internal"`, `"arxiv"`, and `"s2"` source keys never collide with each
-/// other, so a paper appearing in both the S2 lane and the internal hybrid
-/// lane (because it was previously indexed locally) would be treated as TWO
-/// separate entries. This is intentional — the fuser's job is to present the
-/// best-ranked hits; the UI layer can deduplicate by content if desired.
+/// Every lane must carry canonical paper ids: they alone are the dedup key, so
+/// a paper found by two lanes is one entry with two votes.
 pub fn fuse_rrf_three_lane(
     internal_hits: &[SearchResultHit],
     arxiv_hits: &[ArxivHit],
     s2_hits: &[S2Hit],
     rrf_k: f32,
 ) -> Vec<FusedHit> {
-    let mut order: Vec<SourceKey> = Vec::new();
-    let mut rows: HashMap<SourceKey, AccRow> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut rows: HashMap<String, AccRow> = HashMap::new();
+
+    let mut vote = |id: &str, rank: usize, hit: AccRow| {
+        let entry = rows.entry(id.to_string()).or_insert_with(|| {
+            order.push(id.to_string());
+            AccRow {
+                rrf_score: 0.0,
+                source_type: hit.source_type.clone(),
+                title: String::new(),
+                section: hit.section.clone(),
+                content: String::new(),
+                content_preview: String::new(),
+            }
+        });
+        entry.rrf_score += rrf_delta(rrf_k, rank);
+        if entry.title.is_empty() {
+            entry.title = hit.title;
+        }
+        if hit.content.len() > entry.content.len() {
+            entry.content = hit.content;
+            entry.content_preview = hit.content_preview;
+            entry.section = hit.section;
+        }
+    };
 
     // Lane 1: internal hybrid hits (source_type comes from the hit itself).
     for (i, h) in internal_hits.iter().enumerate() {
-        let key = (h.source_type.clone(), h.source_id.clone());
-        let delta = rrf_delta(rrf_k, i + 1);
-        let entry = rows.entry(key.clone()).or_insert_with(|| {
-            order.push(key.clone());
+        vote(
+            &h.source_id,
+            i + 1,
             AccRow {
                 rrf_score: 0.0,
+                source_type: h.source_type.clone(),
                 title: String::new(),
                 section: None,
                 content: h.content.clone(),
                 content_preview: h.content_preview.clone(),
-            }
-        });
-        entry.rrf_score += delta;
+            },
+        );
     }
 
-    // Lane 2: arxiv hits — source_type = "arxiv", source_id = arxiv_id.
+    // Lane 2: arxiv hits.
     for (i, h) in arxiv_hits.iter().enumerate() {
-        let key = ("arxiv".to_string(), h.arxiv_id.clone());
-        let delta = rrf_delta(rrf_k, i + 1);
-        let entry = rows.entry(key.clone()).or_insert_with(|| {
-            order.push(key.clone());
+        vote(
+            &h.arxiv_id,
+            i + 1,
             AccRow {
                 rrf_score: 0.0,
+                source_type: "arxiv".to_string(),
                 title: h.title.clone(),
                 section: Some(h.section.clone()),
                 content: h.content.clone(),
                 content_preview: h.content_preview.clone(),
-            }
-        });
-        entry.rrf_score += delta;
+            },
+        );
     }
 
-    // Lane 3: S2 hits — source_type = "s2", source_id = paper_id.
+    // Lane 3: S2 hits.
     for (i, h) in s2_hits.iter().enumerate() {
-        let key = ("s2".to_string(), h.paper_id.clone());
-        let delta = rrf_delta(rrf_k, i + 1);
-        let entry = rows.entry(key.clone()).or_insert_with(|| {
-            order.push(key.clone());
+        vote(
+            &h.paper_id,
+            i + 1,
             AccRow {
                 rrf_score: 0.0,
+                source_type: "s2".to_string(),
                 title: h.title.clone(),
                 section: None,
                 content: h.content.clone(),
                 content_preview: h.content_preview.clone(),
-            }
-        });
-        entry.rrf_score += delta;
+            },
+        );
     }
 
     if rows.is_empty() {
@@ -191,7 +206,7 @@ pub fn fuse_rrf_three_lane(
     }
 
     // Build the scored list, preserving insertion order for stable tie-breaking.
-    let mut scored: Vec<(SourceKey, f32)> = order
+    let mut scored: Vec<(String, f32)> = order
         .iter()
         .map(|k| (k.clone(), rows[k].rrf_score))
         .collect();
@@ -213,8 +228,8 @@ pub fn fuse_rrf_three_lane(
                 0.0
             };
             FusedHit {
-                source_type: key.0,
-                source_id: key.1,
+                source_type: row.source_type,
+                source_id: key,
                 title: row.title,
                 section: row.section,
                 content: row.content,
@@ -466,10 +481,8 @@ mod tests {
 
     // ── rrf_dedup ─────────────────────────────────────────────────────────
     //
-    // Three lanes with an overlapping id dedup by (source_type, source_id).
-    // arxiv ("arxiv", id) and s2 ("s2", id) and internal ("internal", id) never
-    // collide. The fused list must be sorted by RRF score descending and
-    // normalised top → 1.0.
+    // Three lanes dedup by canonical paper id. The fused list must be sorted by
+    // RRF score descending and normalised top → 1.0.
 
     #[test]
     fn rrf_dedup() {
@@ -514,24 +527,31 @@ mod tests {
             fused[0].relevance
         );
 
-        // Verify no source_type collision between arxiv and s2 even if ids match
-        let arxiv_hit = fuse_rrf_three_lane(
+        // A paper found by two lanes is one entry, whatever lane found it.
+        let both = fuse_rrf_three_lane(
             &[],
-            &[make_arxiv("same-id")],
-            &[S2Hit {
-                paper_id: "same-id".into(),
-                title: "S2 paper".into(),
-                content: "s2 content".into(),
-                content_preview: "s2 preview".into(),
-                relevance: 0.6,
-            }],
+            &[make_arxiv("arxiv:only-arxiv"), make_arxiv("arxiv:both")],
+            &[make_s2("arxiv:both")],
             60.0,
         );
-        // ("arxiv", "same-id") and ("s2", "same-id") are two distinct keys
-        assert_eq!(arxiv_hit.len(), 2, "arxiv and s2 same bare id must NOT dedup");
-        let types: Vec<&str> = arxiv_hit.iter().map(|h| h.source_type.as_str()).collect();
-        assert!(types.contains(&"arxiv"), "arxiv source_type must be present");
-        assert!(types.contains(&"s2"), "s2 source_type must be present");
+        let ids: Vec<&str> = both.iter().map(|h| h.source_id.as_str()).collect();
+        assert_eq!(ids, ["arxiv:both", "arxiv:only-arxiv"], "two votes beat one");
+    }
+
+    /// A paper the local lane also finds keeps its live title and abstract.
+    #[test]
+    fn local_preview_does_not_hide_the_live_abstract() {
+        let mut live = make_arxiv("arxiv:1");
+        live.content = "abstract ".repeat(50);
+        let fused = fuse_rrf_three_lane(
+            &[make_internal("arxiv", "arxiv:1")],
+            std::slice::from_ref(&live),
+            &[],
+            60.0,
+        );
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].title, live.title);
+        assert_eq!(fused[0].content, live.content);
     }
 
     // ── weak_retrieval_degrades ────────────────────────────────────────────

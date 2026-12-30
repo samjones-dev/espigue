@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use base::EmbeddingService;
 use orchestration::AgentExecutor;
-use search::{JinaRerankService, LitGateway, S2Client, SqliteVecStore};
+use search::{ArxivClient, ArxivConfig, JinaRerankService, LitGateway, S2Client, SqliteVecStore};
 
 use crate::claude_code::ClaudeCodeExecutor;
 use crate::openrouter::embeddings::{OpenRouterEmbeddingService, DEFAULT_DIMENSIONS, DEFAULT_MODEL};
@@ -52,6 +52,8 @@ pub struct LitContext {
     pub embedder: Arc<dyn EmbeddingService>,
     /// Generation executor for the TTD stages (OpenRouter chat).
     pub executor: Arc<dyn AgentExecutor>,
+    /// arXiv search client.
+    pub arxiv_client: Arc<ArxivClient>,
     /// Semantic Scholar client. Always present, but `is_enabled() == false`
     /// when `S2_API_KEY` is absent — `enrich` then returns empty (clean
     /// degrade, never an anonymous live call).
@@ -173,6 +175,11 @@ impl LitContext {
             Backend::ClaudeCode => Arc::new(ClaudeCodeExecutor::new()),
         };
 
+        let arxiv_client = Arc::new(
+            ArxivClient::new(ArxivConfig::default())
+                .map_err(|e| anyhow::anyhow!("arXiv client build: {e}"))?,
+        );
+
         // S2 client honours S2_API_KEY: keyed → live, unkeyed → disabled.
         let s2_client = Arc::new(
             search::s2_client_for_lit()
@@ -196,6 +203,7 @@ impl LitContext {
             lit_store,
             embedder,
             executor,
+            arxiv_client,
             s2_client,
             reranker,
             gateway,
