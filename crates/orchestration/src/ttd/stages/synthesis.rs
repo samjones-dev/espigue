@@ -519,6 +519,17 @@ impl GapResolve<SynthesisArtifact> for SynthesisGapResolve {
         match apply_synthesis_patch(draft, &patch_output) {
             Ok(refined) => return Ok(refined),
             Err(patch_err) => {
+                // #24: the v2/v3 prompt asks for a full <synthesis>, not a
+                // <patch>. Use that answer instead of paying for it twice.
+                // One without claims would wipe the draft, so ask again.
+                if extract_xml_block(&patch_output, "patch").is_none() {
+                    let full = parse_synthesis_xml(
+                        &patch_output, &self.model, &draft.prompt_version, self.profile,
+                    );
+                    if let Some(refined) = full.ok().filter(|s| !s.claims.is_empty()) {
+                        return Ok(refined);
+                    }
+                }
                 tracing::debug!(
                     error = %patch_err,
                     "SynthesisGapResolve: patch failed — trying full-regen fallback"
@@ -2659,6 +2670,70 @@ mod tests {
             let multibyte_unterminated = "<gaps><gap><description>café — naïve</description>";
             let r = std::panic::catch_unwind(|| super::super::parse_gaps_xml(multibyte_unterminated));
             assert!(r.is_ok(), "F4: synthesis must not PANIC on multibyte/unterminated input");
+        }
+    }
+
+    /// Returns `replies` in order (the last one repeats) and records each task.
+    struct Scripted {
+        replies: Vec<&'static str>,
+        tasks: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl AgentExecutor for Scripted {
+        async fn execute(
+            &self,
+            _a: &base::identity::AgentId,
+            _i: &str,
+            _m: &str,
+            task: &str,
+        ) -> base::AlzinaResult<String> {
+            let mut tasks = self.tasks.lock().unwrap();
+            let reply = self.replies[tasks.len().min(self.replies.len() - 1)];
+            tasks.push(task.to_string());
+            Ok(reply.to_string())
+        }
+    }
+
+    const OLD_SYNTHESIS: &str = r#"<synthesis><narrative>N</narrative><claims><claim id="C1"><text>Old.</text><sources><source id="arxiv:2105.14103"/></sources></claim></claims></synthesis>"#;
+    const NEW_SYNTHESIS: &str = r#"<synthesis><narrative>N</narrative><claims><claim id="C1"><text>New.</text><sources><source id="arxiv:2105.14103"/></sources></claim></claims></synthesis>"#;
+
+    /// Resolve a one-claim draft in the v3 profile; return claim texts and call count.
+    async fn resolve_v3(replies: Vec<&'static str>) -> (Vec<String>, usize) {
+        let profile = PromptProfile::V3LitReviewLong;
+        let scripted = Arc::new(Scripted { replies, tasks: Default::default() });
+        let exec: Arc<dyn AgentExecutor> = scripted.clone();
+        let resolver = SynthesisGapResolve { agent_id: "a".into(), model: "m".into(), profile };
+        let draft = parse_synthesis_xml(OLD_SYNTHESIS, "m", "v", profile).unwrap();
+        let gaps = [IdentifiedGap { description: "g".into(), query: "q".into() }];
+        let hits = [RetrievedContext {
+            source_id: "arxiv:2105.14104".into(),
+            content: "body".into(),
+            section: None,
+        }];
+        let out = resolver
+            .resolve(&draft, &FitnessEval::new(vec![]), &gaps, &hits, &exec, &make_config())
+            .await
+            .unwrap();
+        let calls = scripted.tasks.lock().unwrap().len();
+        (out.claims.into_iter().map(|c| c.text).collect(), calls)
+    }
+
+    /// #24: a full <synthesis> in the first reply is the answer. One call, not two.
+    #[tokio::test]
+    async fn full_synthesis_in_first_reply_is_used() {
+        assert_eq!(resolve_v3(vec![NEW_SYNTHESIS]).await, (vec!["New.".to_string()], 1));
+    }
+
+    /// #24: an unusable first reply still gets a second attempt.
+    #[tokio::test]
+    async fn unusable_first_synthesis_reply_gets_a_second_attempt() {
+        for bad in [
+            "no xml here",
+            "<synthesis><claims><claim id=\"cut",
+            "<synthesis><narrative>N</narrative></synthesis>",
+        ] {
+            let got = resolve_v3(vec![bad, NEW_SYNTHESIS]).await;
+            assert_eq!(got, (vec!["New.".to_string()], 2), "first reply: {bad}");
         }
     }
 }
