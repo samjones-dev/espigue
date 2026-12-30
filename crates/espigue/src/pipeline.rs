@@ -1694,38 +1694,36 @@ fn fold_note(degraded: bool, notice: String, note: Option<String>) -> (bool, Str
 
 /// Characters of paper text that one gap search may add to a prompt.
 ///
-/// At the default of 10 hits each source gets 3,000: more than nearly every
-/// abstract, and about two thirds of a median body chunk. A step that brings back 30
-/// papers then adds about 90,000 characters, well inside the model's window.
-const GAP_TEXT_BUDGET: usize = 30_000;
+/// A chunk holds at most 8,000 and a median body chunk 4,400, so the default
+/// search, 10 chunks from fewer papers, nearly always fits whole. The limit is
+/// there for a large `--top-k`.
+const GAP_TEXT_BUDGET: usize = 60_000;
 
-/// Turn the hits for one gap into prompt text, sharing the budget equally.
-fn gap_contexts(hits: Vec<FusedHit>) -> Vec<orchestration::ttd::stages::RetrievedContext> {
-    let per_source = GAP_TEXT_BUDGET / hits.len().max(1);
-    hits.into_iter()
+/// Turn the hits for one gap into prompt text: whole chunks, best first, passing
+/// over any that no longer fits. A cut chunk can lose the very passage that
+/// matched, and nothing in the prompt would show it. Also returns how many hits
+/// were left out.
+fn gap_contexts(hits: Vec<FusedHit>) -> (Vec<orchestration::ttd::stages::RetrievedContext>, usize) {
+    let n_hits = hits.len();
+    let mut left = GAP_TEXT_BUDGET;
+    let contexts: Vec<_> = hits
+        .into_iter()
+        .filter(|h| {
+            let n_chars = h.content.chars().count();
+            let fits = n_chars <= left;
+            if fits {
+                left -= n_chars;
+            }
+            fits
+        })
         .map(|h| orchestration::ttd::stages::RetrievedContext {
-            content: cut_at_sentence(&h.content, per_source).to_string(),
             source_id: h.source_id,
+            content: h.content,
             section: h.section,
         })
-        .collect()
-}
-
-/// The start of `text`, at most `max_chars` long, ending at a sentence end.
-/// When the last one falls in the first half, ends at a word instead.
-fn cut_at_sentence(text: &str, max_chars: usize) -> &str {
-    // The character after the cut shows whether the last word is whole.
-    let Some((limit, next)) = text.char_indices().nth(max_chars) else {
-        return text;
-    };
-    let window = &text[..limit + next.len_utf8()];
-    let spaces = || window.char_indices().rev().filter(|(_, c)| c.is_whitespace()).map(|(i, _)| i);
-    let end = spaces()
-        .take_while(|&i| i >= limit / 2)
-        .find(|&i| window[..i].ends_with(['.', '!', '?']))
-        .or_else(|| spaces().next())
-        .unwrap_or(limit);
-    text[..end].trim_end()
+        .collect();
+    let n_left_out = n_hits - contexts.len();
+    (contexts, n_left_out)
 }
 
 /// Tell the reader how much of the panel was read in full, when only part was.
@@ -1855,7 +1853,17 @@ async fn run_engine_and_finish(
                         (Vec::new(), None, Vec::new())
                     }
                 };
-                Ok(gap_contexts(hits))
+                let (contexts, n_left_out) = gap_contexts(hits);
+                if n_left_out > 0 {
+                    tracing::warn!(
+                        query = %query,
+                        n_sent = contexts.len(),
+                        n_left_out,
+                        limit = GAP_TEXT_BUDGET,
+                        "synthesize: gap search found more text than one prompt may carry"
+                    );
+                }
+                Ok(contexts)
             }
         })
     };
@@ -2702,40 +2710,35 @@ mod tests {
             run_three_lane_fusion(&ctx, "query", 10, RetrievalPolicy::LocalOnly).await;
         assert_eq!(notice, None);
         assert_eq!(hits[0].content_preview.len(), 200, "the reranker's input is unchanged");
-        let contexts = gap_contexts(hits);
+        let (contexts, _) = gap_contexts(hits);
 
         assert_eq!(contexts.len(), 1);
         assert_eq!(contexts[0].content, text);
     }
 
+    /// Whole chunks, best first, up to the limit; the rest are counted. The
+    /// limit counts characters, not bytes, and never cuts a text.
     #[test]
-    fn gap_text_shares_one_budget_and_ends_at_a_sentence() {
-        let long = "One short sentence is here. ".repeat(400);
-        for n in [10, 50] {
-            let hits = synthetic_hits_for_ids(&vec!["arxiv:1".to_string(); n])
-                .into_iter()
-                .map(|h| FusedHit { content: long.clone(), ..h })
-                .collect();
-            let contexts = gap_contexts(hits);
-            let total: usize = contexts.iter().map(|c| c.content.len()).sum();
-            assert!(total <= GAP_TEXT_BUDGET && total > GAP_TEXT_BUDGET * 9 / 10, "{n}: {total}");
-            assert!(contexts.iter().all(|c| c.content.ends_with("here.")));
-        }
-    }
+    fn gap_text_is_whole_chunks_best_first() {
+        let sizes = [8_000; 9].into_iter().chain([4_000, 1]);
+        let hits: Vec<FusedHit> = sizes
+            .enumerate()
+            .map(|(i, n)| FusedHit {
+                content: "字".repeat(n),
+                ..synthetic_hits_for_ids(&[format!("arxiv:{i}")]).remove(0)
+            })
+            .collect();
 
-    #[test]
-    fn cut_at_sentence_never_splits_a_word() {
-        assert_eq!(cut_at_sentence("Short.", 100), "Short.");
-        assert_eq!(cut_at_sentence("One two. Three four five.", 16), "One two.");
-        // The sentence ends exactly at the limit.
-        assert_eq!(cut_at_sentence("One two. Three", 8), "One two.");
-        // A decimal point is not a sentence end.
-        assert_eq!(cut_at_sentence("It rose by 3.14 points today", 17), "It rose by 3.14");
-        // The only sentence end would throw away most of the text.
-        assert_eq!(cut_at_sentence("Hi. A long run of words with no stop", 20), "Hi. A long run of");
-        // Characters count, not bytes, and a cut never lands inside one.
-        assert_eq!(cut_at_sentence("ééé ééé ééé", 7), "ééé ééé");
-        assert_eq!(cut_at_sentence("éééééé", 3), "ééé");
+        let (contexts, n_left_out) = gap_contexts(hits);
+
+        let sent: Vec<_> =
+            contexts.iter().map(|c| (c.source_id.as_str(), c.content.chars().count())).collect();
+        let mut want: Vec<_> = ["arxiv:0", "arxiv:1", "arxiv:2", "arxiv:3", "arxiv:4", "arxiv:5", "arxiv:6"]
+            .map(|id| (id, 8_000))
+            .to_vec();
+        want.push(("arxiv:9", 4_000));
+        assert_eq!(sent, want);
+        assert_eq!(n_left_out, 3);
     }
 
     #[test]
