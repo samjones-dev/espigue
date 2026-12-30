@@ -90,7 +90,7 @@ pub use s2_enrichment::{
 
 // ── Phase 21 Plan 04 module registrations ────────────────────────────────
 // `lit_fusion` fuses internal hybrid + arxiv + S2 lanes via three-lane RRF
-// (k=60, dedup by source key) and applies the quality gate (default 0.3 floor).
+// (k=60, dedup by paper id) and folds the reasons the lanes gave for any loss.
 // hybrid.rs is NOT modified — the RRF math is inlined here.
 pub mod lit_fusion;
 pub use lit_fusion::{

@@ -3,8 +3,8 @@
 //! Phase 21 Plan 04 — Task 1.
 //!
 //! Fuses internal hybrid hits, arxiv hits, and Semantic Scholar hits into a
-//! single ranked list via Reciprocal Rank Fusion (RRF, k=60) and then passes
-//! the list through the existing `quality.rs` gate.
+//! single ranked list via Reciprocal Rank Fusion (RRF, k=60) and folds the
+//! lanes' losses into one reason.
 //!
 //! ## Design decisions
 //!
@@ -13,18 +13,15 @@
 //!   21-RESEARCH.md). `hybrid.rs` is NOT modified.
 //! - Dedup is by canonical paper id (`arxiv:…`, `s2:…`, `local:…`), so a paper
 //!   found by several lanes is one entry with a vote from each.
-//! - The quality gate uses `QualityThresholds::default()` (per-result floor
-//!   0.3, mean 0.48, concentration 0.6, unique sources 3). The 0.3 floor is
-//!   locked for the lit path; do NOT construct a custom threshold or raise to
-//!   0.57 before Phase 25 fidelity evidence. (21-CONTEXT.md locked decision.)
+//! - No relevance floor. A fused score says how many lanes found a paper and
+//!   how high, not how relevant it is. The reranker and the topicality check
+//!   read the text, so they judge relevance.
 //! - Loud-degrade: always return whatever hits exist plus an `Option<String>`
 //!   degradation reason. Never hard-fail the dispatch.
 
 use std::collections::{HashMap, HashSet};
 
 use base::{AlzinaResult, SearchResultHit, VectorFilters, VectorHit, VectorStore};
-
-use crate::quality::{QualityThresholds, assess_quality, quality_degradation_reason};
 
 /// Canonical Reciprocal Rank Fusion smoothing constant `k` for the three-lane
 /// lit-fusion path (synthesis §5.7). Call sites passing `rrf_k` to
@@ -303,99 +300,35 @@ pub fn fuse_rrf_three_lane(
         .collect()
 }
 
-/// Apply the quality gate to a fused hit list.
+/// Pass every fused hit on, with the reason any lane gave for a loss.
 ///
-/// Takes an optional `lane_degraded` reason string from upstream (e.g. an
-/// embedder failure on one of the lanes) and folds it with the gate's own
-/// reason via `"; "`.
+/// No hit is dropped here. A normalised RRF score is relative to the top
+/// paper's vote count, so a floor on it, or on its mean, measures how far the
+/// lanes agree and not whether a paper is on topic.
 ///
 /// ## Return
 ///
-/// `(hits, Option<String>)` — the hits are always returned (loud-degrade,
-/// never hard-fail). The `Option<String>` is `Some` when either a lane
-/// reported degradation or the quality gate tripped; `None` when all is well.
-///
-/// ## Intake floor
-///
-/// Uses `QualityThresholds::default()` — the 0.3 per-result floor is locked
-/// for the lit path. Do NOT construct custom thresholds.
+/// `(hits, Option<String>)`. The reason is `None` when no lane reported a loss.
+/// An empty list with no reported loss is an ordinary "no matches".
 pub fn gate_fused(
     fused: Vec<FusedHit>,
     lane_degraded: Option<String>,
 ) -> (Vec<FusedHit>, Option<String>) {
-    // ── F3: relevance floor — filter BEFORE quality assessment and panel ──────
-    //
-    // Normalised RRF scores (post fuse_rrf_three_lane): 0.3 floor is calibrated
-    // on the normalised scale. Use the single QualityThresholds::default() binding
-    // below — never construct a second ::default() call in this function.
-    //
-    // The healthy-no-match suppression (`original_len == 0 && lane_degraded.is_none()`)
-    // keys on PRE-filter emptiness: an input that was non-empty but got fully filtered
-    // is contamination blocked, not a healthy no-match.
-    let thresholds = QualityThresholds::default();
-    let original_len = fused.len();
-    let fused: Vec<FusedHit> = fused
-        .into_iter()
-        .filter(|h| h.relevance >= thresholds.min_per_result_relevance)
-        .collect();
-    let removed = original_len - fused.len();
-    if removed > 0 {
-        tracing::warn!(
-            target: "ttd_perf",
-            removed,
-            floor = thresholds.min_per_result_relevance,
-            "lit_fusion: {} hit(s) below relevance floor {:.2} removed — contamination blocked",
-            removed,
-            thresholds.min_per_result_relevance,
-        );
-    }
-
-    // Convert FusedHit → SearchResultHit for quality.rs (which takes &[SearchResultHit]).
-    let hits_for_gate: Vec<SearchResultHit> = fused
-        .iter()
-        .map(|h| SearchResultHit {
-            source_type: h.source_type.clone(),
-            source_id: h.source_id.clone(),
-            source_agent: None,
-            source_date: None,
-            domain: None,
-            content: h.content.clone(),
-            content_preview: h.content_preview.clone(),
-            relevance: h.relevance,
-        })
-        .collect();
-
-    // Quality gate — reuse the single thresholds binding (locked 0.3 floor). See 21-CONTEXT.md.
-    let quality = assess_quality(&hits_for_gate, &thresholds);
-
-    // Special case: empty results when no lane reported a problem AND the original
-    // input was empty are a healthy "no matches" — match hybrid.rs:634 semantics.
-    // A non-empty input that was fully filtered by the floor is contamination blocked,
-    // not a healthy no-match: quality_degradation_reason must run and produce a loud reason.
-    let quality_reason = if original_len == 0 && lane_degraded.is_none() {
-        None
-    } else {
-        quality_degradation_reason(&quality, &thresholds, fused.len())
-    };
-
-    // Fold lane-level degradation with the gate's reason (same `; ` separator
-    // as hybrid.rs:647-651).
-    let degradation_reason = match (lane_degraded, quality_reason) {
-        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-
-    (fused, degradation_reason)
+    let reason = lane_degraded.map(|reason| {
+        if fused.is_empty() {
+            format!("{reason}; no hits returned")
+        } else {
+            reason
+        }
+    });
+    (fused, reason)
 }
 
 // ── Cross-encoder rerank (Lever B) ──────────────────────────────────────────────
 
 /// Reorder fused hits by cross-encoder score and drop hits below `min_score`.
 ///
-/// The bi-encoder cosine floor in [`gate_fused`] cannot separate a query's
-/// methodological core from a topical false-friend (same surface vocabulary,
+/// Bi-encoder similarity cannot separate a query's methodological core from a topical false-friend (same surface vocabulary,
 /// genuinely cosine-near). A cross-encoder scores those false-friends low, so
 /// this stage:
 ///
@@ -409,9 +342,6 @@ pub fn gate_fused(
 /// original order) — never silently dropped, since absence means "no signal",
 /// not "off-topic". This keeps the stage loud-degrade: a partial rerank result
 /// cannot lose a source.
-///
-/// Runs **after** [`gate_fused`] so the locked 0.3 RRF floor is untouched — this
-/// is precision on the survivors, not a change to intake.
 ///
 /// ## Return
 ///
@@ -617,164 +547,10 @@ mod tests {
         assert_eq!(fused[0].content, live.content);
     }
 
-    // ── weak_retrieval_degrades ────────────────────────────────────────────
-    //
-    // A fused list that trips the gate (< 3 unique sources or mean < 0.48)
-    // returns the hits PLUS a populated degradation_reason (loud-degrade),
-    // not an empty result and not an error.
-
-    #[test]
-    fn weak_retrieval_degrades() {
-        // Build five hits all from the same source_id. After dedup there will
-        // be 5 distinct (source_type, source_id) keys because each has a
-        // different source_id — but all from the same source_type "arxiv".
-        // With 5 hits from 1 unique source_id ("same") the gate fires:
-        //   concentration = 5/5 = 1.0 > 0.6 → concentration gate trips.
-        //   unique_source_count = 1 < 3 → diversity gate trips.
-        //
-        // BUT: to get 5 hits with the SAME source_id that survive dedup,
-        // we need 5 distinct (source_type, source_id) keys. Since fuse_rrf
-        // dedups by (source_type, source_id), five arxiv hits with the same
-        // arxiv_id will collapse to one hit. We need to use different source_ids.
-        //
-        // Strategy: 5 arxiv hits with different ids, but pass them as S2 hits
-        // with the SAME paper_id — actually s2_id collisions dedup too.
-        //
-        // Simplest approach: use 5 distinct arxiv_ids all from one "arxiv" lane.
-        // After fusion: 5 unique (arxiv, id) pairs. quality.rs assess_quality
-        // groups by source_id (not source_type+source_id). So 5 distinct source_ids
-        // → concentration = 1/5 = 0.2 (passes). unique_source_count = 5 (passes).
-        //
-        // To trip the gate we need: either mean relevance < 0.48, or we provide
-        // 5 hits all from the SAME source_id (which requires same source_id
-        // for quality.rs's source_id-based concentration check).
-        //
-        // quality.rs assess_quality uses h.source_id (not the compound key) for
-        // concentration. So 5 FusedHit with source_id="same-paper" would give
-        // concentration=1.0 but that requires 5 distinct (source_type, source_id)
-        // — not possible with same source_type.
-        //
-        // Use a direct FusedHit list instead, bypassing fuse_rrf_three_lane, to
-        // test gate_fused in isolation. This matches the plan's TDD intent.
-        let fused_with_low_mean: Vec<FusedHit> = vec![
-            FusedHit {
-                source_type: "arxiv".into(),
-                source_id: "paper-a".into(),
-                title: "A".into(),
-                section: None,
-                content: "c".into(),
-                content_preview: "p".into(),
-                relevance: 0.31, // just above 0.3 floor
-            },
-            FusedHit {
-                source_type: "arxiv".into(),
-                source_id: "paper-b".into(),
-                title: "B".into(),
-                section: None,
-                content: "c".into(),
-                content_preview: "p".into(),
-                relevance: 0.31,
-            },
-            FusedHit {
-                source_type: "arxiv".into(),
-                source_id: "paper-c".into(),
-                title: "C".into(),
-                section: None,
-                content: "c".into(),
-                content_preview: "p".into(),
-                relevance: 0.31,
-            },
-            FusedHit {
-                source_type: "arxiv".into(),
-                source_id: "paper-d".into(),
-                title: "D".into(),
-                section: None,
-                content: "c".into(),
-                content_preview: "p".into(),
-                relevance: 0.31,
-            },
-            FusedHit {
-                source_type: "arxiv".into(),
-                source_id: "paper-e".into(),
-                title: "E".into(),
-                section: None,
-                content: "c".into(),
-                content_preview: "p".into(),
-                relevance: 0.31,
-            },
-        ];
-        // Mean relevance = 0.31 < 0.48 → mean gate trips.
-        let (returned_hits, reason) = gate_fused(fused_with_low_mean, None);
-
-        // Hits are returned — not empty (loud-degrade, not hard-fail)
-        assert!(
-            !returned_hits.is_empty(),
-            "weak retrieval must return hits, not empty (loud-degrade)"
-        );
-
-        // Degradation reason must be present
-        assert!(
-            reason.is_some(),
-            "weak retrieval must produce a degradation_reason; got None. \
-             Five hits with mean relevance 0.31 should trip the 0.48 mean gate."
-        );
-        let r = reason.unwrap();
-        assert!(
-            !r.is_empty(),
-            "degradation_reason must not be an empty string"
-        );
-        // Should mention mean relevance gate
-        assert!(
-            r.contains("mean relevance"),
-            "reason should mention mean relevance gate; got: {r}"
-        );
-    }
-
-    // ── intake_floor_is_default ───────────────────────────────────────────
-    //
-    // The gate uses QualityThresholds::default() (0.3 per-result floor).
-    // Assert the function does not construct a custom 0.57 threshold.
-
-    #[test]
-    fn intake_floor_is_default() {
-        // A single hit at exactly 0.3 relevance: passes the 0.3 per-result
-        // floor (inclusive >= per quality.rs fence-post tests). The mean gate
-        // (0.48) will trip for a single hit at 0.3, but the per-result floor
-        // itself must NOT trigger a per-result reason.
-        //
-        // We construct a FusedHit directly and call gate_fused to verify the
-        // gate runs with the default thresholds.
-        let hit = FusedHit {
-            source_type: "arxiv".into(),
-            source_id: "2105.0001".into(),
-            title: "Test paper".into(),
-            section: None,
-            content: "content".into(),
-            content_preview: "preview".into(),
-            relevance: 0.3,
-        };
-
-        let (_returned_hits, reason) = gate_fused(vec![hit], None);
-
-        // The quality gate ran — if it had constructed a custom 0.57 floor the
-        // 0.3 hit would have tripped the per-result gate and the reason would
-        // contain "min relevance". With the default 0.3 floor (inclusive), the
-        // per-result gate must NOT fire for this hit.
-        if let Some(r) = &reason {
-            assert!(
-                !r.contains("min relevance"),
-                "default 0.3 floor must not fire for relevance=0.3 hit; \
-                 got reason: {r} — possible custom threshold in use"
-            );
-        }
-        // The mean gate (0.48) WILL fire for a single hit at mean=0.3, which
-        // is expected — but this verifies the 0.3 floor is not raised to 0.57.
-    }
-
     // ── empty_lanes_no_degradation ────────────────────────────────────────
     //
     // Empty results from all three lanes with no lane degradation should not
-    // fire the quality gate (matches hybrid.rs:634 semantics — "no matches"
+    // fire the gate (matches hybrid.rs:634 semantics — "no matches"
     // is not a degradation event).
 
     #[test]
@@ -788,74 +564,31 @@ mod tests {
         );
     }
 
-    // ── F3: relevance floor tests ─────────────────────────────────────────
-    //
-    // gate_fused must remove below-floor hits BEFORE quality assessment and
-    // before build_panel. The 0.3 floor comes from QualityThresholds::default().
+    // ── gate_fused ────────────────────────────────────────────────────────
 
+    /// The last paper of one lane survives a top paper that every lane found.
+    /// With 50 papers in a lane its score is 0.18 of the top one's.
     #[test]
-    fn gate_fused_removes_below_floor_hits() {
-        // One hit above the 0.3 floor (relevance 1.0), one below (relevance 0.1).
-        // After the filter only the above-floor hit must remain.
-        let above = FusedHit {
-            source_type: "arxiv".into(),
-            source_id: "good-paper".into(),
-            title: "Good".into(),
-            section: None,
-            content: "content".into(),
-            content_preview: "preview".into(),
-            relevance: 1.0,
-        };
-        let below = FusedHit {
-            source_type: "arxiv".into(),
-            source_id: "junk".into(),
-            title: "Junk".into(),
-            section: None,
-            content: "content".into(),
-            content_preview: "preview".into(),
-            relevance: 0.1,
-        };
-
-        let (hits, _reason) = gate_fused(vec![above, below], None);
-        assert_eq!(hits.len(), 1, "below-floor hit must be removed; got {} hits", hits.len());
-        assert_eq!(
-            hits[0].source_id, "good-paper",
-            "surviving hit must be the above-floor one"
+    fn a_paper_one_lane_ranked_last_survives() {
+        let mut internal: Vec<_> =
+            (0..50).map(|i| make_internal("arxiv", &format!("arxiv:{i}"))).collect();
+        internal[0] = make_internal("arxiv", "arxiv:top");
+        let fused = fuse_rrf_three_lane(
+            &internal,
+            &[make_arxiv("arxiv:top")],
+            &[make_s2("arxiv:top")],
+            60.0,
         );
+        assert!(fused[49].relevance < 0.3);
+        let (hits, reason) = gate_fused(fused, None);
+        assert_eq!(hits.len(), 50);
+        assert_eq!(reason, None, "low vote counts are not a fault");
     }
 
     #[test]
-    fn gate_fused_all_below_floor_yields_degradation_reason() {
-        // A non-empty input where ALL hits are below 0.3 floor must return
-        // an empty vec AND Some(degradation_reason) — the healthy-no-match
-        // suppression must NOT swallow a fully-filtered set.
-        let fused = vec![
-            FusedHit {
-                source_type: "s2".into(),
-                source_id: "bad-a".into(),
-                title: "Bad A".into(),
-                section: None,
-                content: "c".into(),
-                content_preview: "p".into(),
-                relevance: 0.1,
-            },
-            FusedHit {
-                source_type: "s2".into(),
-                source_id: "bad-b".into(),
-                title: "Bad B".into(),
-                section: None,
-                content: "c".into(),
-                content_preview: "p".into(),
-                relevance: 0.05,
-            },
-        ];
-
-        let (hits, reason) = gate_fused(fused, None);
-        assert!(hits.is_empty(), "all-below-floor input must yield empty hits");
-        assert!(
-            reason.is_some(),
-            "fully-filtered non-empty input must produce a degradation reason"
-        );
+    fn no_hits_after_a_lane_failed_says_both() {
+        let (_, reason) = gate_fused(vec![], Some("arXiv search failed: 429".into()));
+        assert_eq!(reason.unwrap(), "arXiv search failed: 429; no hits returned");
     }
 
     #[test]
@@ -873,7 +606,7 @@ mod tests {
     // ── lane_degraded_folded ──────────────────────────────────────────────
     //
     // When a lane_degraded reason is passed in, it is folded into the
-    // overall degradation_reason even when the quality gate passes.
+    // overall degradation_reason even when every hit is sound.
 
     // ── apply_rerank (Lever B) ────────────────────────────────────────────
 
@@ -934,11 +667,10 @@ mod tests {
 
     #[test]
     fn lane_degraded_folded() {
-        // Five high-quality hits from 5 distinct sources — quality gate passes.
+        // Five high-quality hits from 5 distinct sources.
         let internal: Vec<SearchResultHit> = (0..5)
             .map(|i| make_internal("daily", &format!("id-{i}")))
             .collect();
-        // Use high relevance so quality gate passes
         let hits_with_relevance: Vec<SearchResultHit> = internal
             .into_iter()
             .map(|mut h| {
@@ -952,7 +684,7 @@ mod tests {
 
         assert!(
             reason.is_some(),
-            "lane degradation reason must propagate even when quality gate passes"
+            "lane degradation reason must propagate alongside good hits"
         );
         let r = reason.unwrap();
         assert!(

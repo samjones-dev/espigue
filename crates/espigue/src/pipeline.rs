@@ -761,7 +761,7 @@ async fn run_fusion_with_live_queries(
         lane_degraded
     };
 
-    // Three-lane RRF fusion + quality gate.
+    // Three-lane RRF fusion.
     let fused = search::fuse_rrf_three_lane(
         &internal_hits,
         &arxiv_hits,
