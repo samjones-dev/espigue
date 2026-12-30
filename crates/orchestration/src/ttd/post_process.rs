@@ -1144,7 +1144,7 @@ fn fold_revision(
         } else {
             let at = find_words(&claim.text, &mark.words)[0];
             let was = claim.text.clone();
-            claim.text.replace_range(at..at + mark.words.len(), &new.text);
+            claim.text = join_without_repeats(&was[..at], &new.text, &was[at + mark.words.len()..]);
             tracing::info!(id = %mark.id, was = %was, now = %claim.text, "revision corrected a claim");
             n.corrected += 1;
         }
@@ -1169,20 +1169,36 @@ fn clear_stale_single_source(claim: &mut Claim) {
     }
 }
 
+/// True when no word runs on from the end of `a` into the start of `b`.
+fn is_word_edge(a: &str, b: &str) -> bool {
+    !a.ends_with(char::is_alphanumeric) || !b.starts_with(char::is_alphanumeric)
+}
+
+/// Put `new` between the two parts of a claim. A model often writes the words
+/// around the swapped ones once more ("but" + "but one"), so whole words at
+/// either end of `new` that repeat its neighbours are dropped.
+fn join_without_repeats(before: &str, new: &str, after: &str) -> String {
+    let front = (1..=new.len()).rev().filter(|&k| new.is_char_boundary(k)).find(|&k| {
+        before.strip_suffix(&new[..k]).is_some_and(|rest| is_word_edge(rest, new))
+    });
+    let head = format!("{before}{}", &new[front.unwrap_or(0)..]);
+    let kept = (1..=after.len()).rev().filter(|&k| after.is_char_boundary(k)).find_map(|k| {
+        head.strip_suffix(&after[..k]).filter(|rest| {
+            rest.len() >= before.trim_end().len() && is_word_edge(&after[..k], &after[k..])
+        })
+    });
+    format!("{}{after}", kept.unwrap_or(&head))
+}
+
 /// Where `words` stand in `text` as whole words. None for empty `words`.
 fn find_words(text: &str, words: &str) -> Vec<usize> {
-    let joined = |a: Option<char>, b: Option<char>| {
-        a.zip(b).is_some_and(|(a, b)| a.is_alphanumeric() && b.is_alphanumeric())
-    };
     if words.is_empty() {
         return Vec::new();
     }
     text.match_indices(words)
         .map(|(at, _)| at)
         .filter(|&at| {
-            let (before, after) = (&text[..at], &text[at + words.len()..]);
-            !joined(before.chars().next_back(), words.chars().next())
-                && !joined(words.chars().next_back(), after.chars().next())
+            is_word_edge(&text[..at], words) && is_word_edge(words, &text[at + words.len()..])
         })
         .collect()
 }
@@ -2382,6 +2398,41 @@ time-stamped edges."
         let same = "Rethawed soil, thawed peat and wet soil.";
         assert_eq!(swap("soil", "Cold lakes."), same, "twice in the claim");
         assert_eq!(swap("thawed", "Lakes thawed."), same, "in another claim too");
+    }
+
+    /// Two shapes from real replies, and what must not be taken for a repeat.
+    #[test]
+    fn a_swap_does_not_repeat_the_words_around_it() {
+        let swap = |old: &str, words: &str, new: &str| {
+            let merged = make_synthesis(&[(old, "divided", vec!["arxiv:1"])]);
+            let xml = revision(&change("C1", words, new, &quote("arxiv:3", PAPER_3)));
+            let mut reply = parse_revision_xml(&xml, "m", "v").unwrap();
+            reply.edits.claims[0].quotes[0].status = Some("verified".into());
+            let (after, n) = fold_revision(merged, reply);
+            assert_eq!(n.corrected, 1);
+            after.claims[0].text.clone()
+        };
+        assert_eq!(
+            swap(
+                "Few test this; the one shared model runs once, so mixing across sites is unmeasured.",
+                "the one shared model runs once",
+                "two shared models appear: one runs once, and one reuses a full round, so mixing across sites is unmeasured",
+            ),
+            "Few test this; two shared models appear: one runs once, and one reuses a full round, so mixing across sites is unmeasured."
+        );
+        let old = "Lakes exchange water, but no paper maps it, so maps are absent.";
+        assert_eq!(
+            swap(old, "no paper maps it, so maps are absent.", "but one paper maps it."),
+            "Lakes exchange water, but one paper maps it."
+        );
+        assert_eq!(swap(old, "no paper maps it, so maps are absent", "one maps it."), "Lakes exchange water, but one maps it.");
+        assert_eq!(swap("Soil is warm and dry now.", "warm and", "dry"), "Soil is dry now.");
+        // Parts of words are no repeat.
+        assert_eq!(swap("Cold land is dry.", "is", "and sea are"), "Cold land and sea are dry.");
+        assert_eq!(swap("Few thaw in tundra.", "in", "awkwardly at"), "Few thaw awkwardly at tundra.");
+        assert_eq!(swap("Cold and sand are dry.", "and", "or s"), "Cold or s sand are dry.");
+        // The claim keeps its own words, also where they repeat each other.
+        assert_eq!(swap("Soil and ice and soil thaw.", "ice", "soil"), "Soil and soil and soil thaw.");
     }
 
     /// A short new claim may share most of its words with a long old one and
