@@ -16,7 +16,7 @@ use orchestration::{
     ttd::{
         artifact::{ArgumentationGraph, SynthesisArtifact},
         citations::{apply_author_year_citations, PaperMeta},
-        engine::{run_engine_with_bib, EngineConfig, ResumeState},
+        engine::{decode_checkpoint_payload, run_engine_with_bib, EngineConfig, ResumeState},
         retrieval::{CallbackLitSearch, LitRetriever, RetrievalPolicy},
         term_sheet::PromptProfile,
     },
@@ -2071,11 +2071,18 @@ fn decode_checkpoint<T: serde::de::DeserializeOwned>(
     cp: Option<StageCheckpoint>,
     stage: &str,
     versions: &mut Vec<String>,
+    degradations: &mut Vec<String>,
 ) -> Option<T> {
     let cp = cp?;
-    match serde_json::from_str::<T>(&cp.payload) {
-        Ok(v) => {
+    match decode_checkpoint_payload::<T>(&cp.payload) {
+        Ok((v, saved)) => {
             versions.push(cp.code_version);
+            // Each stage saves every loss so far, so later lists repeat earlier ones.
+            for reason in saved {
+                if !degradations.contains(&reason) {
+                    degradations.push(reason);
+                }
+            }
             Some(v)
         }
         Err(e) => {
@@ -2100,10 +2107,14 @@ fn resume_state_from_checkpoints(
     narrative: Option<StageCheckpoint>,
 ) -> (ResumeState, Vec<String>) {
     let mut versions = Vec::new();
-    let graph = decode_checkpoint::<ArgumentationGraph>(graph, "graph", &mut versions);
-    let synthesis = decode_checkpoint::<SynthesisArtifact>(synthesis, "synthesis", &mut versions);
-    let narrative = decode_checkpoint::<String>(narrative, "narrative", &mut versions);
-    (ResumeState { graph, synthesis, narrative }, versions)
+    let mut degradations = Vec::new();
+    let graph = decode_checkpoint::<ArgumentationGraph>(graph, "graph", &mut versions, &mut degradations);
+    let synthesis = decode_checkpoint::<SynthesisArtifact>(
+        synthesis, "synthesis", &mut versions, &mut degradations,
+    );
+    let narrative =
+        decode_checkpoint::<String>(narrative, "narrative", &mut versions, &mut degradations);
+    (ResumeState { graph, synthesis, narrative, degradations }, versions)
 }
 
 /// Provenance note when restored checkpoints were written at a different
@@ -2503,6 +2514,23 @@ mod tests {
         assert!(state.synthesis.is_none());
         assert!(state.narrative.is_none());
         assert!(versions.is_empty(), "corrupt checkpoints must not report a code_version");
+    }
+
+    /// #11: losses saved with a checkpoint come back on resume, once each.
+    #[test]
+    fn resume_state_restores_saved_degradations() {
+        let graph = ArgumentationGraph::new("s1", "r1", "q1", "m", "p1");
+        let lossy = serde_json::json!({"artifact": graph, "degradations": ["a"]}).to_string();
+        let narrative = r#"{"artifact":"The narrative.","degradations":["a","b"]}"#;
+        let (state, versions) = resume_state_from_checkpoints(
+            Some(cp("graph", lossy, "v1")),
+            None,
+            Some(cp("narrative", narrative.into(), "v1")),
+        );
+        assert_eq!(state.graph.unwrap().question_id, "q1");
+        assert_eq!(state.narrative.as_deref(), Some("The narrative."));
+        assert_eq!(state.degradations, vec!["a", "b"]);
+        assert_eq!(versions.len(), 2);
     }
 
     /// code_version note: silent on match, named on mismatch, distinct

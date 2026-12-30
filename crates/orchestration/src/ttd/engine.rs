@@ -106,6 +106,9 @@ pub struct ResumeState {
     pub synthesis: Option<SynthesisArtifact>,
     /// Stage-3 narrative restored from the "narrative" checkpoint.
     pub narrative: Option<String>,
+    /// Degradations that were already reported when the restored stages were
+    /// saved (#11). A resumed run reports them again: its output rests on them.
+    pub degradations: Vec<String>,
 }
 
 impl std::fmt::Debug for ResumeState {
@@ -116,6 +119,7 @@ impl std::fmt::Debug for ResumeState {
             .field("graph", &self.graph.is_some())
             .field("synthesis", &self.synthesis.is_some())
             .field("narrative", &self.narrative.is_some())
+            .field("degradations", &self.degradations.len())
             .finish()
     }
 }
@@ -418,6 +422,10 @@ pub async fn run_engine_with_bib(
     let model = &config.model;
     let agent_id = &config.agent_id;
     let engine_start = std::time::Instant::now();
+
+    for reason in &config.resume.degradations {
+        config.ttd_config.degradation_sink.push(reason.clone());
+    }
 
     // ── Stage 1: Graph extraction ─────────────────────────────────────────────
     // B2 resume seam: a restored graph checkpoint skips BOTH the graph machine
@@ -825,6 +833,10 @@ pub async fn run_engine_with_bib(
 ///   quoted JSON string, e.g. `"the narrative text"`; load it with
 ///   `serde_json::from_str::<String>`, not as raw text)
 ///
+/// When the run has already reported degradations, the payload is instead
+/// `{"artifact": <the above>, "degradations": [..]}`, so that a resume can
+/// report them again (#11). [`decode_checkpoint_payload`] reads both shapes.
+///
 /// ## Never-kill-the-run contract
 ///
 /// Checkpointing is best-effort. ANY failure — serialisation or store write —
@@ -835,7 +847,13 @@ async fn save_checkpoint<T: serde::Serialize>(config: &EngineConfig, stage: &str
     let Some(store) = config.checkpoint_store.as_ref() else {
         return;
     };
-    let payload = match serde_json::to_string(artifact) {
+    let degradations = config.ttd_config.degradation_sink.reasons();
+    let encoded = if degradations.is_empty() {
+        serde_json::to_string(artifact)
+    } else {
+        serde_json::to_string(&LossyCheckpoint { artifact, degradations })
+    };
+    let payload = match encoded {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(
@@ -858,6 +876,25 @@ async fn save_checkpoint<T: serde::Serialize>(config: &EngineConfig, stage: &str
             "checkpoint save: store write failed — run continues without this checkpoint"
         );
     }
+}
+
+/// A stage artifact saved together with the degradations reported so far.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LossyCheckpoint<T> {
+    artifact: T,
+    degradations: Vec<String>,
+}
+
+/// Decode a payload written by `save_checkpoint`: the artifact, and the
+/// degradations that were known when it was saved. A bare artifact, which is
+/// also what older versions wrote, has none.
+pub fn decode_checkpoint_payload<T: serde::de::DeserializeOwned>(
+    payload: &str,
+) -> serde_json::Result<(T, Vec<String>)> {
+    if let Ok(saved) = serde_json::from_str::<LossyCheckpoint<T>>(payload) {
+        return Ok((saved.artifact, saved.degradations));
+    }
+    serde_json::from_str(payload).map(|artifact| (artifact, Vec::new()))
 }
 
 // ── Stage machine builders ────────────────────────────────────────────────────
@@ -2162,6 +2199,7 @@ mod tests {
                     .expect("synthesis payload must deserialise"),
             ),
             narrative: None,
+            degradations: vec![],
         };
         let config2 = checkpoint_test_config("weave-cp-resume").with_resume(resume);
 
@@ -2172,6 +2210,85 @@ mod tests {
             !result.synthesis.narrative.is_empty(),
             "resumed run must still produce the stage-3 narrative"
         );
+    }
+
+    /// #11: a trajectory lost in Stage 1 is still reported after a resume that
+    /// restores Stage 1, and after a second resume that restores Stage 2 too.
+    #[tokio::test]
+    async fn resume_reports_losses_from_restored_stages() {
+        /// Fails the first `gap_identify`, and every narrative call.
+        struct LosesOneThenDies(AtomicUsize);
+        #[async_trait]
+        impl AgentExecutor for LosesOneThenDies {
+            async fn execute(
+                &self,
+                agent_id: &base::identity::AgentId,
+                instruction: &str,
+                model: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                if task.starts_with("narrative") {
+                    return Err(stub_err("stub: narrative stage down"));
+                }
+                if task == "gap_identify" {
+                    return match self.0.fetch_add(1, Ordering::SeqCst) {
+                        0 => Err(stub_err("one lost call")),
+                        _ => Ok("<gaps></gaps>".into()),
+                    };
+                }
+                ThreeStageStubExecutor.execute(agent_id, instruction, model, task).await
+            }
+        }
+        fn restore(saves: &[(String, String)], stages: &[&str]) -> ResumeState {
+            let payload = |stage: &str| {
+                saves.iter().find(|(s, _)| s == stage && stages.contains(&stage)).map(|(_, p)| p)
+            };
+            let mut state = ResumeState::default();
+            if let Some(p) = payload("graph") {
+                let (graph, lost) = decode_checkpoint_payload(p).unwrap();
+                (state.graph, state.degradations) = (Some(graph), lost);
+            }
+            if let Some(p) = payload("synthesis") {
+                let (synthesis, lost) = decode_checkpoint_payload(p).unwrap();
+                (state.synthesis, state.degradations) = (Some(synthesis), lost);
+            }
+            state
+        }
+
+        let store = Arc::new(RecordingCheckpointStore::new());
+        let saves = store.saves.clone();
+        let mut config = checkpoint_test_config("weave-cp-losses").with_checkpoint_store(store);
+        config.ttd_config.n_initial_drafts = 2;
+        run_engine(&stub_panel(), &config, Arc::new(LosesOneThenDies(AtomicUsize::new(0))))
+            .await
+            .err()
+            .expect("stage 3 is down");
+
+        // The second run restores the graph only, and dies at Stage 3 again.
+        let first = saves.lock().unwrap().clone();
+        let store = Arc::new(RecordingCheckpointStore::new());
+        let saves = store.saves.clone();
+        let config = checkpoint_test_config("weave-cp-losses")
+            .with_checkpoint_store(store)
+            .with_resume(restore(&first, &["graph"]));
+        run_engine(&stub_panel(), &config, Arc::new(LosesOneThenDies(AtomicUsize::new(1))))
+            .await
+            .err()
+            .expect("stage 3 is still down");
+        let second = saves.lock().unwrap().clone();
+        assert_eq!(second.len(), 1, "only stage 2 ran");
+
+        for resume in [restore(&first, &["graph"]), restore(&second, &["synthesis"])] {
+            let config = checkpoint_test_config("weave-cp-losses").with_resume(resume);
+            let result = run_engine(&stub_panel(), &config, Arc::new(ThreeStageStubExecutor))
+                .await
+                .expect("the resumed run succeeds");
+            assert!(
+                result.degradations.iter().any(|r| r.contains("stage graph trajectory")),
+                "the lost trajectory must be reported, got {:?}",
+                result.degradations
+            );
+        }
     }
 
     /// B2: with all three stages restored, the engine makes ZERO LLM calls —
@@ -2202,6 +2319,7 @@ mod tests {
                 "s", "r", "q", "google/gemini-2.5-flash", "v1/synthesis",
             )),
             narrative: Some("Restored narrative.".to_string()),
+            degradations: vec![],
         };
         let config = checkpoint_test_config("weave-cp-full").with_resume(resume);
 
