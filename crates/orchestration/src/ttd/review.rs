@@ -10,7 +10,6 @@ use crate::ttd::citations::{
     is_passage, is_quoted, parse_internal_id,
 };
 use crate::ttd::emit::{Reference, ReviewHeader};
-use crate::ttd::engine::split_sentences;
 
 /// Render the whole review.
 ///
@@ -51,8 +50,8 @@ pub fn render_review(
     sections.join("\n\n") + "\n"
 }
 
-/// One row per finding. The first sentence stands for the finding, with "…" when
-/// more follows. The number links to the full text and its quotes.
+/// One row per finding, in full: a later sentence can take back the first. The
+/// number links to its quotes.
 fn findings_table(synthesis: &SynthesisArtifact) -> String {
     if synthesis.claims.is_empty() {
         return String::new();
@@ -60,26 +59,21 @@ fn findings_table(synthesis: &SynthesisArtifact) -> String {
     let mut lines = vec![
         "## Findings at a glance".to_string(),
         String::new(),
-        "Each row gives the first sentence of a finding, with … when more follows. The number \
-         leads to the full text and its quotes. A model, not a person, rated the support and \
-         the evidence."
+        "The number leads to the quotes for that finding. A model, not a person, rated the \
+         support and the evidence."
             .to_string(),
         String::new(),
         "| | Finding | Support | Evidence | Papers with a checked quote |".to_string(),
         "| --- | --- | --- | --- | --- |".to_string(),
     ];
     for (i, claim) in synthesis.claims.iter().enumerate() {
-        let text = one_line(&claim.text);
-        let mut sentences = split_sentences(&text).into_iter();
-        let first = sentences.next().unwrap_or_default();
-        let more = if sentences.next().is_some() { " …" } else { "" };
         let quoted = claim.sources.iter().filter(|s| is_quoted(claim, s)).count();
         let n = i + 1;
         lines.push(format!(
-            "| [{n}](#finding-{n}) | {}{more} | {} | {} | {} of {} |",
-            first.replace('|', "\\|"),
-            claim.support_level.as_deref().unwrap_or("not rated"),
-            claim.evidence_grade.as_deref().unwrap_or("not rated"),
+            "| [{n}](#finding-{n}) | {} | {} | {} | {} of {} |",
+            table_cell(&claim.text),
+            table_cell(claim.support_level.as_deref().unwrap_or("not rated")),
+            table_cell(claim.evidence_grade.as_deref().unwrap_or("not rated")),
             if quoted == 0 { "**none**".to_string() } else { quoted.to_string() },
             claim.sources.len(),
         ));
@@ -257,6 +251,11 @@ fn trust_section(
     format!("## How far to trust this review\n\n{}", lines.join("\n"))
 }
 
+/// One line, with nothing in it that ends a table cell.
+fn table_cell(text: &str) -> String {
+    one_line(text).replace('|', "\\|")
+}
+
 /// Collapse line breaks and runs of spaces.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -276,7 +275,7 @@ mod tests {
         synthesis.claims = serde_yaml::from_str(
             "- text: Sharing helps. It saves 6.5% | of tokens.
   sources: [p1, p2]
-  support_level: contested
+  support_level: \"contested |\\nstill\"
   evidence_grade: moderate
   quotes:
   - {source: p1, text: Sharing one memory saves tokens in each of the tests., status: verified, snapped: true}
@@ -364,7 +363,7 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "| [1](#finding-1) | Sharing helps. … | contested | moderate | 1 of 2 |",
+                "| [1](#finding-1) | Sharing helps. It saves 6.5% \\| of tokens. | contested \\| still | moderate | 1 of 2 |",
                 "| [2](#finding-2) | Locks are rare. | not rated | not rated | **none** of 1 |",
             ]
         );
