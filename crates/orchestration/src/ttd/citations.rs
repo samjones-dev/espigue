@@ -428,13 +428,15 @@ fn replace_markers(
             render_marker(&inner[..close], round, claim_pairs, labels, terms)
                 .map(|citation| (citation, close))
         });
-        match resolved {
+        // "is marked [T2]:" needs its id to make sense, so it stays and is reported.
+        let named = |close: usize| inner[close + 1..].starts_with(':');
+        match resolved.filter(|(citation, close)| !(citation.is_empty() && named(*close))) {
             Some((citation, close)) => {
+                rest = &inner[close + 1..];
                 if citation.is_empty() {
-                    out.truncate(out.trim_end_matches(' ').len());
+                    rest = close_gap(&mut out, rest);
                 }
                 out.push_str(&citation);
-                rest = &inner[close + 1..];
             }
             // Not a resolvable marker — emit the bracket literally and move on.
             None => {
@@ -445,6 +447,23 @@ fn replace_markers(
     }
     out.push_str(rest);
     out
+}
+
+/// Join the text on either side of a removed bracket: one space between words,
+/// and none before a stop or just after an opening mark.
+fn close_gap<'a>(out: &mut String, rest: &'a str) -> &'a str {
+    if out.ends_with(' ') {
+        out.truncate(out.trim_end_matches(' ').len());
+        if rest.starts_with(|c: char| c.is_alphanumeric() || c == '[' || c == '(') {
+            out.push(' ');
+        }
+        return rest;
+    }
+    let before = out.trim_end_matches(['*', '_']);
+    if before.is_empty() || before.ends_with([' ', '\n', '(']) {
+        return rest.trim_start_matches(' ');
+    }
+    rest
 }
 
 /// Internal ids still in the prose after the brackets are resolved, sorted and
@@ -762,9 +781,18 @@ mod tests {
             ("It is open [C1, T2].", "It is open (Smith, 2021)."),
             ("It is open (C1; PT1 and C2).", "It is open (Smith, 2021; Jones, 2020)."),
             ("One tension (T1) runs on [T2].", "One tension runs on."),
+            ("It wins [T1][C1].", "It wins (Smith, 2021)."),
+            ("So **(T1) whether it scales** is open.", "So **whether it scales** is open."),
+            ("A **bold**[T1] word and (T1) [C1].", "A **bold** word and (Smith, 2021)."),
         ] {
             assert_eq!(render_prose(raw, "one"), (want.to_string(), vec![]));
         }
+    }
+
+    #[test]
+    fn an_id_that_names_what_follows_stays() {
+        let (prose, leftover) = render_prose("One is marked [T2]: who writes.", "one");
+        assert_eq!((prose.as_str(), leftover), ("One is marked [T2]: who writes.", vec!["T2".to_string()]));
     }
 
     /// Ids in running text cannot be cut safely, so they are reported.
