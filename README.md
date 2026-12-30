@@ -31,7 +31,7 @@ reproduce the tested setup.
 pip install espigue
 export OPENROUTER_API_KEY=sk-or-...
 espigue "test-time compute scaling for language models"
-#   → synthesis.yaml + graph.md
+#   → review.md + synthesis.yaml + graph.md
 ```
 
 **Built for Python users.** `pip install espigue` ships a self-contained binary —

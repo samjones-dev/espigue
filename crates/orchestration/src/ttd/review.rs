@@ -1,0 +1,182 @@
+//! Renders `review.md`, the file a person reads.
+//!
+//! It is built in code from the finished artifact, with no model call. The
+//! first screen says what was asked, how the review was made, and how much of
+//! it rests on quotes that were found in the papers.
+
+use crate::ttd::artifact::SynthesisArtifact;
+use crate::ttd::citations::{CITED_ONLY_MARK, count_quoted, is_quoted};
+use crate::ttd::emit::{Reference, ReviewHeader};
+
+/// Render the whole review.
+///
+/// `synthesis` must already carry its author-year citations, so that the
+/// narrative ends with the reference list.
+pub fn render_review(
+    synthesis: &SynthesisArtifact,
+    header: &ReviewHeader,
+    references: &[Reference],
+) -> String {
+    let mut sections = vec![
+        format!("# {}", one_line(&header.question)),
+        format!(
+            "AI wrote this literature review on {}. No person has checked it. {}. Run: `{}`.",
+            synthesis.generated_at.format("%-d %B %Y"),
+            if header.models.draft == header.models.merge {
+                format!("Model: {}", header.models.draft)
+            } else {
+                format!("Drafts: {}. Final text: {}", header.models.draft, header.models.merge)
+            },
+            header.run.id,
+        ),
+    ];
+    if !header.run.notice.is_empty() {
+        sections.push(format!("> {}", one_line(&header.run.notice)));
+    }
+    sections.push(trust_section(synthesis, header, references));
+    sections.push(synthesis.narrative.trim().to_string());
+    sections.join("\n\n") + "\n"
+}
+
+/// What the reader can and cannot rely on, in counts.
+fn trust_section(
+    synthesis: &SynthesisArtifact,
+    header: &ReviewHeader,
+    references: &[Reference],
+) -> String {
+    let total = synthesis.claims.len();
+    let unquoted: Vec<String> = synthesis
+        .claims
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.sources.iter().any(|s| is_quoted(c, s)))
+        .map(|(i, _)| (i + 1).to_string())
+        .collect();
+    let (quoted_pairs, pairs) = count_quoted(synthesis);
+    let without = match unquoted.as_slice() {
+        [] => String::new(),
+        [one] => format!(" Finding {one} has none."),
+        [rest @ .., last] => format!(" Findings {} and {last} have none.", rest.join(", ")),
+    };
+    let abstracts = references.iter().filter(|r| r.full_text == Some(false)).count();
+    let lines = [
+        format!(
+            "- Findings with a checked quote: {} of {total}. The passage was found word for word \
+             in a paper the finding cites.{without}",
+            total - unquoted.len(),
+        ),
+        format!(
+            "- Citations with a checked quote: {quoted_pairs} of {pairs}. Many findings cite \
+             several papers and quote one. In the text, {CITED_ONLY_MARK} marks a paper cited with \
+             no checked quote for that point."
+        ),
+        "- What a checked quote shows: the passage is in the paper. It does not show that the \
+         finding reads it correctly, or that it backs every number in the finding."
+            .to_string(),
+        format!(
+            "- Papers: {} collected, {} cited. For {abstracts} of those cited, the run had only \
+             the abstract.",
+            header.run.papers_collected,
+            references.len(),
+        ),
+    ];
+    format!("## How far to trust this review\n\n{}", lines.join("\n"))
+}
+
+/// Collapse line breaks and runs of spaces.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::ttd::citations::{PaperMeta, apply_author_year_citations};
+    use crate::ttd::emit::{Models, RunInfo, RunSettings};
+
+    /// Finding 1 quotes Lee and only cites Roy. Finding 2 has no checked quote.
+    fn render() -> String {
+        let mut synthesis = SynthesisArtifact::new("s", "r", "q", "small", "v3");
+        synthesis.claims = serde_yaml::from_str(
+            "- text: Sharing helps. It saves 6.5% | of tokens.
+  sources: [p1, p2]
+  support_level: contested
+  evidence_grade: moderate
+  quotes:
+  - {source: p1, text: Sharing saves tokens., status: verified, snapped: true}
+  - {source: p2, text: Invented words., status: absent}
+- text: Locks are rare.
+  sources: [p2]
+",
+        )
+        .unwrap();
+        synthesis.areas_of_disagreement = vec!["Whether it scales (C1, C2).".into()];
+        synthesis.gaps = serde_yaml::from_str(
+            "[{description: No test of latency (C2)., gap_type: empirical}]",
+        )
+        .unwrap();
+        synthesis.narrative = "## Introduction\n\nIt helps [C1]. Locks are rare [C2].".into();
+        let meta: BTreeMap<String, PaperMeta> = [("p1", "Ann Lee", true), ("p2", "Bo Roy", false)]
+            .map(|(id, name, full)| {
+                let paper = PaperMeta {
+                    authors: vec![name.into()],
+                    year: Some(2024),
+                    title: Some(format!("Paper {id}")),
+                    url: Some(format!("https://example.org/{id}")),
+                    full_text: Some(full),
+                };
+                (id.to_string(), paper)
+            })
+            .into();
+        let citations = apply_author_year_citations(&mut synthesis, &meta);
+        let header = ReviewHeader {
+            question: "Does sharing\nmemory help?".into(),
+            run: RunInfo {
+                id: "run-1".into(),
+                degraded: true,
+                notice: "⚠ Synthesis degraded: one source failed".into(),
+                espigue_version: "0.0.0".into(),
+                papers_collected: 40,
+                settings: RunSettings {
+                    profile: "v3/lit-review-long".into(),
+                    scope: "corpus+web".into(),
+                    top_k: 10,
+                    seed_papers: vec![],
+                    embedding_model: "embedder".into(),
+                },
+            },
+            models: Models { draft: "small".into(), merge: "large".into() },
+        };
+        render_review(&synthesis, &header, &citations.references)
+    }
+
+    #[test]
+    fn review_opens_with_the_question_and_ends_with_the_last_reference() {
+        let review = render();
+        assert!(review.starts_with("# Does sharing memory help?\n"), "{review}");
+        assert!(
+            review.ends_with("- Roy, 2024. Paper p2. https://example.org/p2 (abstract only)\n"),
+            "{review}"
+        );
+    }
+
+    /// Everything a sceptic needs comes before the prose.
+    #[test]
+    fn review_says_how_it_was_made_before_the_prose() {
+        let review = render();
+        let (top, prose) = review.split_once("## Introduction").unwrap();
+        for want in [
+            "Drafts: small. Final text: large. Run: `run-1`.",
+            "> ⚠ Synthesis degraded: one source failed",
+            "Findings with a checked quote: 1 of 2.",
+            "Finding 2 has none.",
+            "Citations with a checked quote: 1 of 3.",
+            "Papers: 40 collected, 2 cited. For 1 of those",
+        ] {
+            assert!(top.contains(want), "missing {want:?} in {top}");
+        }
+        assert!(prose.contains("It helps (Lee, 2024; Roy, 2024†)."), "{prose}");
+    }
+}

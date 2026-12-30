@@ -17,6 +17,7 @@ use orchestration::{
         artifact::{ArgumentationGraph, SynthesisArtifact},
         citations::{apply_author_year_citations, count_quoted, PaperMeta},
         emit::{emit_review, Models, ReviewHeader, RunInfo, RunSettings},
+        review::render_review,
         engine::{run_engine_with_bib, EngineConfig, ResumeState},
         retrieval::{CallbackLitSearch, LitRetriever, RetrievalPolicy},
         term_sheet::PromptProfile,
@@ -186,6 +187,8 @@ impl Default for ReviewOptions {
 pub struct ReviewResult {
     /// YAML-serialised `SynthesisArtifact` with full provenance.
     pub synthesis_yaml: String,
+    /// The review as markdown: `review.md`, the file a person reads.
+    pub review_markdown: String,
     /// Markdown rendering of the Stage-1 argumentation graph.
     pub graph_markdown: String,
     /// Generated run identifier (UUID).
@@ -1493,6 +1496,7 @@ pub async fn run_review(
             tracing::warn!(run_id = %run_id, "synthesize: no seed papers resolved — degraded");
             return Ok(ReviewResult {
                 synthesis_yaml: String::new(),
+                review_markdown: String::new(),
                 graph_markdown: String::new(),
                 run_id,
                 bib_count: 0,
@@ -1572,6 +1576,7 @@ pub async fn run_review(
             tracing::warn!(run_id = %run_id, reason = %notice, "synthesize: empty panel — degraded");
             return Ok(ReviewResult {
                 synthesis_yaml: String::new(),
+                review_markdown: String::new(),
                 graph_markdown: String::new(),
                 run_id,
                 bib_count: 0,
@@ -1606,6 +1611,7 @@ pub async fn run_review(
             tracing::warn!(run_id = %run_id, error = %e, "synthesize: build_panel failed");
             return Ok(ReviewResult {
                 synthesis_yaml: String::new(),
+                review_markdown: String::new(),
                 graph_markdown: String::new(),
                 run_id,
                 bib_count: 0,
@@ -1632,6 +1638,7 @@ pub async fn run_review(
         tracing::warn!(run_id = %run_id, "synthesize: panel empty after build_panel");
         return Ok(ReviewResult {
             synthesis_yaml: String::new(),
+            review_markdown: String::new(),
             graph_markdown: String::new(),
             run_id,
             bib_count: 0,
@@ -1970,25 +1977,19 @@ async fn run_engine_and_finish(
             engine_degradations = std::mem::take(&mut result.degradations);
             let graph_markdown = result.graph.to_markdown();
             let narrative = result.synthesis.narrative.clone();
-            let yaml = match profile {
-                PromptProfile::V2LitReview | PromptProfile::V3LitReviewLong => {
-                    let mut cited: Vec<String> = Vec::new();
-                    for c in &result.synthesis.claims {
-                        for s in &c.sources {
-                            if !cited.contains(s) {
-                                cited.push(s.clone());
-                            }
-                        }
+            let mut cited: Vec<String> = Vec::new();
+            for c in &result.synthesis.claims {
+                for s in &c.sources {
+                    if !cited.contains(s) {
+                        cited.push(s.clone());
                     }
-                    let meta = fetch_paper_meta(ctx.lit_pool.as_ref(), &cited).await;
-                    let citations = apply_author_year_citations(&mut result.synthesis, &meta);
-                    leftover_ids = citations.leftover_ids;
-                    published = Some((result.synthesis, citations.references));
-                    result.yaml
                 }
-                PromptProfile::V1Delphi => result.yaml,
-            };
-            (yaml, graph_markdown, narrative, false, String::new())
+            }
+            let meta = fetch_paper_meta(ctx.lit_pool.as_ref(), &cited).await;
+            let citations = apply_author_year_citations(&mut result.synthesis, &meta);
+            leftover_ids = citations.leftover_ids;
+            published = Some((result.synthesis, citations.references));
+            (result.yaml, graph_markdown, narrative, false, String::new())
         }
         Err(e) => {
             // B3: mark the run failed so it shows up as resumable. Loud but
@@ -2048,18 +2049,22 @@ async fn run_engine_and_finish(
     let (degraded, notice) = fold_note(degraded, notice, seed_notice);
     let (degraded, notice) = fold_note(degraded, notice, leftover_ids_note(&leftover_ids));
 
-    let synthesis_yaml = match &published {
-        None => engine_yaml,
+    let (synthesis_yaml, review_markdown) = match &published {
+        None => (engine_yaml, String::new()),
         Some((synthesis, references)) => {
             let header = review_header(question, opts, &run_id, top_k, bib_count, degraded, &notice);
-            emit_review(synthesis, &header, references).unwrap_or_else(|e| {
-                tracing::warn!(
-                    run_id = %run_id,
-                    error = %e,
-                    "synthesize: citation re-serialise failed; emitting pre-citation yaml"
-                );
-                engine_yaml
-            })
+            let yaml = match profile {
+                PromptProfile::V1Delphi => engine_yaml,
+                _ => emit_review(synthesis, &header, references).unwrap_or_else(|e| {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        error = %e,
+                        "synthesize: citation re-serialise failed; emitting pre-citation yaml"
+                    );
+                    engine_yaml
+                }),
+            };
+            (yaml, render_review(synthesis, &header, references))
         }
     };
 
@@ -2086,6 +2091,7 @@ async fn run_engine_and_finish(
 
     Ok(ReviewResult {
         synthesis_yaml,
+        review_markdown,
         graph_markdown,
         run_id,
         bib_count,

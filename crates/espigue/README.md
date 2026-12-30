@@ -58,6 +58,7 @@ export OPENROUTER_API_KEY=sk-or-...          # required
 export S2_API_KEY=...                        # optional — adds the Semantic Scholar lane
 
 espigue "test-time compute scaling for language models"
+#   → review.md        (the review, to read)
 #   → synthesis.yaml   (the structured review + bibliography)
 #   → graph.md         (the claim/argument graph)
 ```
@@ -201,9 +202,9 @@ is tuned against measurable quality, not just a prompt that sounds confident.
 
 ## The structured output
 
-`synthesis.yaml` is not just the review as text — it is the review as data. The
-prose (`graph.md`) is one rendering of it; everything behind that prose is present
-in machine-readable form:
+`synthesis.yaml` is not just the review as text — it is the review as data. `review.md`
+is the same review laid out to read, and `graph.md` is the argument graph it grew
+from. The YAML holds everything behind the prose in machine-readable form:
 
 - **`question`**, exactly as you asked it.
 - **`run`** — the run `id`, whether it was `degraded`, the `notice` that says what
@@ -281,7 +282,7 @@ converge on a verified synthesis rather than a single confident summary.
 | `--merger-model` | `anthropic/claude-opus-4.8` | Stage-2 merge model |
 | `--no-rerank` | off | Keep pure RRF order (skip the cross-encoder) |
 | `--top-k` | engine default | Sources retrieved per lane |
-| `--out` | `.` | Output directory for `synthesis.yaml` + `graph.md` |
+| `--out` | `.` | Output directory for `review.md`, `synthesis.yaml` and `graph.md` |
 | `--db` | `espigue.db` | Corpus database path |
 
 All models are OpenRouter slugs. Embeddings default to
