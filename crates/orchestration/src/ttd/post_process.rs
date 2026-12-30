@@ -669,6 +669,23 @@ fn content_tokens(s: &str) -> HashSet<String> {
         .collect()
 }
 
+/// True when replacing `quote` by `sentence` would change its meaning in a way
+/// that shared words hide: only one of them is negated, or the quote has a
+/// number that the sentence does not (#35).
+fn says_otherwise(quote: &str, sentence: &str) -> bool {
+    let negated = |s: &str| {
+        s.to_lowercase()
+            .replace('’', "'")
+            .split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .any(|w| {
+                matches!(w, "no" | "not" | "none" | "nor" | "neither" | "never" | "cannot" | "without")
+                    || w.ends_with("n't")
+            })
+    };
+    negated(quote) != negated(sentence)
+        || !numbers(quote, false).is_subset(&numbers(sentence, false))
+}
+
 /// Find the closest sentence in `source_text` to a paraphrased `quote`.
 ///
 /// Deterministic, no LLM. Sentences are EXACT trimmed slices of
@@ -679,7 +696,8 @@ fn content_tokens(s: &str) -> HashSet<String> {
 /// score = |quote ∩ sentence| / |quote| (containment — the grounding sentence
 /// may legitimately be longer than the paraphrase). Ties break to the higher
 /// score, then the shorter sentence (tighter ground). Returns `None` when no
-/// sentence clears both `SNAP_THRESHOLD` and `SNAP_MIN_OVERLAP_TOKENS`.
+/// sentence clears both `SNAP_THRESHOLD` and `SNAP_MIN_OVERLAP_TOKENS`. A
+/// sentence that `says_otherwise` is never a match, however many words it shares.
 pub(crate) fn snap_quote_to_source(quote: &str, source_text: &str) -> Option<String> {
     let quote_tokens = content_tokens(quote);
     if quote_tokens.len() < SNAP_MIN_OVERLAP_TOKENS {
@@ -720,7 +738,7 @@ pub(crate) fn snap_quote_to_source(quote: &str, source_text: &str) -> Option<Str
             continue;
         }
         let score = overlap as f64 / quote_tokens.len() as f64;
-        if score < SNAP_THRESHOLD {
+        if score < SNAP_THRESHOLD || says_otherwise(quote, sentence) {
             continue;
         }
         let better = match best {
@@ -2061,6 +2079,22 @@ time-stamped edges."
     // modified here. See `source_ids_normalised`,
     // `normalise_does_not_split_on_literal_underscore_c`, and
     // `normalise_longest_first_then_dedup` above for the step-1 coverage.
+
+    /// #35: shared words must not turn a quote into its opposite, or into
+    /// another number.
+    #[test]
+    fn snap_never_changes_a_negation_or_a_number() {
+        for (quote, sentence, snaps) in [
+            ("the store does greatly change retrieval speed", "The store does not change retrieval speed.", false),
+            ("the store does not change retrieval speed much", "The store does change retrieval speed.", false),
+            ("the store doesn’t change retrieval speed much", "The store does not change retrieval speed.", true),
+            ("accuracy of the store rises by 12 points", "Accuracy of the store rises by 2 points.", false),
+            ("accuracy of the store rises 1,200 points", "Accuracy of the store rises by 1200 points in 3 runs.", true),
+        ] {
+            let found = snap_quote_to_source(quote, sentence);
+            assert_eq!(found.as_deref(), snaps.then_some(sentence), "{quote:?}");
+        }
+    }
 
     // ── #31: a failed revision keeps the merged synthesis ────────────────────
 
