@@ -472,11 +472,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_timed_out_child_is_killed() {
-        let (dir, mut exec) = fake("echo $$ > \"$(dirname \"$0\")/pid\"; exec sleep 30");
-        // Long enough for a loaded machine to start the script.
-        exec.timeout = Duration::from_secs(4);
-        assert!(run(&exec, "hi").await.unwrap_err().contains("timed out"));
-        let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        let (dir, mut exec) = fake("echo $$ > \"$(dirname \"$0\")/pid\"; exec sleep 300");
+        // A loaded machine can be slow to start the script. Without a pid there
+        // is nothing to check yet, so allow more time.
+        let mut pid = String::new();
+        for secs in [2, 8, 32] {
+            exec.timeout = Duration::from_secs(secs);
+            assert!(run(&exec, "hi").await.unwrap_err().contains("timed out"));
+            pid = std::fs::read_to_string(dir.path().join("pid")).unwrap_or_default();
+            if !pid.is_empty() {
+                break;
+            }
+        }
+        assert!(!pid.is_empty(), "the script never started");
         tokio::time::sleep(Duration::from_millis(300)).await;
         let alive = std::process::Command::new("kill").args(["-0", pid.trim()]).output().unwrap();
         assert!(!alive.status.success(), "child {pid} still running");
