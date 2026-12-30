@@ -849,6 +849,17 @@ impl GapResolve<ArgumentationGraph> for GraphGapResolve {
                     if let Some(result) = try_apply_patch(draft, &raw) {
                         return Ok(result);
                     }
+                    // #24: the v2/v3 prompt asks for a full <graph>, not a
+                    // <patch>. Use that answer instead of paying for it twice.
+                    // An empty graph would wipe the draft, so ask again.
+                    if extract_xml_block(&raw, "patch").is_none() {
+                        let full = extract_xml_block(&raw, "graph").and_then(|xml| {
+                            parse_full_graph_xml(&xml, &self.model, self.profile.graph_prompt_version()).ok()
+                        });
+                        if let Some(graph) = full.filter(|g| !g.nodes.is_empty()) {
+                            return Ok(graph);
+                        }
+                    }
                     tracing::debug!(
                         "gap_resolve_patch: patch application failed; \
                          falling through to full regeneration"
@@ -2031,6 +2042,72 @@ mod tests {
             let multibyte = "<gaps><gap><description>café</description><query>naïve—query</query></gap></gaps>";
             let r = std::panic::catch_unwind(|| super::super::parse_gaps_xml(multibyte));
             assert!(r.is_ok(), "F4: graph must not panic on multibyte content");
+        }
+    }
+
+    /// Returns `replies` in order (the last one repeats) and records each task.
+    struct Scripted {
+        replies: Vec<&'static str>,
+        tasks: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl AgentExecutor for Scripted {
+        async fn execute(
+            &self,
+            _a: &base::identity::AgentId,
+            _i: &str,
+            _m: &str,
+            task: &str,
+        ) -> base::AlzinaResult<String> {
+            let mut tasks = self.tasks.lock().unwrap();
+            let reply = self.replies[tasks.len().min(self.replies.len() - 1)];
+            tasks.push(task.to_string());
+            Ok(reply.to_string())
+        }
+    }
+
+    /// Resolve a one-node draft in the v3 profile; return node ids and call count.
+    async fn resolve_v3(replies: Vec<&'static str>) -> (Vec<String>, usize) {
+        let scripted = Arc::new(Scripted { replies, tasks: Default::default() });
+        let exec: Arc<dyn AgentExecutor> = scripted.clone();
+        let resolver = GraphGapResolve {
+            agent_id: "a".into(),
+            model: "m".into(),
+            profile: PromptProfile::V3LitReviewLong,
+        };
+        let mut draft = ArgumentationGraph::new("s", "r", "q", "m", "v");
+        draft.nodes.push(GraphNode {
+            id: "old".into(),
+            claim: "c".into(),
+            expert_id: "e".into(),
+            quote: None,
+            verification_status: None,
+        });
+        let gaps = [IdentifiedGap { description: "g".into(), query: "q".into() }];
+        let hits = [RetrievedContext { source_id: "p".into(), content: "body".into(), section: None }];
+        let out = resolver
+            .resolve(&draft, &FitnessEval::new(vec![]), &gaps, &hits, &exec, &TtdConfig::default())
+            .await
+            .unwrap();
+        let calls = scripted.tasks.lock().unwrap().len();
+        (out.nodes.into_iter().map(|n| n.id).collect(), calls)
+    }
+
+    const FULL_GRAPH: &str =
+        r#"<graph><node id="new"><text>c</text><source>e</source></node></graph>"#;
+
+    /// #24: a full <graph> in the first reply is the answer. One call, not two.
+    #[tokio::test]
+    async fn full_graph_in_first_reply_is_used() {
+        assert_eq!(resolve_v3(vec![FULL_GRAPH]).await, (vec!["new".to_string()], 1));
+    }
+
+    /// #24: an unusable first reply still gets a second attempt.
+    #[tokio::test]
+    async fn unusable_first_graph_reply_gets_a_second_attempt() {
+        for bad in ["no xml here", "<graph><node id=\"cut", "<graph></graph>", "<patch></bad></patch>"] {
+            let got = resolve_v3(vec![bad, FULL_GRAPH]).await;
+            assert_eq!(got, (vec!["new".to_string()], 2), "first reply: {bad}");
         }
     }
 }
