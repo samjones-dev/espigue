@@ -1280,6 +1280,33 @@ about the same topic as a claim does not back it: leave the paper out of that cl
 
 // ── Stage 3: narrative prompts ────────────────────────────────────────────────
 
+/// What the narrative writer may say is missing. It sees claims, not papers, so
+/// it cannot know what a paper lacks: "wins against X" became "was never tested
+/// against Y", although the paper had tested it.
+const ABSENCE_RULE_DRAFT: &str = "\
+## What you may say is missing
+
+You see claims, not papers. A claim leaves out much of what its papers did.
+- Write that something is unmeasured, untested, not compared or not found only where a claim, a \
+disagreement or an uncertainty above says so. Keep to what it says is missing, for whom and where, \
+and keep its [Cx].
+- A claim that names one baseline, measure or setting does not say that the study had no other.
+- For any other open point, ask the question or name the test that would answer it, and do not say \
+whether anybody has run it. Or state it as a limit of this review: \"the findings here do not cover \
+cost\", not \"cost is unmeasured\".";
+
+/// The same limit for the refine and merge prompts, which see drafts only and
+/// so cannot check a statement of absence against the claims.
+const ABSENCE_RULE_REWRITE: &str = "\
+## What you may say is missing
+
+You see drafts, not the claims or the papers behind them.
+- Write that something is unmeasured, untested, not compared or not found only where a draft says so, \
+and no more widely than the draft puts it. \"The findings here do not cover the effect on accuracy\" \
+must not become \"the effect is unmeasured\" or \"the cost is unmeasured\".
+- When drafts differ on what is missing, keep the narrowest statement.
+- Do not infer a new absence by joining two statements. Ask the question instead.";
+
 /// Render v2/v3 Stage-3 narrative draft prompt.
 ///
 /// Voice: "you are writing the narrative of a critical literature review".
@@ -1348,6 +1375,8 @@ the state of the evidence clearly and honestly:
 
 {uncertainties}
 
+{absence_rule}
+
 {guards}
 
 {closing}
@@ -1356,6 +1385,7 @@ the state of the evidence clearly and honestly:
         agreement = synthesis.areas_of_agreement.join("; "),
         disagreement = synthesis.areas_of_disagreement.join("; "),
         uncertainties = synthesis.uncertainties.join("; "),
+        absence_rule = ABSENCE_RULE_DRAFT,
         guards = GUARDS_BLOCK,
     )
 }
@@ -1473,6 +1503,8 @@ bullet lists."
 {feedback_block}
 {reweave}
 
+{absence_rule}
+
 {guards}
 
 {rewrite_spec} \
@@ -1482,6 +1514,7 @@ If you believe a critique is wrong, argue back with evidence rather than complyi
         critique = critique,
         feedback_block = feedback_block,
         reweave = REWEAVE_BLOCK,
+        absence_rule = ABSENCE_RULE_REWRITE,
         guards = GUARDS_BLOCK,
     )
 }
@@ -1528,6 +1561,8 @@ distinct argument. No fixed word cap. Flowing prose within sections — no bulle
 Inline [Cx] citation markers MUST be preserved. A citation marker that appears in ANY \
 candidate for a given sentence must appear in the merged output.
 
+{absence_rule}
+
 ## Anti-formulaic
 
 Banned phrases: "it is important to note", "plays a crucial role", "in conclusion", \
@@ -1538,6 +1573,7 @@ Banned phrases: "it is important to note", "plays a crucial role", "in conclusio
         n = candidates.len(),
         candidates = candidates_text,
         reweave = REWEAVE_BLOCK,
+        absence_rule = ABSENCE_RULE_REWRITE,
     )
 }
 
@@ -1713,7 +1749,8 @@ Your context contains, in order, and nothing else:\n\
 3. The tail of the previously merged section (continuity).\n\
 4. The candidates' versions of THIS section, each annotated with its whole-document \
 fitness rank (rank 1 = best).\n\
-5. The merge rules.\n\n\
+5. The merge rules.\n\
+6. What you may say is missing.\n\n\
 ## Vetoed-trajectory policy (fan-in)\n\n\
 Every trajectory's section enters this fan-in — including sections from candidates \
 that ranked low or failed validity at whole-document selection; the rank annotation \
@@ -1734,6 +1771,7 @@ override rank 1's.\n\n\
 ## Candidate versions of this section\n\n\
 {candidates_text}\n\
 {rules}\n\
+{absence_rule}\n\n\
 Write the merged section below. Begin with the heading line `## {heading}` exactly, \
 then flowing prose — no bullet lists. Develop only this section's assigned material, \
 aim at its word budget, and open in continuity with the previous section's tail.\n",
@@ -1742,6 +1780,7 @@ aim at its word budget, and open in continuity with the previous section's tail.
         heading = section.heading,
         purpose = section.purpose,
         rules = render_merge_rules_block(plan),
+        absence_rule = ABSENCE_RULE_REWRITE,
     )
 }
 
@@ -3193,5 +3232,43 @@ Notable: The use of "converging" for the permafrost claim is appropriate given i
         let plan = fixture_plan();
         let prompt = render_section_merge_v3(&plan, &plan.sections[0], &[(1, "body")], None);
         assert!(prompt.contains("This is the first section — no prior text."));
+    }
+
+    /// Every prompt that writes or rewrites the prose limits what it may call
+    /// missing. The writer sees claims and the merges see drafts, never papers.
+    #[test]
+    fn every_prose_prompt_limits_what_it_may_call_missing() {
+        let plan = fixture_plan();
+        let synthesis = crate::ttd::artifact::SynthesisArtifact::new("", "", "", "test", "v2");
+        for shape in [NarrativeShape::Concise, NarrativeShape::SectionedLongForm] {
+            let draft = render_narrative_draft_v2(&synthesis, shape);
+            assert!(draft.contains("You see claims, not papers."), "{shape:?} draft");
+            assert!(
+                draft.contains("does not say that the study had no other"),
+                "{shape:?}: one named baseline must not become a missing one"
+            );
+            // The rule points at what stands above it.
+            assert!(
+                draft.find("## Uncertainties") < draft.find("## What you may say is missing"),
+                "{shape:?}: the rule must follow the uncertainties"
+            );
+
+            let rewrites = [
+                ("refine", render_narrative_refine_v2("text", "critique", shape, None)),
+                ("merge", render_narrative_final_merge_v2(&["a", "b"], shape)),
+                ("section merge", render_section_merge_v3(&plan, &plan.sections[0], &[(1, "body")], None)),
+            ];
+            for (site, prompt) in &rewrites {
+                assert!(
+                    prompt.contains("no more widely than the draft puts it"),
+                    "{shape:?} {site}: a limit must not grow when it is rewritten"
+                );
+                assert_eq!(
+                    prompt.matches("## What you may say is missing").count(),
+                    1,
+                    "{shape:?} {site}: the rule stands once"
+                );
+            }
+        }
     }
 }
