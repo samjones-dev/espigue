@@ -952,6 +952,14 @@ async fn a_stage_without_counts_is_told() {
     store_notices(&store, "run", &PreNotices::default(), &r.ctx.gateway).await;
     let nothing_done = ResumeState::default();
     assert_eq!(notices_to_resume(&store, "run", &nothing_done).await.resumed, None);
+
+    // A run that died between the counts of a stage and the stage itself: the
+    // stage is done again, so its counts are not used.
+    r.ctx.gateway.record_search(search::Endpoint::ArxivSearch, false);
+    store_notices_as(&notices_after("graph"), &store, "died", &PreNotices::default(), &r.ctx.gateway).await;
+    store_notices(&store, "died", &PreNotices::default(), &LitGateway::new(0, 0, 0, true)).await;
+    assert_eq!(notices_to_resume(&store, "died", &nothing_done).await.arxiv_searches.lost, 0);
+
     let graph = orchestration::ttd::artifact::ArgumentationGraph::new("s", "r", "q", "m", "v3");
     let graph_done = ResumeState { graph: Some(graph), ..ResumeState::default() };
     let told = notices_to_resume(&store, "run", &graph_done).await.resumed.unwrap();
