@@ -3795,4 +3795,97 @@ mod tests {
         let queries = decompose_seed_queries(&outage, "the question", "m").await.unwrap();
         assert_eq!(queries, vec!["the question"]);
     }
+
+    /// A run loses something before the engine, loses a trajectory in Stage 1,
+    /// and dies in Stage 2. Its graph also holds a verdict that is now wrong.
+    /// The resumed review gives each loss once, and counts the checked quote.
+    #[tokio::test]
+    async fn a_resumed_review_gives_each_loss_once_and_counts_rechecked_quotes() {
+        use base::error::AlzinaError;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const QUOTE: &str = "Permafrost thaw releases methane under warming in every year of the study.";
+        #[derive(Default)]
+        struct Model {
+            healthy: AtomicBool,
+            gaps_asked: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl AgentExecutor for Model {
+            async fn execute(
+                &self,
+                _: &base::identity::AgentId,
+                _: &str,
+                _: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                let healthy = self.healthy.load(Ordering::SeqCst);
+                let lost = match task {
+                    "topicality_gate" | "synthesis_draft" => !healthy,
+                    "gap_identify" => self.gaps_asked.fetch_add(1, Ordering::SeqCst) == 0,
+                    _ => false,
+                };
+                if lost {
+                    return Err(AlzinaError::Orchestration(format!("{task} is down")));
+                }
+                Ok(match task {
+                    "extract_single" => format!(
+                        "<graph><node id=\"n1\"><text>Permafrost thaw releases methane under warming.</text><quote>{QUOTE}</quote></node></graph>"
+                    ),
+                    "gap_identify" | "synthesis_gap_identify" => "<gaps></gaps>".into(),
+                    t if t.starts_with("synthesis") => "<synthesis><narrative>N [C1].</narrative><claims>\
+                        <claim id=\"C1\"><text>Permafrost thaw releases methane under warming.</text>\
+                        <sources><source id=\"local:thaw.md\"/></sources></claim></claims></synthesis>".into(),
+                    t if t.starts_with("narrative") => "Thaw releases methane [C1].".into(),
+                    _ => "<fitness_evaluation><score>4</score></fitness_evaluation>".into(),
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        std::fs::write(docs.join("thaw.md"), format!("{QUOTE} ").repeat(9)).unwrap();
+        std::fs::write(docs.join("food.md"), "Canned food keeps for years. ".repeat(20)).unwrap();
+        let db = tmp.path().join("t.db");
+        let mut ctx = LitContext::open(crate::context::ContextConfig {
+            embedding_dim: 4,
+            rerank_model: None,
+            ..crate::context::ContextConfig::new(&db, "unused".into())
+        })
+        .await
+        .unwrap();
+        ctx.embedder = Arc::new(FlatEmbedder);
+        let model = Arc::new(Model::default());
+        ctx.executor = model.clone();
+        crate::ingest::ingest_dir(&docs, &ctx).await.unwrap();
+        let opts = ReviewOptions {
+            scope: Scope::CorpusOnly,
+            embedding_dim: 4,
+            ..ReviewOptions::default()
+        };
+
+        let first = run_review("Does thaw release methane?", &opts, &ctx).await.unwrap();
+        assert!(first.review_markdown.is_empty(), "stage 2 is down");
+        // As if an older rule had rejected the quotes.
+        let changed = sqlx::query(
+            "UPDATE run_checkpoints SET payload = replace(payload, '\"verified\"', '\"absent\"') \
+             WHERE stage = 'graph' AND payload LIKE '%\"verified\"%'",
+        )
+        .execute(ctx.lit_pool.as_ref())
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+
+        model.healthy.store(true, Ordering::SeqCst);
+        let resumed = resume_review(&first.run_id, &ctx).await.unwrap();
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&resumed.synthesis_yaml).unwrap();
+        let losses: Vec<String> = serde_yaml::from_value(yaml["run"]["losses"].clone()).unwrap();
+        for loss in ["topicality_gate is down", "gap_identify is down"] {
+            assert_eq!(losses.iter().filter(|l| l.contains(loss)).count(), 1, "{loss}: {losses:?}");
+            assert_eq!(resumed.notice.matches(loss).count(), 1, "{loss}: {}", resumed.notice);
+        }
+        assert!(resumed.degraded);
+        assert_eq!(resumed.quoted_citations, (1, 1), "{}", resumed.synthesis_yaml);
+    }
 }
