@@ -821,6 +821,7 @@ async fn run_fusion_with_live_queries(
     let (mut fused, mut degradation_reason) = search::gate_fused(fused, lane_degraded);
 
     // ── Lever B: cross-encoder rerank (reorder + drop floor) ──────────────────
+    let mut reranked = false;
     if rerank_enabled() {
         if let Some(reranker) = ctx.reranker.as_ref() {
             if !fused.is_empty() {
@@ -828,9 +829,10 @@ async fn run_fusion_with_live_queries(
                 let docs = judge_texts(ctx.lit_pool.as_ref(), &fused).await;
                 match reranker.svc.rerank(query, &docs).await {
                     Ok(scores) => {
-                        let (reranked, rerank_reason) =
+                        let (reordered, rerank_reason) =
                             search::apply_rerank(fused, &scores, reranker.min_score);
-                        fused = reranked;
+                        fused = reordered;
+                        reranked = true;
                         degradation_reason = fold_reason(degradation_reason, rerank_reason);
                         tracing::info!(
                             target: "ttd_perf",
@@ -843,7 +845,7 @@ async fn run_fusion_with_live_queries(
                         tracing::warn!(
                             query = %query,
                             error = %e,
-                            "rerank failed — keeping RRF order (loud-degrade)"
+                            "rerank failed — ordering by similarity (loud-degrade)"
                         );
                         degradation_reason = fold_reason(
                             degradation_reason,
@@ -853,6 +855,15 @@ async fn run_fusion_with_live_queries(
                 }
             }
         }
+    }
+
+    // Lane votes say who found a paper, not whether it is about the query. When
+    // no reranker read the texts, similarity to the query decides, and votes
+    // order only the papers the local lane did not reach.
+    if !reranked {
+        let nearest: std::collections::HashMap<&str, usize> =
+            internal_hits.iter().enumerate().map(|(i, h)| (h.source_id.as_str(), i)).collect();
+        fused.sort_by_key(|h| nearest.get(h.source_id.as_str()).copied().unwrap_or(usize::MAX));
     }
 
     // Trim to top_k after gate + rerank.

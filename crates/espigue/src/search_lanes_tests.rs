@@ -200,7 +200,7 @@ async fn arxiv_lane_returns_the_feed_in_feed_order() {
 }
 
 /// The local lane searches after the live lanes save, so a paper new today can
-/// win a local vote: here it overtakes the off-topic paper arXiv put first.
+/// be the closest match, ahead of what the corpus already held.
 #[tokio::test]
 async fn todays_papers_compete_for_local_votes() {
     let r = rig(5).await;
@@ -212,7 +212,7 @@ async fn todays_papers_compete_for_local_votes() {
 
     let (hits, _, _) =
         run_three_lane_fusion(&r.ctx, "bee dance", 10, RetrievalPolicy::Live).await;
-    assert_eq!(ids(&hits)[..2], ["arxiv:2401.00001", "arxiv:2401.00009"]);
+    assert_eq!(ids(&hits)[0], "arxiv:2401.00001");
 }
 
 /// A paper new today, found by both services and then by the local search over
@@ -227,7 +227,7 @@ async fn paper_found_by_every_lane_appears_once_and_first() {
     let (hits, _, _) =
         run_three_lane_fusion(&r.ctx, "bee dance", 10, RetrievalPolicy::Live).await;
 
-    assert_eq!(ids(&hits), ["arxiv:2401.00001", "arxiv:2401.00009", "arxiv:1001.00001"]);
+    assert_eq!(ids(&hits), ["arxiv:2401.00001", "arxiv:1001.00001", "arxiv:2401.00009"]);
 }
 
 // ── #42 (part): repeat searches share one outside call ─────────────────────
@@ -477,24 +477,28 @@ async fn topicality_prompt_shows_title_year_and_abstract() {
     assert!(prompt.contains("[2] Lane title\np < 0.05 in table 4"), "{prompt}");
 }
 
-#[tokio::test]
-async fn reranker_reads_title_year_and_abstract() {
-    let mut r = rig(0).await;
-    store_paper(&r.ctx, "1001.00001", "Waggle dance", "Bees dance.").await;
+/// Give the context a reranker that always sends these results.
+async fn use_reranker(ctx: &mut LitContext, results: serde_json::Value) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/rerank"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "results": [{"index": 0, "relevance_score": 0.9}]
-        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": results })))
         .mount(&server)
         .await;
-    r.ctx.reranker = Some(crate::context::Reranker {
+    ctx.reranker = Some(crate::context::Reranker {
         svc: Arc::new(
             search::JinaRerankService::with_base_url("k".into(), "m".into(), server.uri()).unwrap(),
         ),
         min_score: 0.0,
     });
+    server
+}
+
+#[tokio::test]
+async fn reranker_reads_title_year_and_abstract() {
+    let mut r = rig(0).await;
+    store_paper(&r.ctx, "1001.00001", "Waggle dance", "Bees dance.").await;
+    let server = use_reranker(&mut r.ctx, json!([{"index": 0, "relevance_score": 0.9}])).await;
 
     run_three_lane_fusion(&r.ctx, "bees", 10, RetrievalPolicy::LocalOnly).await;
 
@@ -625,4 +629,32 @@ async fn a_paper_below_the_cut_is_saved_and_can_win() {
     let abstracts = (1..=5).map(|i| format!("arxiv:2401.0000{i}"));
     let bare = ["s2:p0".to_string(), "s2:p1".to_string()];
     assert_eq!(saved, abstracts.chain(bare).collect::<Vec<_>>());
+}
+
+// ── Order without a reranker ───────────────────────────────────────────────
+
+/// Both services put an off-topic paper first, so it has the most votes. With
+/// no reranker the paper closest to the query comes first. A reranker that did
+/// run has the last word.
+#[tokio::test]
+async fn similarity_orders_hits_unless_a_reranker_did() {
+    let mut r = rig(20).await;
+    let papers = [("2401.00001", "tax law"), ("2401.00002", "bee dance")];
+    mount_arxiv(&r.arxiv, feed(&papers)).await;
+    let s2_papers = papers.map(|(id, title)| (id, Some(id), title));
+    mount_s2(&r.s2, s2_reply(&s2_papers[..1])).await;
+    store_paper(&r.ctx, "1001.00001", "bee foraging", "bee foraging").await;
+    store_paper(&r.ctx, "1001.00002", "bee foraging", "bee foraging").await;
+
+    let query = "bee dance";
+    let (hits, _, _) = run_three_lane_fusion(&r.ctx, query, 10, RetrievalPolicy::Live).await;
+    assert_eq!(ids(&hits)[0], "arxiv:2401.00002");
+    assert_eq!(ids(&hits)[3], "arxiv:2401.00001");
+
+    // The votes put the off-topic paper first, and this reranker keeps it there.
+    let scores: Vec<_> =
+        (0..4).map(|i| json!({"index": i, "relevance_score": 0.9 - i as f64 / 10.0})).collect();
+    let _server = use_reranker(&mut r.ctx, json!(scores)).await;
+    let (hits, _, _) = run_three_lane_fusion(&r.ctx, query, 10, RetrievalPolicy::Live).await;
+    assert_eq!(ids(&hits)[0], "arxiv:2401.00001");
 }
