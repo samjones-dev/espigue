@@ -197,9 +197,9 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
         // keeps its last good draft and is reported to the degradation sink.
         // Its siblings run to completion. Two failures still end the stage:
         // a refused account, which drops the siblings at once because they
-        // cannot succeed either, and the failure of every trajectory, which
-        // points to a shared cause. The latter returns the first Err in
-        // trajectory-index order (deterministic).
+        // cannot succeed either, and the failure of every trajectory before
+        // any of them completed a step, which leaves nothing worth keeping. The
+        // latter returns the first Err in trajectory-index order (deterministic).
         let mut states: Vec<DiffusionState<A>> = initial_drafts
             .into_iter()
             .map(|draft| {
@@ -242,7 +242,8 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
                 }
             })
         ).await?;
-        if failures.iter().all(Option::is_some) {
+        let any_refined = states.iter().any(|s| !s.steps.is_empty());
+        if failures.iter().all(Option::is_some) && !any_refined {
             let first = failures.into_iter().flatten().next();
             return Err(first.unwrap_or(TtdError::NoCandidates));
         }
@@ -2492,6 +2493,15 @@ mod tests {
             let merged = m.run(&make_inputs()).await.unwrap();
             assert_eq!(merged, "d0++ d1++ d2+ d3++ d4++");
             assert!(m.config.degradation_sink.drain()[0].contains("after 1 of 2"));
+        }
+
+        /// An outage in step two must not throw away what step one produced.
+        #[tokio::test]
+        async fn all_trajectories_failing_later_keeps_the_refined_drafts() {
+            let m = machine(|d| d.ends_with('+').then(boom));
+            let merged = m.run(&make_inputs()).await.expect("five refined drafts remain");
+            assert_eq!(merged, "d0+ d1+ d2+ d3+ d4+");
+            assert_eq!(m.config.degradation_sink.drain().len(), 5);
         }
 
         #[tokio::test]
