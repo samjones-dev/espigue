@@ -1054,8 +1054,9 @@ const MIN_NEW_QUOTE_WORDS: usize = 4;
 /// 2. have a verified quote from every paper that it adds;
 /// 3. write no number that is in neither its verified quotes nor the claim that
 ///    it corrects. This also catches an arXiv id typed into the text;
-/// 4. if its id names a merged claim: copy words that stand in that claim and in
-///    no other. This catches a wrong id;
+/// 4. if its id names a merged claim: copy words that stand once in that claim
+///    and in no other. This catches a wrong id. A correction must leave some of
+///    the claim standing, or the old quotes would back a new text;
 /// 5. if it is a new claim (any other id): not repeat a claim that is there.
 fn fold_revision(
     mut synthesis: SynthesisArtifact,
@@ -1099,7 +1100,6 @@ fn fold_revision(
         for q in held.iter().chain(&new.quotes).filter(|q| q.is_verified()) {
             shown.extend(numbers(&q.text, false));
         }
-        let stands_in = |c: &Claim| c.text.contains(&mark.words);
 
         let refusal = if new.quotes.is_empty() {
             Some("no new verified quote")
@@ -1108,10 +1108,13 @@ fn fold_revision(
         } else if !numbers(&new.text, true).is_subset(&shown) {
             Some("a number in it is in none of its quotes")
         } else if let Some(old) = old {
-            (mark.words.is_empty()
-                || !stands_in(old)
-                || synthesis.claims.iter().filter(|c| stands_in(c)).count() > 1)
-                .then_some("it does not copy words that stand in the claim it names and in no other")
+            let places = |c: &Claim| find_words(&c.text, &mark.words).len();
+            if places(old) != 1 || synthesis.claims.iter().map(places).sum::<usize>() != 1 {
+                Some("it does not copy words that stand once in the claim it names and in no other")
+            } else {
+                (!new.text.is_empty() && mark.words == old.text)
+                    .then_some("it replaces the whole claim")
+            }
         } else if new.text.is_empty() {
             Some("a new claim without text")
         } else {
@@ -1135,17 +1138,18 @@ fn fold_revision(
             continue;
         };
         let claim = &mut synthesis.claims[i];
-        if new.text.is_empty() || new.text == mark.words {
+        if new.text.is_empty() {
             n.backed += 1;
         } else {
-            claim.text = claim.text.replacen(&mark.words, &new.text, 1);
+            let at = find_words(&claim.text, &mark.words)[0];
+            let was = claim.text.clone();
+            claim.text.replace_range(at..at + mark.words.len(), &new.text);
+            tracing::info!(id = %mark.id, was = %was, now = %claim.text, "revision corrected a claim");
             n.corrected += 1;
         }
         claim.support_level = new.support_level.or(claim.support_level.take());
         claim.evidence_grade = new.evidence_grade.or(claim.evidence_grade.take());
-        claim.method = new.method.or(claim.method.take());
-        claim.year = new.year.or(claim.year.take());
-        claim.lineage = new.lineage.or(claim.lineage.take());
+        // Method, year and lineage stay: nothing checks what a reply says there.
         claim.quotes.extend(new.quotes);
         extend_unique(&mut claim.sources, new.sources);
         extend_unique(&mut claim.node_refs, new.node_refs);
@@ -1162,6 +1166,24 @@ fn clear_stale_single_source(claim: &mut Claim) {
     if claim.sources.len() > 1 && claim.support_level.as_deref() == Some("single-source") {
         claim.support_level = None;
     }
+}
+
+/// Where `words` stand in `text` as whole words. None for empty `words`.
+fn find_words(text: &str, words: &str) -> Vec<usize> {
+    let joined = |a: Option<char>, b: Option<char>| {
+        a.zip(b).is_some_and(|(a, b)| a.is_alphanumeric() && b.is_alphanumeric())
+    };
+    if words.is_empty() {
+        return Vec::new();
+    }
+    text.match_indices(words)
+        .map(|(at, _)| at)
+        .filter(|&at| {
+            let (before, after) = (&text[..at], &text[at + words.len()..]);
+            !joined(before.chars().next_back(), words.chars().next())
+                && !joined(words.chars().next_back(), after.chars().next())
+        })
+        .collect()
 }
 
 /// True when `new` keeps at least `SAME_CLAIM_THRESHOLD` of `old`'s content words.
@@ -2211,7 +2233,10 @@ time-stamped edges."
     #[tokio::test]
     async fn a_changed_claim_keeps_its_evidence_and_its_other_words() {
         let (before, _) = revise(&revision("")).await;
-        let rest = format!("<support_level>converging</support_level>{}", quote("arxiv:3", PAPER_3));
+        let rest = format!(
+            "<support_level>converging</support_level><method>x</method><year>1</year><lineage>y</lineage>{}",
+            quote("arxiv:3", PAPER_3)
+        );
         for (text, expected) in [(RIGHT, C1_CORRECTED), ("", C1)] {
             let (after, reasons) = revise(&revision(&change("C1", WORDS, text, &rest))).await;
 
@@ -2222,7 +2247,7 @@ time-stamped edges."
             assert_eq!(c1.node_refs, ["arxiv:1_C1", "arxiv:3_C1"]);
             assert_eq!(c1.quotes.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(), [PAPER_1, PAPER_3]);
             assert!(c1.quotes.iter().all(ClaimQuote::is_verified));
-            // The reply says nothing about these, so they stay.
+            // These stay, whatever the reply says: nothing checks them.
             assert_eq!(c1.lineage.as_deref(), Some("first shown in 2020"));
             assert_eq!(c1.method.as_deref(), Some("field survey"));
             assert_eq!(c1.year.as_deref(), Some("2020"));
@@ -2292,8 +2317,8 @@ time-stamped edges."
             ("a paper id typed into the text", revision(&change("C1", WORDS, "(arxiv:2606.24535)", &q3)), true),
             ("a new wording that names no words", revision(&edit("C1", C1_CORRECTED, &q3)), true),
             ("words of another claim", revision(&change("C1", "now mapped", RIGHT, &q3)), true),
+            ("the whole claim", revision(&change("C1", C1, C1_CORRECTED, &q3)), true),
             ("words of no claim", revision(&change("C1", "never written", RIGHT, &q3)), true),
-            ("words of two claims", revision(&change("C1", "a", RIGHT, &q3)), true),
             ("words, but no claim named", revision(&change("new", WORDS, "", &q3)), true),
             ("new claim repeats C1", new(C1_CORRECTED, &q3), true),
             ("unknown id repeats C1", revision(&edit("C7", C1, &q3)), true),
@@ -2338,6 +2363,32 @@ time-stamped edges."
         assert_eq!(used("arxiv:3", &["Cores record sharp pulses.", "Cores record sharp pulses."], ""), 1, "once is enough");
         // The failed quote shows no number either.
         assert_eq!(used("arxiv:3", &["Lake sediment cores record a pulse"], "by 7 points"), 0);
+    }
+
+    #[test]
+    fn words_are_found_whole_and_every_time() {
+        let text = "Useful stores are useful, not ineffective: useful.";
+        assert_eq!(find_words(text, "useful"), [18, 43]);
+        assert!(find_words(text, "effective").is_empty(), "the end of another word");
+        assert!(find_words(text, "store").is_empty(), "the start of another word");
+        assert_eq!(find_words(text, "stores are").len(), 1);
+        assert_eq!(find_words(text, ", not").len(), 1, "an edge that is no letter");
+        assert!(find_words(text, "").is_empty());
+        let swap = |words: &str, second: &str| {
+            let first = "Rethawed soil, thawed peat and wet soil.";
+            let merged = make_synthesis(&[(first, "divided", vec!["arxiv:1"]), (second, "divided", vec!["arxiv:2"])]);
+            let xml = revision(&change("C1", words, "frozen", &quote("arxiv:3", PAPER_3)));
+            let mut reply = parse_revision_xml(&xml, "m", "v").unwrap();
+            reply.edits.claims[0].quotes[0].status = Some("verified".into());
+            let (after, n) = fold_revision(merged, reply);
+            assert_eq!((after.claims[0].text == first) as usize, n.refused);
+            after.claims[0].text.clone()
+        };
+        // The right place is swapped, not an earlier one inside a word.
+        assert_eq!(swap("thawed", "Cold lakes."), "Rethawed soil, frozen peat and wet soil.");
+        let same = "Rethawed soil, thawed peat and wet soil.";
+        assert_eq!(swap("soil", "Cold lakes."), same, "twice in the claim");
+        assert_eq!(swap("thawed", "Lakes thawed."), same, "in another claim too");
     }
 
     /// The dissent that a reply brings is added to the dissent that is there.
