@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use crate::adapter::ExpertResponse;
 use crate::executor::AgentExecutor;
-use crate::ttd::artifact::{ClaimQuote, MinorityReport, SynthesisArtifact};
+use crate::ttd::artifact::{Claim, ClaimQuote, MinorityReport, SynthesisArtifact};
 use crate::ttd::config::DegradationSink;
 use crate::ttd::mod_types::TtdError;
 use crate::ttd::stages::synthesis::{parse_revision_xml, parse_synthesis_xml, RevisionReply};
@@ -249,12 +249,13 @@ pub async fn post_process_synthesis_with_graph(
             tracing::info!(
                 target: "ttd_perf",
                 n_uncovered = missing_experts.len(),
-                n_reworded = n.reworded,
+                n_backed = n.backed,
+                n_corrected = n.corrected,
                 n_added = n.added,
                 n_refused = n.refused,
                 "ttd_perf: revision folded into the merged synthesis"
             );
-            if n.refused > 0 && n.reworded + n.added == 0 {
+            if n.refused > 0 && n.backed + n.corrected + n.added == 0 {
                 sink.push(format!(
                     "stage synthesis revision gave nothing usable: {} of its claims refused; \
                      merged synthesis kept, {} papers stay uncovered",
@@ -1003,7 +1004,10 @@ enum Revised {
 /// How many claims of a revision reply were used.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct FoldCounts {
-    reworded: usize,
+    /// New evidence, same words.
+    backed: usize,
+    /// New evidence, and the words that it shows to be wrong replaced.
+    corrected: usize,
     added: usize,
     refused: usize,
 }
@@ -1016,28 +1020,28 @@ const SAME_CLAIM_THRESHOLD: f64 = 0.5;
 /// Fold a revision reply, with its quotes already checked, into the merged
 /// synthesis (#31).
 ///
-/// The model changes the words and code carries the evidence, so nothing is
-/// ever removed here: a claim that the reply leaves out stays as it was, and a
-/// changed claim keeps its sources, quotes, node refs and counterarguments.
+/// Code carries the evidence, so no claim and no evidence is ever removed. A
+/// merged claim keeps its text too, except for the words that a correction
+/// names and replaces. New material becomes a new claim.
 ///
 /// Each returned claim is used whole or refused whole, because its text may
 /// lean on every paper that it names. It must:
-/// 1. bring a verified quote that the claim does not have yet. New words
-///    without new evidence are the way a claim drifts from its quotes;
+/// 1. bring a verified quote that the claim does not have yet;
 /// 2. have a verified quote from every paper that it adds;
-/// 3. as a change (its id names a merged claim): still make that claim's
-///    point, and be the first change to it. This catches a wrong id;
-/// 4. as a new claim (any other id): not repeat a claim that is there.
+/// 3. write no number that is in neither its verified quotes nor the claim that
+///    it corrects. This also catches an arXiv id typed into the text;
+/// 4. if its id names a merged claim: copy words that stand in that claim and in
+///    no other. This catches a wrong id;
+/// 5. if it is a new claim (any other id): not repeat a claim that is there.
 fn fold_revision(
     mut synthesis: SynthesisArtifact,
     reply: RevisionReply,
 ) -> (SynthesisArtifact, FoldCounts) {
     let n_merged = synthesis.claims.len();
-    let mut changed: HashSet<usize> = HashSet::new();
     let mut n = FoldCounts { refused: reply.n_unreadable, ..FoldCounts::default() };
 
-    for (mut new, id) in reply.edits.claims.into_iter().zip(reply.ids) {
-        let named = (0..n_merged).find(|i| id == format!("C{}", i + 1));
+    for (mut new, mark) in reply.edits.claims.into_iter().zip(reply.marks) {
+        let named = (0..n_merged).find(|i| mark.id == format!("C{}", i + 1));
         let old = named.map(|i| &synthesis.claims[i]);
 
         // Every paper the reply leans on, whether it lists it or only quotes it.
@@ -1058,28 +1062,34 @@ fn fold_revision(
         let unsupported = new.sources.iter().find(|s| {
             !old.is_some_and(|c| c.sources.contains(s)) && !new.quotes.iter().any(|q| q.source == **s)
         });
+        let mut shown: HashSet<String> = old.map(|c| numbers(&c.text, false)).unwrap_or_default();
+        for q in held.iter().chain(&new.quotes).filter(|q| q.is_verified()) {
+            shown.extend(numbers(&q.text, false));
+        }
+        let stands_in = |c: &Claim| c.text.contains(&mark.words);
 
         let refusal = if new.quotes.is_empty() {
             Some("no new verified quote")
         } else if unsupported.is_some() {
             Some("a paper it adds has no verified quote")
+        } else if !numbers(&new.text, true).is_subset(&shown) {
+            Some("a number in it is in none of its quotes")
+        } else if let Some(old) = old {
+            (mark.words.is_empty()
+                || !stands_in(old)
+                || synthesis.claims.iter().filter(|c| stands_in(c)).count() > 1)
+                .then_some("it does not copy words that stand in the claim it names and in no other")
+        } else if new.text.is_empty() {
+            Some("a new claim without text")
         } else {
-            match named {
-                Some(i) if changed.contains(&i) => Some("this claim was already changed"),
-                Some(i) if !keeps_words(&synthesis.claims[i].text, &new.text) => {
-                    Some("its text does not make the point of the claim it names")
-                }
-                None if synthesis.claims.iter().any(|c| {
-                    keeps_words(&c.text, &new.text) || keeps_words(&new.text, &c.text)
-                }) =>
-                {
-                    Some("it repeats another claim")
-                }
-                _ => None,
-            }
+            synthesis
+                .claims
+                .iter()
+                .any(|c| keeps_words(&c.text, &new.text) || keeps_words(&new.text, &c.text))
+                .then_some("it repeats another claim")
         };
         if let Some(why) = refusal {
-            tracing::warn!(id = %id, why, text = %new.text, "revision claim refused");
+            tracing::warn!(id = %mark.id, why, words = %mark.words, text = %new.text, "revision claim refused");
             n.refused += 1;
             continue;
         }
@@ -1090,10 +1100,13 @@ fn fold_revision(
             n.added += 1;
             continue;
         };
-        changed.insert(i);
-        n.reworded += 1;
         let claim = &mut synthesis.claims[i];
-        claim.text = new.text;
+        if new.text.is_empty() || new.text == mark.words {
+            n.backed += 1;
+        } else {
+            claim.text = claim.text.replacen(&mark.words, &new.text, 1);
+            n.corrected += 1;
+        }
         claim.support_level = new.support_level.or(claim.support_level.take());
         claim.evidence_grade = new.evidence_grade.or(claim.evidence_grade.take());
         claim.method = new.method.or(claim.method.take());
@@ -1113,6 +1126,36 @@ fn keeps_words(old: &str, new: &str) -> bool {
     let (old, new) = (content_tokens(old), content_tokens(new));
     !old.is_empty()
         && old.intersection(&new).count() as f64 >= SAME_CLAIM_THRESHOLD * old.len() as f64
+}
+
+/// The numbers in `text`, without thousands commas: "90.6%" gives "90.6".
+///
+/// With `skip_names`, digits that belong to a name are left out: the 8 in
+/// "GSM8K" and the 2 in "Llama-2" say nothing that a quote must show.
+fn numbers(text: &str, skip_names: bool) -> HashSet<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
+    let mut found = HashSet::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !digit(i) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while digit(i) || (matches!(chars.get(i), Some('.' | ',')) && digit(i + 1)) {
+            i += 1;
+        }
+        let in_name = match chars[..start] {
+            [.., a, '-'] => a.is_alphabetic(),
+            [.., a] => a.is_alphanumeric(),
+            [] => false,
+        };
+        if !(skip_names && in_name) {
+            found.insert(chars[start..i].iter().filter(|c| **c != ',').collect());
+        }
+    }
+    found
 }
 
 fn extend_unique(into: &mut Vec<String>, from: Vec<String>) {
@@ -1374,7 +1417,6 @@ mod tests {
     use async_trait::async_trait;
 
     use crate::adapter::{ExpertResponse, ResponseProvenance, SourceId};
-    use crate::ttd::artifact::{Claim, ClaimQuote, SynthesisArtifact};
 
     // ── Mock executor ─────────────────────────────────────────────────────────
 
@@ -2031,14 +2073,23 @@ time-stamped edges."
     const PAPER_3: &str = "Lake sediment cores record sharp methane pulses after abrupt thaw.";
     const PAPER_4: &str = "Wildfire removes the insulating moss layer above frozen ground.";
     const C1: &str = "Abrupt permafrost thaw releases methane faster than gradual models predict.";
-    const C1_REWORDED: &str = "Abrupt permafrost thaw releases methane faster than gradual models \
-         predict, and lake sediments record the same pulses.";
+    /// Words that stand in C1 only, and what the revision puts in their place.
+    const WORDS: &str = "faster than gradual models predict";
+    const RIGHT: &str = "in pulses that gradual models miss";
+    const C1_CORRECTED: &str =
+        "Abrupt permafrost thaw releases methane in pulses that gradual models miss.";
+    const C2: &str = "Deep soil carbon stocks are now mapped across the Arctic.";
 
     /// Two merged claims with evidence, and a panel with two uncovered papers.
     /// The verified quotes are checked by post-process itself.
     async fn revise(reply: &str) -> (SynthesisArtifact, Vec<String>) {
+        revise_with(reply, PAPER_3).await
+    }
+
+    /// `revise`, with other words in the uncovered paper arxiv:3.
+    async fn revise_with(reply: &str, paper_3: &str) -> (SynthesisArtifact, Vec<String>) {
         let mut panel = make_panel(&["arxiv:1", "arxiv:2", "arxiv:3", "arxiv:4"]);
-        for (paper, prose) in panel.iter_mut().zip([PAPER_1, PAPER_2, PAPER_3, PAPER_4]) {
+        for (paper, prose) in panel.iter_mut().zip([PAPER_1, PAPER_2, paper_3, PAPER_4]) {
             paper.prose = format!("{prose} More text follows.");
         }
         let mut merged = parse_synthesis_xml(
@@ -2050,7 +2101,7 @@ time-stamped edges."
                   <sources><source id="arxiv:1"/></sources><node_refs><ref>arxiv:1_C1</ref></node_refs>
                   <quotes><quote source="arxiv:1" node="arxiv:1_C1">{PAPER_1}</quote></quotes>
                   <counterarguments><counterargument>one group disagrees</counterargument></counterarguments></claim>
-                <claim id="C2"><text>Deep soil carbon stocks are now mapped across the Arctic.</text>
+                <claim id="C2"><text>{C2}</text>
                   <sources><source id="arxiv:2"/></sources>
                   <quotes><quote source="arxiv:2">{PAPER_2}</quote></quotes></claim>
                 </claims>
@@ -2079,35 +2130,46 @@ time-stamped edges."
         format!(r#"<quote source="{source}" node="{source}_C1">{text}</quote>"#)
     }
 
+    /// A returned claim without `<words>`, as for a new claim.
     fn edit(id: &str, text: &str, rest: &str) -> String {
-        format!(r#"<claim id="{id}"><text>{text}</text>{rest}</claim>"#)
+        format!(r#"<claim id="{id}">{rest}<text>{text}</text></claim>"#)
+    }
+
+    /// A change to a merged claim: `text` replaces `words`; empty only backs them.
+    fn change(id: &str, words: &str, text: &str, rest: &str) -> String {
+        format!(r#"<claim id="{id}">{rest}<words>{words}</words><text>{text}</text></claim>"#)
+    }
+
+    fn revision(claims: &str) -> String {
+        format!("<revision>{claims}</revision>")
     }
 
     #[tokio::test]
-    async fn a_reworded_claim_keeps_all_its_evidence() {
-        let (before, _) = revise("<revision></revision>").await;
+    async fn a_changed_claim_keeps_its_evidence_and_its_other_words() {
+        let (before, _) = revise(&revision("")).await;
         let rest = format!("<support_level>converging</support_level>{}", quote("arxiv:3", PAPER_3));
-        let (after, reasons) =
-            revise(&format!("<revision>{}</revision>", edit("C1", C1_REWORDED, &rest))).await;
+        for (text, expected) in [(RIGHT, C1_CORRECTED), ("", C1)] {
+            let (after, reasons) = revise(&revision(&change("C1", WORDS, text, &rest))).await;
 
-        let c1 = &after.claims[0];
-        assert_eq!(c1.text, C1_REWORDED);
-        assert_eq!(c1.support_level.as_deref(), Some("converging"));
-        assert_eq!(c1.sources, ["arxiv:1", "arxiv:3"]);
-        assert_eq!(c1.node_refs, ["arxiv:1_C1", "arxiv:3_C1"]);
-        assert_eq!(c1.quotes.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(), [PAPER_1, PAPER_3]);
-        assert!(c1.quotes.iter().all(ClaimQuote::is_verified));
-        // The reply says nothing about these, so they stay.
-        assert_eq!(c1.lineage.as_deref(), Some("first shown in 2020"));
-        assert_eq!(c1.method.as_deref(), Some("field survey"));
-        assert_eq!(c1.year.as_deref(), Some("2020"));
-        assert_eq!(c1.evidence_grade.as_deref(), Some("strong"));
-        assert_eq!(c1.counterarguments, ["one group disagrees"]);
-        // Everything that the reply left out is untouched.
-        assert_eq!(after.claims[1..], before.claims[1..]);
-        assert_eq!(after.areas_of_disagreement, before.areas_of_disagreement);
-        assert_eq!(after.gaps, before.gaps);
-        assert!(reasons.is_empty(), "{reasons:?}");
+            let c1 = &after.claims[0];
+            assert_eq!(c1.text, expected);
+            assert_eq!(c1.support_level.as_deref(), Some("converging"));
+            assert_eq!(c1.sources, ["arxiv:1", "arxiv:3"]);
+            assert_eq!(c1.node_refs, ["arxiv:1_C1", "arxiv:3_C1"]);
+            assert_eq!(c1.quotes.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(), [PAPER_1, PAPER_3]);
+            assert!(c1.quotes.iter().all(ClaimQuote::is_verified));
+            // The reply says nothing about these, so they stay.
+            assert_eq!(c1.lineage.as_deref(), Some("first shown in 2020"));
+            assert_eq!(c1.method.as_deref(), Some("field survey"));
+            assert_eq!(c1.year.as_deref(), Some("2020"));
+            assert_eq!(c1.evidence_grade.as_deref(), Some("strong"));
+            assert_eq!(c1.counterarguments, ["one group disagrees"]);
+            // Everything that the reply left out is untouched.
+            assert_eq!(after.claims[1..], before.claims[1..]);
+            assert_eq!(after.areas_of_disagreement, before.areas_of_disagreement);
+            assert_eq!(after.gaps, before.gaps);
+            assert!(reasons.is_empty(), "{reasons:?}");
+        }
     }
 
     #[tokio::test]
@@ -2116,7 +2178,7 @@ time-stamped edges."
         // A model may also number a new claim itself: C9 is not in the list.
         for id in ["new", "C9", ""] {
             let new = edit(id, text, &quote("arxiv:4", PAPER_4));
-            let (after, reasons) = revise(&format!("<revision>{new}</revision>")).await;
+            let (after, reasons) = revise(&revision(&new)).await;
             assert_eq!(after.claims.len(), 3, "id {id:?}");
             assert_eq!(after.claims[0].text, C1);
             assert_eq!(after.claims[2].text, text);
@@ -2130,37 +2192,41 @@ time-stamped edges."
     /// must be reported.
     #[tokio::test]
     async fn an_unusable_reply_changes_nothing() {
-        let (before, _) = revise("<revision></revision>").await;
+        let (before, _) = revise(&revision("")).await;
         let q3 = quote("arxiv:3", PAPER_3);
-        let block = |claims: &str| format!("<revision>{claims}</revision>");
-        let c2_text = before.claims[1].text.clone();
+        let fix = |rest: &str| revision(&change("C1", WORDS, RIGHT, rest));
+        let new = |text: &str, rest: &str| revision(&edit("new", text, rest));
+        let invented = quote("arxiv:4", "Nobody wrote this.");
+        let good = change("C1", WORDS, RIGHT, &q3);
         let cases = [
             ("blank reply", String::new(), true),
-            // A good edit, but the ids of a whole synthesis are not to be trusted.
-            ("old full format", format!("<synthesis><claims>{}</claims></synthesis>", edit("C1", C1_REWORDED, &q3)), true),
-            ("cut off", format!("<revision>{}", edit("C1", C1_REWORDED, &q3)), true),
-            ("no text", block(&edit("C1", "", &q3)), true),
-            ("new words without evidence", block(&edit("C1", C1_REWORDED, "")), true),
-            ("evidence it already has", block(&edit("C1", C1_REWORDED, &quote("arxiv:1", "methane at twice"))), true),
-            ("made-up quote", block(&edit("C1", C1_REWORDED, &quote("arxiv:3", "Nobody wrote this."))), true),
+            // A good change, but the ids of a whole synthesis are not to be trusted.
+            ("old full format", format!("<synthesis><claims>{good}</claims></synthesis>"), true),
+            ("cut off", format!("<revision>{good}"), true),
+            ("empty claim", new("", &q3), true),
+            ("new words without evidence", fix(""), true),
+            ("evidence it already has", fix(&quote("arxiv:1", "methane at twice")), true),
+            ("made-up quote", fix(&quote("arxiv:3", "Nobody wrote this.")), true),
             (
                 "one of two added papers has no quote",
-                block(&edit("C1", C1_REWORDED, &format!(r#"<sources><source id="arxiv:4"/></sources>{q3}"#))),
+                fix(&format!(r#"<sources><source id="arxiv:4"/></sources>{q3}"#)),
                 true,
             ),
-            (
-                "one of two added papers has a made-up quote",
-                block(&edit("C1", C1_REWORDED, &format!("{q3}{}", quote("arxiv:4", "Nobody wrote this.")))),
-                true,
-            ),
-            ("text of another claim", block(&edit("C1", &c2_text, &q3)), true),
-            ("new claim repeats C1", block(&edit("new", C1_REWORDED, &q3)), true),
-            ("unknown id repeats C1", block(&edit("C7", C1_REWORDED, &q3)), true),
-            ("new claim without evidence", block(&edit("new", "Wildfire exposes frozen ground.", "")), true),
-            ("new claim from a paper nobody has", block(&edit("new", "Wildfire exposes frozen ground.", &quote("arxiv:99", PAPER_4))), true),
-            ("nothing to change", block(""), false),
+            ("one of two added papers has a made-up quote", fix(&format!("{q3}{invented}")), true),
+            ("a number that no quote shows", revision(&change("C1", WORDS, "by 15.2 points", &q3)), true),
+            ("a paper id typed into the text", revision(&change("C1", WORDS, "(arxiv:2606.24535)", &q3)), true),
+            ("a new wording that names no words", revision(&edit("C1", C1_CORRECTED, &q3)), true),
+            ("words of another claim", revision(&change("C1", "now mapped", RIGHT, &q3)), true),
+            ("words of no claim", revision(&change("C1", "never written", RIGHT, &q3)), true),
+            ("words of two claims", revision(&change("C1", "a", RIGHT, &q3)), true),
+            ("words, but no claim named", revision(&change("new", WORDS, "", &q3)), true),
+            ("new claim repeats C1", new(C1_CORRECTED, &q3), true),
+            ("unknown id repeats C1", revision(&edit("C7", C1, &q3)), true),
+            ("new claim without evidence", new("Wildfire exposes frozen ground.", ""), true),
+            ("new claim from a paper nobody has", new("Wildfire exposes frozen ground.", &quote("arxiv:99", PAPER_4)), true),
+            ("nothing to change", revision(""), false),
             ("nothing to change, short form", "<revision/>".into(), false),
-            ("nothing to change, with a comment", format!("I found none. {}", block("")), false),
+            ("nothing to change, with a comment", format!("I found none. {}", revision("")), false),
         ];
         for (name, reply, reported) in cases {
             let (after, reasons) = revise(&reply).await;
@@ -2169,21 +2235,57 @@ time-stamped edges."
         }
     }
 
-    /// A second change to one claim would drop the words of the first and keep
-    /// its quote. Bad edits do not stop the good ones beside them.
+    /// With one claim, "no other claim has these words" is always true, so a
+    /// change that names no words must be refused by itself.
+    #[test]
+    fn a_change_must_name_words_even_in_a_lone_claim() {
+        let reply = |words: &str| {
+            let xml = revision(&change("C1", words, "Rewritten.", &quote("arxiv:3", PAPER_3)));
+            let mut reply = parse_revision_xml(&xml, "m", "v").unwrap();
+            reply.edits.claims[0].quotes[0].status = Some("verified".into());
+            reply
+        };
+        let lone = || make_synthesis(&[(C1, "divided", vec!["arxiv:1"])]);
+        let (after, n) = fold_revision(lone(), reply(""));
+        assert_eq!((after.claims[0].text.as_str(), n.refused), (C1, 1));
+        let (_, n) = fold_revision(lone(), reply(WORDS));
+        assert_eq!((n.corrected, n.refused), (1, 0));
+    }
+
+    /// Changes to one claim add up, as each touches only the words that it
+    /// names. A bad one does not stop the good ones beside it.
     #[tokio::test]
-    async fn a_claim_changes_once_and_good_edits_survive_bad_ones() {
-        let first = edit("C1", C1_REWORDED, &quote("arxiv:3", PAPER_3));
-        let second = edit("C1", &format!("{C1} Wildfire adds to it."), &quote("arxiv:4", PAPER_4));
-        let (after, reasons) = revise(&format!("<revision>{first}{second}</revision>")).await;
-        assert_eq!(after.claims[0].text, C1_REWORDED);
-        assert_eq!(after.claims[0].sources, ["arxiv:1", "arxiv:3"]);
+    async fn several_changes_to_one_claim_add_up() {
+        let q3 = quote("arxiv:3", PAPER_3);
+        let q4 = quote("arxiv:4", PAPER_4);
+        let first = change("C1", WORDS, RIGHT, &q3);
+        let bad = change("C1", "Abrupt", "Sudden", "");
+        let second = change("C1", "Abrupt permafrost", "", &q4);
+        let gone = change("C1", WORDS, "slowly", &q4);
+        let (after, reasons) = revise(&revision(&[first, bad, second, gone].concat())).await;
+        assert_eq!(after.claims[0].text, C1_CORRECTED);
+        assert_eq!(after.claims[0].sources, ["arxiv:1", "arxiv:3", "arxiv:4"]);
         assert_eq!(after.claims.len(), 2);
         assert!(reasons.is_empty(), "something was used: {reasons:?}");
+    }
 
-        let bad = edit("C1", C1_REWORDED, "");
-        let (after, _) = revise(&format!("<revision>{bad}{second}</revision>")).await;
-        assert_eq!(after.claims[0].sources, ["arxiv:1", "arxiv:4"], "a refused edit does not use up the id");
+    /// A number may come from the new quote, from a quote that the claim already
+    /// has, or from its old text. A name with digits needs no quote.
+    #[tokio::test]
+    async fn numbers_in_new_text_must_be_shown() {
+        assert_eq!(
+            numbers("GSM8K fell from 90.6% to 1,075.4 on Llama-2 at 3-bit, 10-20 runs.", true),
+            HashSet::from(["90.6", "1075.4", "3", "10", "20"].map(String::from))
+        );
+        assert!(numbers("int8", false).contains("8"), "a quote may show a number inside a name");
+
+        let reply = |q| revision(&change("C2", "are now mapped", "reach 3 metres in Mark-2 cores", &quote("arxiv:3", q)));
+        let (refused, _) = revise(&reply(PAPER_3)).await;
+        assert_eq!(refused.claims[1].text, C2);
+
+        let shows_3 = "Lake sediment cores reach 3 metres.";
+        let (used, _) = revise_with(&reply(shows_3), shows_3).await;
+        assert_eq!(used.claims[1].text, "Deep soil carbon stocks reach 3 metres in Mark-2 cores across the Arctic.");
     }
 
     // ── Fix B (probe-17 cause 1): candidate source strip ─────────────────────
@@ -2916,7 +3018,7 @@ time-stamped edges."
                 *self.0.lock().unwrap() = instruction.to_string();
                 Ok(format!(
                     r#"<revision>{}</revision>"#,
-                    edit("C1", C1_REWORDED, &format!(r#"<quote source="arxiv:3">{PAPER_3}</quote>"#)),
+                    change("C1", WORDS, RIGHT, &format!(r#"<quote source="arxiv:3">{PAPER_3}</quote>"#)),
                 ))
             }
         }

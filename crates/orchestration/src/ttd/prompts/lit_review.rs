@@ -251,48 +251,62 @@ the quote for that paper.
 - Do NOT add any vote-count or ballot element to claims.
 - Do NOT wrap the XML in a markdown code block."#;
 
-/// Revision-stage output schema (#31): claims to change or add, never the whole
-/// synthesis. Its parser is `parse_revision_xml`, and `fold_revision` in
+/// Revision-stage output schema (#31): claims to back, correct or add, never the
+/// whole synthesis. Its parser is `parse_revision_xml`, and `fold_revision` in
 /// `post_process.rs` applies the rules that it states.
+///
+/// The quote comes before the words, so that the words follow from it.
 pub const V2_REVISION_SCHEMA: &str = r#"## Required output structure
 
-Return ONLY the claims that you change and the claims that are new. Every claim that you
-leave out stays exactly as it is. Output the XML block below and nothing else: no preamble,
-no commentary, no markdown code fences.
+Return only what you add. Every claim keeps its text and its evidence unless you correct it.
+Output the XML block below and nothing else: no preamble, no commentary, no markdown code fences.
+It shows the three things that you can do: back a claim (C3), correct a claim (C5), add a claim.
 
 ```xml
 <revision>
   <claim id="C3">
-    <text>The full new wording of claim C3, with the uncovered paper woven in</text>
-    <support_level>established|converging|contested|emerging|single-source</support_level>
     <quotes><quote source="arxiv:2304.07620" node="arxiv:2304.07620_C1">EXACT verbatim substring copied from that node's quote evidence</quote></quotes>
+    <words>the words of C3 that this quote shows</words>
+    <support_level>established|converging|contested|emerging|single-source</support_level>
+  </claim>
+  <claim id="C5">
+    <quotes><quote source="arxiv:2308.06046" node="arxiv:2308.06046_C2">EXACT verbatim substring copied from that node's quote evidence</quote></quotes>
+    <words>the words of C5 that this quote shows to be wrong</words>
+    <text>the right words, to stand in their place</text>
+    <support_level>established|converging|contested|emerging|single-source</support_level>
   </claim>
   <claim id="new">
-    <text>One atomic claim that no current claim makes</text>
+    <quotes><quote source="arxiv:2308.06046" node="arxiv:2308.06046_C4">EXACT verbatim substring copied from that node's quote evidence</quote></quotes>
+    <text>One statement, in one sentence, that this quote shows</text>
     <support_level>established|converging|contested|emerging|single-source</support_level>
     <evidence_grade>strong|moderate|weak|anecdotal</evidence_grade>
     <method>brief note on how the evidence was produced</method>
     <year>2021</year>
-    <lineage>first shown by {paper} ({year}); challenged by {paper} ({year})</lineage>
-    <quotes><quote source="arxiv:2308.06046" node="arxiv:2308.06046_C2">EXACT verbatim substring copied from that node's quote evidence</quote></quotes>
-    <counterarguments><counterargument>published disagreement, with its source named</counterargument></counterarguments>
   </claim>
 </revision>
 ```
 
 CRITICAL CONSTRAINTS:
-- `id` is the id of the claim that you change, exactly as listed, or `new`. Change a claim at most once.
-- A changed claim keeps its sources, quotes and counterarguments automatically. Do not repeat
-them. Your new wording must still say what those quotes support.
-- Every returned claim MUST bring at least one new `<quote>`, and one from EVERY paper that it
-adds. The quoted papers become its sources. A claim that names a paper without a quote from it
-is refused.
+- Choose the quote first, then write only what it shows. A claim makes one statement. Several
+findings, also from one paper, are several new claims. When several papers show the same
+statement, give one `<quote>` from each.
+- To back or correct a claim, give its id exactly as listed and copy into `<words>` some words that
+stand in that claim and in no other, character-for-character.
+- Correct only what a quote shows to be wrong. The claim must read well with the new words in place.
+Do not use a correction to add a finding: a finding that no claim states is a new claim.
+- Every number that you write MUST stand in the quote or in the claim that you correct. A claim with
+any other number is refused.
+- You see passages, not whole papers. Do not write that a paper or the corpus lacks something ("no
+paper shows", "is not reported") unless a quote says so. If a current claim says that nothing
+shows a thing and an uncovered paper shows it, correct that claim.
+- Write no paper ids, claim ids or lists of sources in `<text>`. The quoted paper becomes a source of
+the claim by itself.
 - Each `<quote>` MUST be copied character-for-character from the '## Quote evidence' section,
 with `source` (the paper id) and `node` (the node id). A quote from an `opening of the paper`
 has `source` only. Do NOT invent quotes or node ids.
-- In a changed claim, leave out `evidence_grade`, `method`, `year` and `lineage` unless the new
-paper changes them. Check `support_level` each time: it must fit all the sources together.
-- Leave out `<counterarguments>` when there is no published disagreement.
+- `support_level` must fit all the papers of the claim together, the old ones and the new.
+- Add `<counterarguments><counterargument>...</counterargument></counterarguments>` only for a published
+disagreement, with its source named.
 - support_level MUST be exactly one of: established, converging, contested, emerging, single-source.
 - evidence_grade MUST be exactly one of: strong, moderate, weak, anecdotal.
 - If no uncovered paper bears on this review, return `<revision></revision>`."#;
@@ -1165,13 +1179,14 @@ pub fn render_revision_v2(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let sources = if c.sources.is_empty() {
-                String::new()
-            } else {
-                format!(" [sources: {}]", render_sources_with_tier(&c.sources, &tier_map))
-            };
             let support = c.support_level.as_deref().unwrap_or("unknown");
-            let mut block = format!("C{n}: ({support}) {text}{sources}", n = i + 1, text = c.text);
+            // The papers stand on their own line: shown beside the text, the
+            // model copied the list into its new wording.
+            let mut block = format!("C{n}: ({support}) {text}", n = i + 1, text = c.text);
+            if !c.sources.is_empty() {
+                let papers = render_sources_with_tier(&c.sources, &tier_map);
+                block.push_str(&format!("\n  cited papers: {papers}"));
+            }
             for (name, value) in [
                 ("evidence_grade", &c.evidence_grade),
                 ("method", &c.method),
@@ -1207,8 +1222,8 @@ pub fn render_revision_v2(
         r#"You are weaving uncovered papers into an existing literature review.
 
 The papers listed below were not incorporated in the current synthesis.
-Integrate them where they bear on existing claims, by rewording those claims.
-Write a new claim only for a genuinely new proposition. Return only what you change.
+Where one shows what an existing claim says, back that claim. Where one shows that a
+claim is wrong, correct it. Where one shows something that no claim says, add a claim.
 
 ## Uncovered papers
 
@@ -1223,19 +1238,15 @@ Each claim is listed with the evidence that it already holds.
 ## Quote evidence (verbatim passages from the argumentation graph and the papers)
 
 Below are the graph's DB-verified quotes, grouped by source paper, each tagged
-with its node id. When a claim adds a paper, find the node under that paper whose
-quote best supports the claim and copy it into the claim, tagged with that node id:
+with its node id. Copy a quote into a claim tagged with that node id:
 `<quote source="PAPER_ID" node="NODE_ID">copied text</quote>`. Copy
-character-for-character: quotes are checked mechanically. If no node under a paper
-supports the claim, do not add that paper to it. Never fabricate a quote.
+character-for-character: quotes are checked mechanically. If a paper has no passage
+that bears on this review, leave the paper out. Never fabricate a quote.
 A paper marked `opening of the paper (no graph node)` has no nodes. Quote its text
 with `source=` only: `<quote source="PAPER_ID">copied text</quote>`.
-When you change a claim, also quote each paper that it already cites but has no
-quote from, where a node supports it.
+Also back a claim that cites a paper but has no quote from it, where a node shows it.
 
 {node_evidence}
-
-{depth}
 
 {vocab}
 
@@ -1254,7 +1265,6 @@ quote from, where a node supports it.
         },
         claims = original_claims,
         node_evidence = node_evidence,
-        depth = MECHANISM_DEPTH_BLOCK,
         vocab = vocab,
         guards = GUARDS_BLOCK,
         conflict_path = CONFLICT_PATH,
@@ -2430,6 +2440,9 @@ mod tests {
         // which is how quotes were lost (#31).
         assert!(prompt.contains("<revision>"), "missing edit schema");
         assert!(!prompt.contains("self-contained replacement"), "must not ask for a full rewrite");
+        // This block asks for "one claim that explains an approach in depth over
+        // three", and with it changed claims grew to three times their length.
+        assert!(!prompt.contains("## Depth of each claim"), "must not ask for long claims");
         assert!(!prompt.contains("<synthesis>"), "must not show the full-synthesis schema");
         // Missing paper title/year present
         assert!(prompt.contains("Methane from permafrost"), "missing missing paper title");
@@ -2480,7 +2493,7 @@ mod tests {
             "missing-paper header must carry its tier tag"
         );
         assert!(
-            prompt.contains("[sources: arxiv:9999 [low credibility]]"),
+            prompt.contains("C1: (converging) A claim.\n  cited papers: arxiv:9999 [low credibility]"),
             "claim source must carry its tier tag"
         );
     }
@@ -2490,7 +2503,8 @@ mod tests {
     fn revision_schema_example_parses() {
         let reply =
             crate::ttd::stages::synthesis::parse_revision_xml(V2_REVISION_SCHEMA, "m", "v").unwrap();
-        assert_eq!(reply.ids, ["C3", "new"]);
+        assert_eq!(reply.marks.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["C3", "C5", "new"]);
+        assert_eq!(reply.marks[0].words, "the words of C3 that this quote shows");
         assert_eq!(reply.n_unreadable, 0);
         assert_eq!(reply.edits.claims[1].quotes[0].node_id.as_deref(), Some("arxiv:2308.06046_C2"));
     }

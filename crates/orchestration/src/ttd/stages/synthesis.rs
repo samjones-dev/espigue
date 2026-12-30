@@ -1237,7 +1237,7 @@ pub(crate) fn parse_synthesis_xml(
     let xml_block = extract_xml_block(output, "synthesis").ok_or_else(|| {
         TtdError::ParseFailed("no <synthesis> block in LLM output".into())
     })?;
-    let (artifact, _ids) = parse_synthesis_block(&xml_block, model, prompt_version, profile);
+    let (artifact, _marks) = parse_synthesis_block(&xml_block, model, prompt_version, profile);
 
     // Provenance drift guard: claims without ANY sources mean the model's
     // XML shape diverged from what this parser captures (or the model omitted
@@ -1260,10 +1260,19 @@ pub(crate) fn parse_synthesis_xml(
 pub(crate) struct RevisionReply {
     /// Holds the returned claims only.
     pub edits: SynthesisArtifact,
-    /// The `id` of each claim in `edits`, in the same order; empty when absent.
-    pub ids: Vec<String>,
-    /// Claims in the reply that did not parse or had no text.
+    /// What each claim in `edits` says about its place, in the same order.
+    pub marks: Vec<ClaimMark>,
+    /// Claims in the reply that did not parse or were empty.
     pub n_unreadable: usize,
+}
+
+/// The parts of a returned claim that are not part of the claim itself.
+#[derive(Debug, Default)]
+pub(crate) struct ClaimMark {
+    /// The `id` attribute; empty when absent.
+    pub id: String,
+    /// `<words>`: the words of the named claim that the reply bears on.
+    pub words: String,
 }
 
 /// Parse the `<revision>` block that `V2_REVISION_SCHEMA` asks for.
@@ -1279,20 +1288,20 @@ pub(crate) fn parse_revision_xml(
     let xml_block = extract_xml_block(output, "revision")
         .or_else(|| output.contains("<revision/>").then(String::new))
         .ok_or_else(|| TtdError::ParseFailed("no <revision> block in LLM output".into()))?;
-    let (edits, ids) =
+    let (edits, marks) =
         parse_synthesis_block(&xml_block, model, prompt_version, PromptProfile::V2LitReview);
-    let n_unreadable = xml_block.matches("</claim>").count().saturating_sub(ids.len());
-    Ok(RevisionReply { edits, ids, n_unreadable })
+    let n_unreadable = xml_block.matches("</claim>").count().saturating_sub(marks.len());
+    Ok(RevisionReply { edits, marks, n_unreadable })
 }
 
-/// Parse the claims and sections inside one XML block. Also returns the `id`
-/// attribute of each claim, in claim order.
+/// Parse the claims and sections inside one XML block. Also returns the mark of
+/// each claim, in claim order.
 fn parse_synthesis_block(
     xml_block: &str,
     model: &str,
     prompt_version: &str,
     profile: PromptProfile,
-) -> (SynthesisArtifact, Vec<String>) {
+) -> (SynthesisArtifact, Vec<ClaimMark>) {
     use quick_xml::events::Event;
     use quick_xml::Reader;
 
@@ -1323,8 +1332,9 @@ fn parse_synthesis_block(
     let mut current_text = String::new();
     let mut in_narrative = false;
     let mut in_claim = false;
-    let mut claim_id = String::new();
-    let mut claim_ids: Vec<String> = vec![];
+    let mut claim_mark = ClaimMark::default();
+    let mut claim_marks: Vec<ClaimMark> = vec![];
+    let mut in_words = false;
     // V1: pre-initialised to "divided" (existing mechanism preserved).
     // V2: None initially; set only on explicit child/attribute.
     let mut claim_agreement: Option<String> = None;
@@ -1385,7 +1395,7 @@ fn parse_synthesis_block(
                         claim_method = None;
                         claim_year = None;
                         claim_lineage = None;
-                        claim_id.clear();
+                        claim_mark = ClaimMark::default();
                         // The aggregator_revision format carries agreement as a
                         // `<claim agreement="...">` ATTRIBUTE (not the
                         // `<agreement_level>` child the diffusion format uses).
@@ -1397,11 +1407,12 @@ fn parse_synthesis_block(
                                     claim_agreement = Some(v.trim().to_string());
                                 }
                             } else if attr.key.as_ref() == b"id" {
-                                claim_id = String::from_utf8_lossy(&attr.value).trim().to_string();
+                                claim_mark.id = String::from_utf8_lossy(&attr.value).trim().to_string();
                             }
                         }
                     }
                     "text" if in_claim => { in_claim_text = true; claim_text.clear(); }
+                    "words" if in_claim => { in_words = true; }
                     "agreement_level" if in_claim => { in_claim_agreement = true; }
                     "source" if in_claim => {
                         // Two source dialects exist in the prompt set:
@@ -1531,6 +1542,8 @@ fn parse_synthesis_block(
                 let text = e.unescape().unwrap_or_default().to_string();
                 if in_narrative {
                     current_text.push_str(&text);
+                } else if in_words {
+                    claim_mark.words.push_str(text.trim());
                 } else if in_gap_text && in_gap {
                     gap_text.push_str(&text);
                 } else if in_claim_text {
@@ -1572,7 +1585,8 @@ fn parse_synthesis_block(
                         in_gaps = false;
                     }
                     "claim" => {
-                        if !claim_text.is_empty() {
+                        // A revision may back a claim's words without a new text.
+                        if !claim_text.is_empty() || !claim_mark.words.is_empty() {
                             use crate::ttd::artifact::Claim;
                             // Normalise agreement level — dialect-specific.
                             let agreement_level = match profile {
@@ -1617,7 +1631,7 @@ fn parse_synthesis_block(
                             } else {
                                 None
                             };
-                            claim_ids.push(std::mem::take(&mut claim_id));
+                            claim_marks.push(std::mem::take(&mut claim_mark));
                             artifact.claims.push(Claim {
                                 text: claim_text.trim().to_string(),
                                 agreement_level,
@@ -1641,6 +1655,7 @@ fn parse_synthesis_block(
                         v2_field_text.clear();
                     }
                     "text" if in_claim => { in_claim_text = false; }
+                    "words" => { in_words = false; }
                     "agreement_level" if in_claim => { in_claim_agreement = false; }
                     "ref" if in_claim => {
                         let r = claim_ref_text.trim().to_string();
@@ -1736,7 +1751,7 @@ fn parse_synthesis_block(
         buf.clear();
     }
 
-    (artifact, claim_ids)
+    (artifact, claim_marks)
 }
 
 /// Extract the first occurrence of `<tag>...</tag>` from noisy LLM output.
