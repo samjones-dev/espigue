@@ -25,10 +25,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
+use tokio::time::Instant;
 
 use base::search::{EmbeddingService, EmbeddingTask};
 
-use crate::lit_gateway::{Acquire, Endpoint, LitGateway};
+use crate::lit_gateway::{in_time, Endpoint, LitGateway};
 use crate::lit_intake::{persist_arxiv_abstract, persist_s2_abstract};
 use crate::lit_schema::{paper_is_ingested, s2_cache_get, s2_cache_put, s2_cache_put_if_absent};
 use crate::s2_enrichment::{resolve_paper_id, S2CallError, S2Client, S2PaperFull};
@@ -55,6 +56,9 @@ pub struct ExploreConfig {
     pub candidates_per_edge: usize,
     /// Number of papers to search S2 for seeds. Default 30.
     pub seed_search_limit: usize,
+    /// No S2 look-up runs longer than this after the start. Default 120
+    /// seconds: in 13 logged runs all of Stage 0 took 60 to 110.
+    pub time_limit: std::time::Duration,
 }
 
 impl Default for ExploreConfig {
@@ -66,6 +70,7 @@ impl Default for ExploreConfig {
             min_relevance: 0.3,
             candidates_per_edge: 100,
             seed_search_limit: 30,
+            time_limit: std::time::Duration::from_secs(120),
         }
     }
 }
@@ -119,7 +124,7 @@ pub struct ExploreStats {
     pub abstracts_indexed: usize,
     /// Papers already in the literature store — skipped ingest, still traversable.
     pub skipped_already_ingested: usize,
-    /// Network calls granted by the gateway (each `Acquire::Proceed`).
+    /// Network calls granted by the gateway (retries not included).
     pub s2_calls: usize,
     /// S2 responses served from the DB cache.
     pub s2_cache_hits: usize,
@@ -173,42 +178,48 @@ fn warn_if_cache_write_failed<T, E: std::fmt::Display>(key: &str, result: Result
     }
 }
 
+/// One S2 look-up on Stage 0's terms: `call` goes through
+/// [`LitGateway::call`], and must answer before `deadline`. A lost look-up is
+/// counted for the run and noted here.
+async fn look_up<T>(
+    what: &str,
+    gateway: &LitGateway,
+    deadline: Instant,
+    stats: &mut ExploreStats,
+    call: impl std::future::Future<Output = Result<T, String>>,
+) -> Option<T> {
+    let calls_before = gateway.snapshot().await.s2_calls;
+    let answer = in_time(deadline, call).await;
+    stats.s2_calls += gateway.snapshot().await.s2_calls - calls_before;
+    gateway.record_search(Endpoint::S2, answer.is_ok());
+    match answer {
+        Ok(found) => Some(found),
+        Err(e) => {
+            stats.budget_exhausted = gateway.budget_spent(Endpoint::S2).await;
+            stats.notes.push(format!("{what} failed: {e}"));
+            None
+        }
+    }
+}
+
 /// Cache+gateway+backoff wrapper for `search_papers`.
 async fn cached_search_papers(
     query: &str,
     limit: usize,
     s2: &S2Client,
     gateway: &Arc<LitGateway>,
+    deadline: Instant,
     lit_pool: &SqlitePool,
     stats: &mut ExploreStats,
 ) -> Vec<S2PaperFull> {
     // Kept for the run, so the fusion lane can reuse these answers for free.
-    let st = &mut *stats;
-    let result = gateway
-        .s2_searches
-        .get_or_fetch(query, limit, || async move {
-            match gateway.acquire(Endpoint::S2).await {
-                Acquire::BudgetExhausted => {
-                    st.budget_exhausted = true;
-                    return Err("S2 budget exhausted".to_string());
-                }
-                Acquire::Proceed => {
-                    st.s2_calls += 1;
-                }
-            }
-            gateway
-                .with_backoff(Endpoint::S2, || async {
-                    s2.search_papers(query, limit)
-                        .await
-                        .map_err(|e: S2CallError| e.into_retry_advice())
-                })
-                .await
+    let search = gateway.s2_searches.get_or_fetch(query, limit, || {
+        gateway.call(Endpoint::S2, || async {
+            s2.search_papers(query, limit).await.map_err(|e: S2CallError| e.into_retry_advice())
         })
-        .await;
-
-    gateway.record_search(Endpoint::S2, result.is_ok());
-    match result {
-        Ok(papers) => {
+    });
+    match look_up(&format!("search_papers '{query}'"), gateway, deadline, stats, search).await {
+        Some(papers) => {
             // Cache each paper individually (put_if_absent).
             for p in &papers {
                 let resolved = resolve_paper_id(&p.s2_id);
@@ -222,10 +233,7 @@ async fn cached_search_papers(
             }
             papers
         }
-        Err(e) => {
-            stats.notes.push(format!("search_papers '{query}' failed: {e}"));
-            vec![]
-        }
+        None => vec![],
     }
 }
 
@@ -235,6 +243,7 @@ async fn cached_get_citations(
     limit: usize,
     s2: &S2Client,
     gateway: &Arc<LitGateway>,
+    deadline: Instant,
     lit_pool: &SqlitePool,
     stats: &mut ExploreStats,
 ) -> Vec<S2PaperFull> {
@@ -249,30 +258,11 @@ async fn cached_get_citations(
     }
     stats.s2_cache_misses += 1;
 
-    match gateway.acquire(Endpoint::S2).await {
-        Acquire::BudgetExhausted => {
-            stats.budget_exhausted = true;
-            gateway.record_search(Endpoint::S2, false);
-            stats.notes.push(format!("S2 budget exhausted fetching citations for {paper_id}"));
-            return vec![];
-        }
-        Acquire::Proceed => {
-            stats.s2_calls += 1;
-        }
-    }
-
-    let result = gateway
-        .with_backoff(Endpoint::S2, || {
-            let id = paper_id.to_string();
-            async move {
-                s2.get_citations(&id, limit).await.map_err(|e: S2CallError| e.into_retry_advice())
-            }
-        })
-        .await;
-
-    gateway.record_search(Endpoint::S2, result.is_ok());
-    match result {
-        Ok(papers) => {
+    let call = gateway.call(Endpoint::S2, || async {
+        s2.get_citations(paper_id, limit).await.map_err(|e: S2CallError| e.into_retry_advice())
+    });
+    match look_up(&format!("get_citations {paper_id}"), gateway, deadline, stats, call).await {
+        Some(papers) => {
             if let Ok(payload) = serde_json::to_string(&papers) {
                 warn_if_cache_write_failed(&key, s2_cache_put(lit_pool, &key, &payload).await);
             }
@@ -289,10 +279,7 @@ async fn cached_get_citations(
             }
             papers
         }
-        Err(e) => {
-            stats.notes.push(format!("get_citations {paper_id} failed: {e}"));
-            vec![]
-        }
+        None => vec![],
     }
 }
 
@@ -302,6 +289,7 @@ async fn cached_get_references(
     limit: usize,
     s2: &S2Client,
     gateway: &Arc<LitGateway>,
+    deadline: Instant,
     lit_pool: &SqlitePool,
     stats: &mut ExploreStats,
 ) -> Vec<S2PaperFull> {
@@ -316,30 +304,11 @@ async fn cached_get_references(
     }
     stats.s2_cache_misses += 1;
 
-    match gateway.acquire(Endpoint::S2).await {
-        Acquire::BudgetExhausted => {
-            stats.budget_exhausted = true;
-            gateway.record_search(Endpoint::S2, false);
-            stats.notes.push(format!("S2 budget exhausted fetching references for {paper_id}"));
-            return vec![];
-        }
-        Acquire::Proceed => {
-            stats.s2_calls += 1;
-        }
-    }
-
-    let result = gateway
-        .with_backoff(Endpoint::S2, || {
-            let id = paper_id.to_string();
-            async move {
-                s2.get_references(&id, limit).await.map_err(|e: S2CallError| e.into_retry_advice())
-            }
-        })
-        .await;
-
-    gateway.record_search(Endpoint::S2, result.is_ok());
-    match result {
-        Ok(papers) => {
+    let call = gateway.call(Endpoint::S2, || async {
+        s2.get_references(paper_id, limit).await.map_err(|e: S2CallError| e.into_retry_advice())
+    });
+    match look_up(&format!("get_references {paper_id}"), gateway, deadline, stats, call).await {
+        Some(papers) => {
             if let Ok(payload) = serde_json::to_string(&papers) {
                 warn_if_cache_write_failed(&key, s2_cache_put(lit_pool, &key, &payload).await);
             }
@@ -356,10 +325,7 @@ async fn cached_get_references(
             }
             papers
         }
-        Err(e) => {
-            stats.notes.push(format!("get_references {paper_id} failed: {e}"));
-            vec![]
-        }
+        None => vec![],
     }
 }
 
@@ -372,6 +338,7 @@ async fn cached_get_papers_batch(
     s2_ids: &[String],
     s2: &S2Client,
     gateway: &Arc<LitGateway>,
+    deadline: Instant,
     lit_pool: &SqlitePool,
     stats: &mut ExploreStats,
 ) -> Vec<Option<S2PaperFull>> {
@@ -404,58 +371,33 @@ async fn cached_get_papers_batch(
     }
 
     // One batch call for all uncached ids.
-    match gateway.acquire(Endpoint::S2).await {
-        Acquire::BudgetExhausted => {
-            stats.budget_exhausted = true;
-            gateway.record_search(Endpoint::S2, false);
-            stats
-                .notes
-                .push(format!("S2 budget exhausted in batch fetch of {} papers", uncached_ids.len()));
-            return results;
-        }
-        Acquire::Proceed => {
-            stats.s2_calls += 1;
-        }
-    }
-
-    let batch_result = gateway
-        .with_backoff(Endpoint::S2, || {
-            let ids = uncached_ids.clone();
-            async move {
-                s2.get_papers_batch(&ids).await.map_err(|e: S2CallError| e.into_retry_advice())
-            }
-        })
-        .await;
-
-    gateway.record_search(Endpoint::S2, batch_result.is_ok());
-    match batch_result {
-        Ok(fetched) => {
-            for (j, maybe_paper) in fetched.into_iter().enumerate() {
-                let idx = uncached_indices[j];
-                if let Some(ref paper) = maybe_paper {
-                    // Cache by resolved id AND by S2 id if different.
-                    let resolved = resolve_paper_id(&uncached_ids[j]);
-                    let key = cache_key_paper(&resolved);
-                    if let Ok(payload) = serde_json::to_string(paper) {
+    let what = format!("batch fetch of {} papers", uncached_ids.len());
+    let call = gateway.call(Endpoint::S2, || async {
+        s2.get_papers_batch(&uncached_ids).await.map_err(|e: S2CallError| e.into_retry_advice())
+    });
+    if let Some(fetched) = look_up(&what, gateway, deadline, stats, call).await {
+        for (j, maybe_paper) in fetched.into_iter().enumerate() {
+            let idx = uncached_indices[j];
+            if let Some(ref paper) = maybe_paper {
+                // Cache by resolved id AND by S2 id if different.
+                let resolved = resolve_paper_id(&uncached_ids[j]);
+                let key = cache_key_paper(&resolved);
+                if let Ok(payload) = serde_json::to_string(paper) {
+                    warn_if_cache_write_failed(
+                        &key,
+                        s2_cache_put(lit_pool, &key, &payload).await,
+                    );
+                    // Also cache by s2_id directly.
+                    let s2_key = cache_key_paper(&paper.s2_id);
+                    if s2_key != key {
                         warn_if_cache_write_failed(
-                            &key,
-                            s2_cache_put(lit_pool, &key, &payload).await,
+                            &s2_key,
+                            s2_cache_put_if_absent(lit_pool, &s2_key, &payload).await,
                         );
-                        // Also cache by s2_id directly.
-                        let s2_key = cache_key_paper(&paper.s2_id);
-                        if s2_key != key {
-                            warn_if_cache_write_failed(
-                                &s2_key,
-                                s2_cache_put_if_absent(lit_pool, &s2_key, &payload).await,
-                            );
-                        }
                     }
                 }
-                results[idx] = maybe_paper;
             }
-        }
-        Err(e) => {
-            stats.notes.push(format!("get_papers_batch failed: {e}"));
+            results[idx] = maybe_paper;
         }
     }
 
@@ -647,6 +589,7 @@ pub async fn explore_from_queries(
     embedder: &dyn EmbeddingService,
 ) -> ExploreStats {
     let mut stats = ExploreStats::default();
+    let deadline = Instant::now() + config.time_limit;
 
     // ── Step 1: Discover seeds via S2 search, one search per query ───────────
     // Union by s2_id, first-seen order (earlier queries take precedence).
@@ -661,6 +604,7 @@ pub async fn explore_from_queries(
             config.seed_search_limit,
             s2,
             gateway,
+            deadline,
             lit_pool,
             &mut stats,
         )
@@ -753,6 +697,7 @@ pub async fn explore_from_queries(
                     config.candidates_per_edge,
                     s2,
                     gateway,
+                    deadline,
                     lit_pool,
                     &mut stats,
                 )
@@ -780,6 +725,7 @@ pub async fn explore_from_queries(
                     config.candidates_per_edge,
                     s2,
                     gateway,
+                    deadline,
                     lit_pool,
                     &mut stats,
                 )
@@ -834,6 +780,7 @@ pub async fn explore_from_queries(
                 &winner_ids,
                 s2,
                 gateway,
+                deadline,
                 lit_pool,
                 &mut stats,
             )
@@ -1059,6 +1006,7 @@ mod tests {
             min_relevance: 0.0, // accept all candidates
             candidates_per_edge: 10,
             seed_search_limit: 5,
+            ..ExploreConfig::default()
         };
 
         let stats = explore_from_query(
@@ -1135,6 +1083,7 @@ mod tests {
             min_relevance: 0.0,
             candidates_per_edge: 5,
             seed_search_limit: 5,
+            ..ExploreConfig::default()
         };
 
         let stats = explore_from_query(
@@ -1203,6 +1152,7 @@ mod tests {
             min_relevance: 0.0,
             candidates_per_edge: 5,
             seed_search_limit: 5,
+            ..ExploreConfig::default()
         };
 
         // First run: populates the cache.

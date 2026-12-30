@@ -774,3 +774,62 @@ async fn an_unsplit_question_is_named_in_the_notice() {
     let review = run_review("How do bees dance?", &ReviewOptions::default(), &r.ctx).await.unwrap();
     assert!(review.notice.contains("was not split into short queries"), "{}", review.notice);
 }
+
+// ── Stage 0 obeys the same limits as the lanes ─────────────────────────────
+
+/// Explore from three queries and return how long it took.
+async fn explore(r: &Rig, limit_secs: u64) -> (search::ExploreStats, std::time::Duration) {
+    let started = std::time::Instant::now();
+    let stats = search::explore_from_queries(
+        "bee dance",
+        &["bee dance", "bee hive", "bee food"].map(String::from),
+        &search::ExploreConfig {
+            time_limit: std::time::Duration::from_secs(limit_secs),
+            ..Default::default()
+        },
+        &r.ctx.s2_client,
+        &r.ctx.gateway,
+        &r.ctx.lit_pool,
+        &r.ctx.lit_store,
+        r.ctx.embedder.as_ref(),
+    )
+    .await;
+    (stats, started.elapsed())
+}
+
+#[tokio::test]
+async fn stage_0_ends_on_time_when_the_service_hangs() {
+    let r = rig(20).await;
+    let slow = s2_reply(&[]).set_delay(std::time::Duration::from_secs(30));
+    mount_s2(&r.s2, slow).await;
+    let (stats, took) = explore(&r, 2).await;
+    assert!(took.as_secs() < 5, "{took:?}");
+    assert!(stats.notes[0].contains("'bee dance' failed: no answer"), "{:?}", stats.notes);
+    // All three were wanted and none was answered. Only one was sent.
+    assert_eq!(
+        r.ctx.gateway.search_tally(search::Endpoint::S2),
+        search::SearchTally { asked: 3, lost: 3 }
+    );
+    assert_eq!(stats.s2_calls, 1);
+}
+
+/// A service that asks for an hour is asked once, by Stage 0 and by the lane
+/// after it.
+#[tokio::test]
+async fn stage_0_leaves_a_service_alone_when_told_to() {
+    let r = rig(20).await;
+    mount_s2(&r.s2, ResponseTemplate::new(429).insert_header("retry-after", "3600")).await;
+    explore(&r, 60).await;
+    run_three_lane_fusion(&r.ctx, "bee flight", 10, RetrievalPolicy::Live).await;
+    assert_eq!(r.s2.received_requests().await.unwrap().len(), 1);
+}
+
+/// Stage 0 draws on the run's retries: here three, for a budget of two calls.
+#[tokio::test]
+async fn stage_0_shares_the_limit_on_retries() {
+    let r = rig(2).await;
+    mount_s2(&r.s2, ResponseTemplate::new(429).insert_header("retry-after", "0")).await;
+    let (stats, _) = explore(&r, 60).await;
+    assert_eq!(r.s2.received_requests().await.unwrap().len(), 2 + 3);
+    assert!(stats.budget_exhausted);
+}
