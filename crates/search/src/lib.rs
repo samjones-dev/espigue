@@ -91,11 +91,12 @@ pub use s2_enrichment::{
 
 // ── Phase 21 Plan 04 module registrations ────────────────────────────────
 // `lit_fusion` fuses internal hybrid + arxiv + S2 lanes via three-lane RRF
-// (k=60, dedup by source key) and applies the quality gate (default 0.3 floor).
+// (k=60, dedup by paper id) and folds the reasons the lanes gave for any loss.
 // hybrid.rs is NOT modified — the RRF math is inlined here.
 pub mod lit_fusion;
 pub use lit_fusion::{
-    ArxivHit, FusedHit, RRF_K_DEFAULT, S2Hit, apply_rerank, fuse_rrf_three_lane, gate_fused,
+    ArxivHit, FusedHit, RRF_K_DEFAULT, S2Hit, apply_rerank, fuse_rrf_three_lane, gate_fused, merge_ranked,
+    nearest_papers,
 };
 
 // ── Phase 21 Plan 03 module registrations ────────────────────────────────
@@ -126,7 +127,7 @@ pub use pdf_fetch::{PdfFetchConfig, fetch_pdf_bytes, pdftotext_extract};
 // `arxiv` provides ArxivClient (Atom search + ar5iv full-text fetch +
 // rate-limit + loud degradation) modelled on `s2_enrichment.rs`.
 pub mod arxiv;
-pub use arxiv::{ArxivClient, ArxivConfig, ArxivFullText, ArxivResult};
+pub use arxiv::{ArxivClient, ArxivConfig, ArxivFullText, ArxivQuery, ArxivResult};
 
 // `lit_chunking` provides section-aware HTML chunker returning Vec<LitChunk>
 // with paragraph fallback. New code — not the generic chunking.rs token-window
@@ -140,7 +141,7 @@ pub use lit_chunking::{LitChunk, LitChunkConfig, chunk_ar5iv_html, chunk_plain_t
 // degradation, exponential backoff, single-flight coalescing. One
 // Arc<LitGateway> per synthesize run, shared across lanes/gaps/trajectories.
 pub mod lit_gateway;
-pub use lit_gateway::{Acquire, Endpoint, GatewaySnapshot, LitGateway, RetryAdvice};
+pub use lit_gateway::{Acquire, Endpoint, GatewaySnapshot, LitGateway, RetryAdvice, SearchMemo, SearchTally};
 
 // ── Stage 0 lit exploration (2026-06-11) ─────────────────────────────────────
 // `lit_explore` provides `explore_from_query` — the port of clawd's

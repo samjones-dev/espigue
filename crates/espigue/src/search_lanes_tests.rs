@@ -1,0 +1,776 @@
+//! Tests of the path from live search to the panel, against mock services.
+//! A child of `pipeline` so it can reach the private lane functions.
+
+use super::*;
+use crate::context::ContextConfig;
+use base::error::AlzinaResult;
+use search::{ArxivClient, ArxivConfig, ArxivResult, LitGateway, S2Client, S2Config};
+use serde_json::json;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const DIM: usize = 256;
+
+/// Embeds text as a bag of words, so similarity is word overlap.
+struct WordEmbedder;
+
+#[async_trait::async_trait]
+impl base::EmbeddingService for WordEmbedder {
+    async fn embed(&self, text: &str, _task: EmbeddingTask) -> AlzinaResult<Vec<f32>> {
+        let mut v = vec![0.0f32; DIM];
+        for w in text
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+        {
+            let h = w
+                .bytes()
+                .fold(5381usize, |h, b| h.wrapping_mul(33) ^ b as usize);
+            v[h % DIM] += 1.0;
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        Ok(v.into_iter().map(|x| x / norm).collect())
+    }
+
+    async fn embed_batch(
+        &self,
+        texts: &[String],
+        task: EmbeddingTask,
+    ) -> AlzinaResult<Vec<Vec<f32>>> {
+        let mut out = Vec::new();
+        for t in texts {
+            out.push(self.embed(t, task).await?);
+        }
+        Ok(out)
+    }
+
+    fn dimensions(&self) -> usize {
+        DIM
+    }
+}
+
+/// Mock arXiv and Semantic Scholar servers plus a context that points at them.
+struct Rig {
+    arxiv: MockServer,
+    s2: MockServer,
+    ctx: LitContext,
+    _dir: tempfile::TempDir,
+}
+
+/// `calls` is the per-run budget of each search service. Full-text budgets are
+/// zero, so nothing here can reach a real host.
+async fn rig(calls: usize) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lit.db");
+    let mut cfg = ContextConfig::new(&db, "test-key".into());
+    cfg.embedding_dim = DIM;
+    cfg.rerank_model = None;
+    let mut ctx = LitContext::open(cfg).await.unwrap();
+
+    let arxiv = MockServer::start().await;
+    let s2 = MockServer::start().await;
+    ctx.embedder = Arc::new(WordEmbedder);
+    ctx.arxiv_client = Arc::new(
+        ArxivClient::new(ArxivConfig {
+            base_url: arxiv.uri(),
+            min_interval_ms: 0,
+            ..ArxivConfig::default()
+        })
+        .unwrap(),
+    );
+    ctx.s2_client = Arc::new(
+        S2Client::with_config(
+            S2Config { base_url: s2.uri(), min_interval_ms: 0, ..S2Config::default() },
+            true,
+        )
+        .unwrap(),
+    );
+    ctx.gateway = Arc::new(LitGateway::new_with_pdf(calls, 0, calls, 0, true));
+    Rig { arxiv, s2, ctx, _dir: dir }
+}
+
+/// An Atom feed of `(arxiv id, title)` in the given order.
+fn feed(papers: &[(&str, &str)]) -> ResponseTemplate {
+    let entries: String = papers
+        .iter()
+        .map(|(id, title)| {
+            format!(
+                "<entry><id>http://arxiv.org/abs/{id}v1</id><title>{title}</title>\
+                 <summary>Abstract of {title}</summary>\
+                 <published>2024-01-01T00:00:00Z</published>\
+                 <author><name>A. Author</name></author></entry>"
+            )
+        })
+        .collect();
+    ResponseTemplate::new(200).set_body_string(format!(
+        "<?xml version=\"1.0\"?><feed xmlns=\"http://www.w3.org/2005/Atom\">{entries}</feed>"
+    ))
+}
+
+/// A Semantic Scholar search reply of `(id, arxiv id, title)`.
+fn s2_reply(papers: &[(&str, Option<&str>, &str)]) -> ResponseTemplate {
+    let data: Vec<_> = papers
+        .iter()
+        .map(|(id, arxiv, title)| {
+            json!({
+                "paperId": id,
+                "title": title,
+                "abstract": format!("Abstract of {title}"),
+                "year": 2024,
+                "citationCount": 1,
+                "authors": [{"name": "A. Author"}],
+                "externalIds": arxiv.map(|a| json!({"ArXiv": a})).unwrap_or(json!({})),
+            })
+        })
+        .collect();
+    ResponseTemplate::new(200).set_body_json(json!({ "data": data }))
+}
+
+async fn mount_arxiv(server: &MockServer, reply: ResponseTemplate) {
+    Mock::given(method("GET")).and(path("/query")).respond_with(reply).mount(server).await;
+}
+
+async fn mount_s2(server: &MockServer, reply: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path("/paper/search"))
+        .respond_with(reply)
+        .mount(server)
+        .await;
+}
+
+/// Store one abstract in the local corpus.
+async fn store_paper(ctx: &LitContext, arxiv_id: &str, title: &str, abstract_text: &str) {
+    let meta = ArxivResult {
+        arxiv_id: arxiv_id.into(),
+        title: title.into(),
+        abstract_text: abstract_text.into(),
+        authors: vec!["A. Author".into()],
+        published: "2020-01-01T00:00:00Z".into(),
+    };
+    search::persist_arxiv_abstract(&ctx.lit_pool, &ctx.lit_store, ctx.embedder.as_ref(), &meta)
+        .await
+        .unwrap();
+}
+
+fn soon() -> tokio::time::Instant {
+    tokio::time::Instant::now() + LIVE_LIMIT
+}
+
+fn ids(hits: &[FusedHit]) -> Vec<&str> {
+    hits.iter().map(|h| h.source_id.as_str()).collect()
+}
+
+// ── #38: the arXiv lane returns arXiv's papers ─────────────────────────────
+
+#[tokio::test]
+async fn arxiv_lane_returns_the_feed_in_feed_order() {
+    let r = rig(5).await;
+    // The local corpus matches the query far better than the feed does.
+    for i in 0..12 {
+        store_paper(&r.ctx, &format!("1001.{i:05}"), "bee waggle dance", "bee waggle dance").await;
+    }
+    mount_arxiv(
+        &r.arxiv,
+        feed(&[("2401.00003", "Third"), ("2401.00001", "First"), ("2401.00002", "Second")]),
+    )
+    .await;
+
+    let (hits, _, degraded) = run_arxiv_lane_for_synthesize(
+        &["bee waggle dance".to_string()],
+        7,
+        soon(),
+        &r.ctx.arxiv_client,
+        &r.ctx.gateway,
+    )
+    .await;
+
+    assert_eq!(degraded, None);
+    let got: Vec<_> = hits.iter().map(|h| (h.arxiv_id.as_str(), h.title.as_str())).collect();
+    assert_eq!(
+        got,
+        [
+            ("arxiv:2401.00003", "Third"),
+            ("arxiv:2401.00001", "First"),
+            ("arxiv:2401.00002", "Second"),
+        ]
+    );
+    assert_eq!(hits[0].content, "Abstract of Third");
+    // A call costs the same for 30 papers as for 7. The lane puts 7 forward.
+    assert_eq!(sent(&r.arxiv, "max_results").await[0], "30");
+}
+
+/// The local lane searches after the live lanes save, so a paper new today can
+/// be the closest match, ahead of what the corpus already held.
+#[tokio::test]
+async fn todays_papers_compete_for_local_votes() {
+    let r = rig(5).await;
+    for i in 0..3 {
+        store_paper(&r.ctx, &format!("1001.0000{i}"), "bee foraging", "bee foraging").await;
+    }
+    mount_arxiv(&r.arxiv, feed(&[("2401.00009", "Other"), ("2401.00001", "bee dance")])).await;
+    mount_s2(&r.s2, s2_reply(&[])).await;
+
+    let (hits, _, _) =
+        run_three_lane_fusion(&r.ctx, "bee dance", 10, RetrievalPolicy::Live).await;
+    assert_eq!(ids(&hits)[0], "arxiv:2401.00001");
+}
+
+/// A paper new today, found by both services and then by the local search over
+/// what they saved, is one entry and comes first.
+#[tokio::test]
+async fn paper_found_by_every_lane_appears_once_and_first() {
+    let r = rig(5).await;
+    store_paper(&r.ctx, "1001.00001", "bee foraging", "bee foraging").await;
+    mount_arxiv(&r.arxiv, feed(&[("2401.00009", "Other"), ("2401.00001", "bee dance")])).await;
+    mount_s2(&r.s2, s2_reply(&[("abc", Some("2401.00001"), "bee dance")])).await;
+
+    let (hits, _, _) =
+        run_three_lane_fusion(&r.ctx, "bee dance", 10, RetrievalPolicy::Live).await;
+
+    assert_eq!(ids(&hits), ["arxiv:2401.00001", "arxiv:1001.00001", "arxiv:2401.00009"]);
+}
+
+// ── #42 (part): repeat searches share one outside call ─────────────────────
+
+/// Stage 0 has already asked Semantic Scholar these questions. The fusion lane
+/// reuses the answers, and so does a second gap with the same query.
+#[tokio::test]
+async fn repeat_searches_cost_one_outside_call() {
+    let r = rig(20).await;
+    let papers: Vec<String> = (0..5).map(|i| format!("2401.0000{i}")).collect();
+    let papers: Vec<(&str, &str)> = papers.iter().map(|id| (id.as_str(), "bee dance")).collect();
+    mount_arxiv(&r.arxiv, feed(&papers)).await;
+    mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
+
+    search::explore_from_queries(
+        "how do bees dance",
+        &["bee dance".to_string()],
+        &search::ExploreConfig { max_depth: 0, ..Default::default() },
+        &r.ctx.s2_client,
+        &r.ctx.gateway,
+        &r.ctx.lit_pool,
+        &r.ctx.lit_store,
+        r.ctx.embedder.as_ref(),
+    )
+    .await;
+    for query in ["bee dance", "Bee dance"] {
+        let (hits, _, _) =
+            run_three_lane_fusion(&r.ctx, query, 10, RetrievalPolicy::Live).await;
+        assert!(ids(&hits).contains(&"s2:abc"));
+    }
+
+    assert_eq!(r.s2.received_requests().await.unwrap().len(), 1);
+    assert_eq!(r.arxiv.received_requests().await.unwrap().len(), 1);
+}
+
+// ── #37: the first search sends short queries ──────────────────────────────
+
+/// Answers the seed-query task and refuses every other one, so a review runs
+/// as far as its first search and then stops.
+struct SplitsTheQuestion(&'static str);
+
+#[async_trait::async_trait]
+impl AgentExecutor for SplitsTheQuestion {
+    async fn execute(
+        &self,
+        _agent: &base::identity::AgentId,
+        _prompt: &str,
+        _model: &str,
+        task: &str,
+    ) -> AlzinaResult<String> {
+        if task == "seed_query_decompose" {
+            return Ok(self.0.to_string());
+        }
+        Err(base::error::AlzinaError::Search(base::error::SearchDetail {
+            message: "test executor stops here".into(),
+            degraded: true,
+            degradation_reason: None,
+        }))
+    }
+}
+
+/// The search terms each request sent, decoded.
+async fn sent(server: &MockServer, param: &str) -> Vec<String> {
+    let requests = server.received_requests().await.unwrap();
+    requests
+        .iter()
+        .filter_map(|r| r.url.query_pairs().find(|(k, _)| k == param).map(|(_, v)| v.into_owned()))
+        .collect()
+}
+
+const FIVE_PAPERS: &[(&str, &str)] = &[
+    ("2401.00001", "one"),
+    ("2401.00002", "two"),
+    ("2401.00003", "three"),
+    ("2401.00004", "four"),
+    ("2401.00005", "five"),
+];
+
+#[tokio::test]
+async fn first_search_sends_the_short_queries_never_the_question() {
+    let mut r = rig(20).await;
+    r.ctx.executor = Arc::new(SplitsTheQuestion("bee waggle dance\nhoneybee foraging"));
+    mount_arxiv(&r.arxiv, feed(FIVE_PAPERS)).await;
+    mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
+
+    let question = "How does the waggle dance of the bee tell the hive about food?";
+    let _ = run_review(question, &ReviewOptions::default(), &r.ctx).await;
+
+    assert_eq!(
+        sent(&r.arxiv, "search_query").await,
+        ["(all:bee AND all:waggle AND all:dance) OR (all:honeybee AND all:foraging)"]
+    );
+    // Stage 0 asked first, and the first search reused its answers.
+    assert_eq!(sent(&r.s2, "query").await, ["bee waggle dance", "honeybee foraging"]);
+}
+
+/// Few strict matches: the lane searches again for any term, and ranks those
+/// papers below the strict ones.
+#[tokio::test]
+async fn thin_strict_search_falls_back_to_any_term() {
+    let r = rig(5).await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::query_param("search_query", "all:bee AND all:dance"))
+        .respond_with(feed(&[("2401.00005", "five")]))
+        .mount(&r.arxiv)
+        .await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::query_param("search_query", "all:bee OR all:dance"))
+        .respond_with(feed(FIVE_PAPERS))
+        .mount(&r.arxiv)
+        .await;
+
+    let (hits, _, notice) = run_arxiv_lane_for_synthesize(
+        &["bee dance".to_string()],
+        10,
+        soon(),
+        &r.ctx.arxiv_client,
+        &r.ctx.gateway,
+    )
+    .await;
+    assert_eq!(notice, None);
+    let got: Vec<_> = hits.iter().map(|h| h.title.as_str()).collect();
+    assert_eq!(got, ["five", "one", "two", "three", "four"]);
+}
+
+/// A service that finds nothing for every short query says so, and the run's
+/// notice carries it.
+#[tokio::test]
+async fn silent_service_is_named_in_the_notice() {
+    let r = rig(20).await;
+    mount_arxiv(&r.arxiv, feed(FIVE_PAPERS)).await;
+    mount_s2(&r.s2, s2_reply(&[])).await;
+
+    let queries = ["bee dance".to_string(), "honeybee foraging".to_string()];
+    let (hits, notice, _) =
+        run_fusion_with_live_queries(&r.ctx, "bees?", &queries, 10, RetrievalPolicy::Live).await;
+    assert_eq!(hits.len(), 5);
+    let notice = notice.unwrap_or_default();
+    assert!(
+        notice.contains("Semantic Scholar found nothing for any of 2 queries"),
+        "{notice:?}"
+    );
+    assert!(!notice.contains("arXiv"), "{notice:?}");
+}
+
+// ── #39: the local lane counts papers, not chunks ──────────────────────────
+
+/// Store `n` chunks of one paper that all say the same thing.
+async fn store_chunks(ctx: &LitContext, id: &str, text: &str, n: i64) {
+    use base::{EmbeddingService, VectorStore};
+    let vector = WordEmbedder.embed(text, EmbeddingTask::Passage).await.unwrap();
+    for chunk_index in 0..n {
+        ctx.lit_store
+            .insert(
+                &vector,
+                base::VectorMetadata {
+                    source_type: "arxiv".into(),
+                    source_id: id.into(),
+                    chunk_index,
+                    content_preview: text.into(),
+                    source_agent: None,
+                    source_date: None,
+                    weave_id: None,
+                    section: None,
+                    domain: None,
+                    indexed_at: "2024-01-01T00:00:00Z".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// One paper with 150 near-identical chunks, all closer to the query than nine
+/// papers with one chunk each: more than the first fetch for `top_k` 10 holds.
+#[tokio::test]
+async fn long_paper_does_not_crowd_out_short_ones() {
+    let r = rig(0).await;
+    store_chunks(&r.ctx, "arxiv:long", "bee waggle dance", 150).await;
+    for i in 0..9 {
+        store_chunks(&r.ctx, &format!("arxiv:short{i}"), &format!("bee dance topic{i}"), 1).await;
+    }
+    let (hits, notice, _) =
+        run_three_lane_fusion(&r.ctx, "bee waggle dance", 10, RetrievalPolicy::LocalOnly).await;
+    let got = ids(&hits);
+    assert_eq!(got.len(), 10, "{got:?}");
+    assert_eq!(got[0], "arxiv:long");
+    assert_eq!(notice, None);
+}
+
+// ── #40: relevance judges see titles ───────────────────────────────────────
+
+/// Gives one fixed reply and keeps every prompt it was sent.
+struct Replies {
+    reply: &'static str,
+    prompts: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl AgentExecutor for Replies {
+    async fn execute(
+        &self,
+        _agent: &base::identity::AgentId,
+        prompt: &str,
+        _model: &str,
+        _task: &str,
+    ) -> AlzinaResult<String> {
+        self.prompts.lock().unwrap().push(prompt.to_string());
+        Ok(self.reply.to_string())
+    }
+}
+
+/// Papers only the local lane knows, each matched on a chunk that says neither
+/// its title nor its topic.
+async fn local_hits(ctx: &LitContext, n: usize) -> Vec<FusedHit> {
+    let mut hits = Vec::new();
+    for i in 0..n {
+        let id = format!("1001.{i:05}");
+        store_paper(ctx, &id, &format!("Waggle dance {i}"), &format!("Bees dance, part {i}.")).await;
+        hits.push(FusedHit {
+            source_type: "arxiv".into(),
+            source_id: format!("arxiv:{id}"),
+            title: String::new(),
+            section: None,
+            content: "p < 0.05 in table 4".into(),
+            content_preview: "p < 0.05 in table 4".into(),
+            relevance: 1.0,
+        });
+    }
+    hits
+}
+
+#[tokio::test]
+async fn topicality_prompt_shows_title_year_and_abstract() {
+    let r = rig(0).await;
+    let mut hits = local_hits(&r.ctx, 2).await;
+    hits.push(FusedHit { source_id: "arxiv:unknown".into(), title: "Lane title".into(), ..hits[0].clone() });
+    let seen = Arc::new(Replies { reply: "0, 1, 2", prompts: Default::default() });
+    let executor: Arc<dyn AgentExecutor> = seen.clone();
+    let (kept, notice) =
+        topicality_gate(&executor, "bees?", hits, "m", r.ctx.lit_pool.as_ref()).await.unwrap();
+    assert_eq!((kept.len(), notice), (3, None));
+
+    let prompt = &seen.prompts.lock().unwrap()[0];
+    assert!(prompt.contains("[1] Waggle dance 1 (2020)\nBees dance, part 1."), "{prompt}");
+    // No record: the lane's own title and the matched text stand in.
+    assert!(prompt.contains("[2] Lane title\np < 0.05 in table 4"), "{prompt}");
+}
+
+/// Give the context a reranker that always sends these results.
+async fn use_reranker(ctx: &mut LitContext, results: serde_json::Value) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/rerank"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": results })))
+        .mount(&server)
+        .await;
+    ctx.reranker = Some(crate::context::Reranker {
+        svc: Arc::new(
+            search::JinaRerankService::with_base_url("k".into(), "m".into(), server.uri()).unwrap(),
+        ),
+        min_score: 0.0,
+    });
+    server
+}
+
+#[tokio::test]
+async fn reranker_reads_title_year_and_abstract() {
+    let mut r = rig(0).await;
+    store_paper(&r.ctx, "1001.00001", "Waggle dance", "Bees dance.").await;
+    let server = use_reranker(&mut r.ctx, json!([{"index": 0, "relevance_score": 0.9}])).await;
+
+    run_three_lane_fusion(&r.ctx, "bees", 10, RetrievalPolicy::LocalOnly).await;
+
+    let body: serde_json::Value =
+        server.received_requests().await.unwrap()[0].body_json().unwrap();
+    assert_eq!(body["documents"], json!(["Waggle dance (2020)\nBees dance."]));
+}
+
+#[tokio::test]
+async fn one_kept_paper_does_not_make_a_panel_of_one() {
+    let r = rig(0).await;
+    let hits = local_hits(&r.ctx, 10).await;
+    let executor: Arc<dyn AgentExecutor> =
+        Arc::new(Replies { reply: "7", prompts: Default::default() });
+    let (kept, notice) =
+        topicality_gate(&executor, "bees?", hits, "m", r.ctx.lit_pool.as_ref()).await.unwrap();
+    // The paper the gate chose, plus the two best-ranked of the rest.
+    assert_eq!(ids(&kept), ["arxiv:1001.00000", "arxiv:1001.00001", "arxiv:1001.00007"]);
+    let notice = notice.unwrap();
+    assert!(notice.contains("only 1 of 10 sources on topic"), "{notice}");
+}
+
+// ── #41: exploration starts on topic ───────────────────────────────────────
+
+#[tokio::test]
+async fn explorer_starts_from_on_topic_papers_not_famous_ones() {
+    let r = rig(20).await;
+    let paper = |id: &str, title: &str, cited: i64| {
+        json!({"paperId": id, "title": title, "citationCount": cited, "authors": []})
+    };
+    let mut angle = paper("s1", "bee waggle dance", 50);
+    angle["abstract"] = json!("angle angle angle angle");
+    let search = ResponseTemplate::new(200).set_body_json(json!({"data": [
+        paper("famous", "robot arm control", 5000),
+        angle,
+        paper("s2", "bee waggle dance speed", 50),
+        paper("s3", "bee waggle dance noise", 50),
+    ]}));
+    mount_s2(&r.s2, search).await;
+    // One seed's neighbours: one on topic, one that resembles only the seed.
+    Mock::given(method("GET"))
+        .and(path("/paper/s1/references"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+            {"citedPaper": paper("near", "waggle dance of the bee", 1)},
+            {"citedPaper": paper("far", "angle angle angle", 1)},
+        ]})))
+        .mount(&r.s2)
+        .await;
+    let stats = search::explore_from_queries(
+        "bee waggle dance",
+        &["bee dance".to_string()],
+        &search::ExploreConfig::default(),
+        &r.ctx.s2_client,
+        &r.ctx.gateway,
+        &r.ctx.lit_pool,
+        &r.ctx.lit_store,
+        r.ctx.embedder.as_ref(),
+    )
+    .await;
+
+    assert_eq!(
+        stats.seeds,
+        ["bee waggle dance speed", "bee waggle dance noise", "bee waggle dance"]
+    );
+    // Three starts and "near". "far" resembles only the start that cites it.
+    assert_eq!(stats.papers_discovered, 4, "{:?}", stats.notes);
+}
+
+// ── Time limit on live search ──────────────────────────────────────────────
+
+/// arXiv hangs. The search still ends on time, with what the corpus and the
+/// other service gave, and says what it lost.
+#[tokio::test]
+async fn a_hanging_service_costs_the_limit_and_nothing_else() {
+    let mut r = rig(20).await;
+    r.ctx.live_limit = std::time::Duration::from_secs(2);
+    store_paper(&r.ctx, "1001.00001", "bee foraging", "bee foraging").await;
+    mount_arxiv(&r.arxiv, feed(FIVE_PAPERS).set_delay(std::time::Duration::from_secs(30))).await;
+    mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
+
+    let queries = ["bee dance", "honeybee foraging", "bee hive", "bee food"].map(String::from);
+    let started = std::time::Instant::now();
+    let (hits, notice, _) =
+        run_fusion_with_live_queries(&r.ctx, "bees", &queries, 10, RetrievalPolicy::Live).await;
+
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    let mut got = ids(&hits);
+    got.sort();
+    assert_eq!(got, ["arxiv:1001.00001", "s2:abc"]);
+    let notice = notice.unwrap();
+    assert!(notice.contains("arXiv search failed for 4 of 4 queries: no answer"), "{notice}");
+    assert_eq!(r.ctx.gateway.snapshot().await.arxiv_calls, 1, "no slot spent after the limit");
+}
+
+// ── Every fetched abstract is saved ────────────────────────────────────────
+
+/// The best paper comes back last, below the cut. It is saved like the rest,
+/// so the local search finds it and it reaches the panel.
+#[tokio::test]
+async fn a_paper_below_the_cut_is_saved_and_can_win() {
+    let r = rig(20).await;
+    let off_topic = [
+        ("2401.00001", "tax law"),
+        ("2401.00002", "tax rate"),
+        ("2401.00003", "tax audit"),
+        ("2401.00004", "tax form"),
+    ];
+    mount_arxiv(&r.arxiv, feed(&[&off_topic[..], &[("2401.00005", "bee waggle dance")]].concat()))
+        .await;
+    let mut no_abstract = json!({"data": []});
+    for i in 0..3 {
+        no_abstract["data"].as_array_mut().unwrap().push(
+            json!({"paperId": format!("p{i}"), "title": "tax", "abstract": null, "authors": []}),
+        );
+    }
+    mount_s2(&r.s2, ResponseTemplate::new(200).set_body_json(no_abstract)).await;
+
+    let (hits, _, _) =
+        run_three_lane_fusion(&r.ctx, "bee waggle dance", 2, RetrievalPolicy::Live).await;
+    assert!(ids(&hits).contains(&"arxiv:2401.00005"), "{:?}", ids(&hits));
+
+    // All five abstracts, and only the two bare papers the S2 lane put forward.
+    let mut saved: Vec<String> = sqlx::query_scalar("SELECT paper_id FROM papers")
+        .fetch_all(r.ctx.lit_pool.as_ref())
+        .await
+        .unwrap();
+    saved.sort();
+    let abstracts = (1..=5).map(|i| format!("arxiv:2401.0000{i}"));
+    let bare = ["s2:p0".to_string(), "s2:p1".to_string()];
+    assert_eq!(saved, abstracts.chain(bare).collect::<Vec<_>>());
+}
+
+// ── Order without a reranker ───────────────────────────────────────────────
+
+/// Both services put an off-topic paper first, so it has the most votes. With
+/// no reranker the paper closest to the query comes first. A reranker that did
+/// run has the last word.
+#[tokio::test]
+async fn similarity_orders_hits_unless_a_reranker_did() {
+    let mut r = rig(20).await;
+    let papers = [("2401.00001", "tax law"), ("2401.00002", "bee dance")];
+    mount_arxiv(&r.arxiv, feed(&papers)).await;
+    let s2_papers = papers.map(|(id, title)| (id, Some(id), title));
+    mount_s2(&r.s2, s2_reply(&s2_papers[..1])).await;
+    store_paper(&r.ctx, "1001.00001", "bee foraging", "bee foraging").await;
+    store_paper(&r.ctx, "1001.00002", "bee foraging", "bee foraging").await;
+
+    let query = "bee dance";
+    let (hits, _, _) = run_three_lane_fusion(&r.ctx, query, 10, RetrievalPolicy::Live).await;
+    assert_eq!(ids(&hits)[0], "arxiv:2401.00002");
+    assert_eq!(ids(&hits)[3], "arxiv:2401.00001");
+
+    // The votes put the off-topic paper first, and this reranker keeps it there.
+    let scores: Vec<_> =
+        (0..4).map(|i| json!({"index": i, "relevance_score": 0.9 - i as f64 / 10.0})).collect();
+    let _server = use_reranker(&mut r.ctx, json!(scores)).await;
+    let (hits, _, _) = run_three_lane_fusion(&r.ctx, query, 10, RetrievalPolicy::Live).await;
+    assert_eq!(ids(&hits)[0], "arxiv:2401.00001");
+}
+
+// ── Lost searches are counted and told ─────────────────────────────────────
+
+/// Stage 0, the first search and the gaps all count. A few losses are a note,
+/// and more than half of one service's searches makes the review degraded.
+#[tokio::test]
+async fn lost_searches_are_counted_for_each_service() {
+    // One slot each: every later search finds the budget spent.
+    let r = rig(1).await;
+    assert_eq!(lost_searches(&r.ctx.gateway), (false, None));
+    mount_arxiv(&r.arxiv, feed(FIVE_PAPERS)).await;
+    mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
+
+    // Stage 0: one search answered, then the citation lists find no slot left.
+    search::explore_from_queries(
+        "bee dance",
+        &["bee dance".to_string()],
+        &search::ExploreConfig::default(),
+        &r.ctx.s2_client,
+        &r.ctx.gateway,
+        &r.ctx.lit_pool,
+        &r.ctx.lit_store,
+        r.ctx.embedder.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        r.ctx.gateway.search_tally(search::Endpoint::S2),
+        search::SearchTally { asked: 2, lost: 1 }
+    );
+    // A gap both services answer: arXiv with its one slot, the other from memory.
+    run_three_lane_fusion(&r.ctx, "bee dance", 10, RetrievalPolicy::Live).await;
+    let (degraded, note) = lost_searches(&r.ctx.gateway);
+    assert!(!degraded);
+    assert!(note.unwrap().starts_with("1 of 3 Semantic Scholar look-ups got no answer"));
+
+    // Two more gaps that nobody answers.
+    for query in ["bee foraging", "bee hive"] {
+        run_three_lane_fusion(&r.ctx, query, 10, RetrievalPolicy::Live).await;
+    }
+    let (degraded, note) = lost_searches(&r.ctx.gateway);
+    assert!(degraded);
+    let note = note.unwrap();
+    assert!(note.starts_with("2 of 3 arXiv look-ups and 3 of 5 Semantic Scholar look-ups"), "{note}");
+}
+
+/// Losing one query of several does not degrade the first search by itself.
+#[test]
+fn a_lane_speaks_up_only_when_it_lost_more_than_half() {
+    let errors = |n| vec!["429".to_string(); n];
+    assert_eq!(live_lane_notice("arXiv", 8, 20, &errors(4)), None);
+    let notice = live_lane_notice("arXiv", 8, 20, &errors(5)).unwrap();
+    assert_eq!(notice, "arXiv search failed for 5 of 8 queries: 429");
+    assert_eq!(live_lane_notice("arXiv", 1, 0, &errors(0)), None);
+}
+
+// ── Branches that no other test noticed ────────────────────────────────────
+
+/// A failed strict search is not a lack of matches: no any-term search follows.
+#[tokio::test]
+async fn a_failed_search_does_not_set_off_the_any_term_search() {
+    let r = rig(5).await;
+    mount_arxiv(&r.arxiv, ResponseTemplate::new(400).set_body_string("bad query")).await;
+    let (_, _, notice) = run_arxiv_lane_for_synthesize(
+        &["bee dance".to_string()],
+        10,
+        soon(),
+        &r.ctx.arxiv_client,
+        &r.ctx.gateway,
+    )
+    .await;
+    assert!(notice.is_some());
+    assert_eq!(sent(&r.arxiv, "search_query").await, ["all:bee AND all:dance"]);
+}
+
+/// The Semantic Scholar lane asks for 30 papers however few it puts forward, or
+/// more when the caller wants more.
+#[tokio::test]
+async fn semantic_scholar_is_asked_for_thirty_papers() {
+    let r = rig(5).await;
+    mount_s2(&r.s2, s2_reply(&[])).await;
+    for (query, top_k) in [("bee dance", 3), ("bee hive", 50)] {
+        let queries = [query.to_string()];
+        run_s2_lane_for_synthesize(&queries, top_k, soon(), &r.ctx.s2_client, &r.ctx.gateway).await;
+    }
+    assert_eq!(sent(&r.s2, "limit").await, ["30", "50"]);
+}
+
+/// With no key the lane returns at once. It spends no slot and reports no loss.
+#[tokio::test]
+async fn no_key_means_no_wait_and_no_loss() {
+    let r = rig(5).await;
+    let off = S2Client::with_config(
+        S2Config { base_url: r.s2.uri(), ..S2Config::default() },
+        false,
+    )
+    .unwrap();
+    let queries = ["bee dance".to_string(), "bee hive".to_string()];
+    let (hits, papers, notice) =
+        run_s2_lane_for_synthesize(&queries, 10, soon(), &off, &r.ctx.gateway).await;
+    assert!(hits.is_empty() && papers.is_empty());
+    assert_eq!(notice, None);
+    assert_eq!(r.ctx.gateway.snapshot().await.s2_calls, 0);
+    assert_eq!(r.ctx.gateway.search_tally(search::Endpoint::S2), Default::default());
+}
+
+/// When the model gives no short queries, the whole question is searched, and
+/// the review says so. Nothing is found here, so the notice comes straight back.
+#[tokio::test]
+async fn an_unsplit_question_is_named_in_the_notice() {
+    let mut r = rig(20).await;
+    r.ctx.executor = Arc::new(SplitsTheQuestion(""));
+    mount_arxiv(&r.arxiv, feed(&[])).await;
+    mount_s2(&r.s2, s2_reply(&[])).await;
+    let review = run_review("How do bees dance?", &ReviewOptions::default(), &r.ctx).await.unwrap();
+    assert!(review.notice.contains("was not split into short queries"), "{}", review.notice);
+}

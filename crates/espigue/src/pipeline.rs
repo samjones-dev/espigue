@@ -31,6 +31,10 @@ use search::{
 
 use crate::context::LitContext;
 
+#[cfg(test)]
+#[path = "search_lanes_tests.rs"]
+mod search_lanes_tests;
+
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 /// Hard server-side cap on `top_k`.
@@ -383,7 +387,51 @@ fn refused_before_review(run_id: String, error: &base::error::AlzinaError) -> Re
     }
 }
 
+// ── Relevance judges: what they read ───────────────────────────────────────
+
+/// What the reranker and the topicality gate read about each hit: "title
+/// (year)" and the abstract, from `papers`.
+///
+/// A hit carries only what its lane knew. For the local lane that is a chunk
+/// preview, perhaps from the middle of a results table, with no title. The
+/// matched text stands in when the corpus holds no abstract.
+async fn judge_texts(pool: &sqlx::SqlitePool, hits: &[FusedHit]) -> Vec<String> {
+    let placeholders = vec!["?"; hits.len()].join(",");
+    let sql = format!(
+        "SELECT paper_id, title, year, abstract FROM papers WHERE paper_id IN ({placeholders})"
+    );
+    let mut q = sqlx::query_as::<_, (String, String, Option<i64>, Option<String>)>(&sql);
+    for h in hits {
+        q = q.bind(&h.source_id);
+    }
+    let rows = q.fetch_all(pool).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "judge_texts: papers query failed — judging on lane previews");
+        Vec::new()
+    });
+    let papers: std::collections::HashMap<_, _> =
+        rows.into_iter().map(|(id, title, year, text)| (id, (title, year, text))).collect();
+
+    hits.iter()
+        .map(|h| {
+            let (title, year, text) = match papers.get(&h.source_id) {
+                Some((title, year, text)) => (title.as_str(), *year, text.as_deref()),
+                None => (h.title.as_str(), None, None),
+            };
+            let heading = match year {
+                Some(y) => format!("{title} ({y})"),
+                None => title.to_string(),
+            };
+            let text = text.filter(|t| !t.trim().is_empty()).unwrap_or(&h.content_preview);
+            format!("{heading}\n{text}")
+        })
+        .collect()
+}
+
 // ── Topicality gate (Lever A) ──────────────────────────────────────────────
+
+/// The topicality gate never cuts a panel below this many papers. The value is
+/// a judgement, not a measurement.
+const MIN_PANEL: usize = 3;
 
 /// Parse the on-topic indices a gate reply names: every in-range integer.
 fn parse_keep_indices(raw: &str, n: usize) -> std::collections::BTreeSet<usize> {
@@ -396,8 +444,9 @@ fn parse_keep_indices(raw: &str, n: usize) -> std::collections::BTreeSet<usize> 
 /// LLM topicality gate over the fused candidates (binary drop).
 ///
 /// Loud-degrade: a spawn failure, an unparseable reply, or a verdict that would
-/// empty the panel keeps EVERY candidate and returns a notice. Returns
-/// `(survivors, Option<notice>)`.
+/// empty the panel keeps EVERY candidate and returns a notice. A verdict that
+/// names fewer than [`MIN_PANEL`] papers is topped up with the best-ranked of
+/// the rest, and the notice says so. Returns `(survivors, Option<notice>)`.
 ///
 /// A refused account is the only error (#11). No later call can succeed, so the
 /// run must end before it records a panel that this gate never screened.
@@ -406,6 +455,7 @@ async fn topicality_gate(
     question: &str,
     hits: Vec<FusedHit>,
     model: &str,
+    pool: &sqlx::SqlitePool,
 ) -> base::AlzinaResult<(Vec<FusedHit>, Option<String>)> {
     use base::identity::AgentId;
 
@@ -414,13 +464,11 @@ async fn topicality_gate(
     }
     let n = hits.len();
 
-    let listing = hits
+    let listing = judge_texts(pool, &hits)
+        .await
         .iter()
         .enumerate()
-        .map(|(i, h)| {
-            let preview: String = h.content_preview.chars().take(300).collect();
-            format!("[{i}] {}\n{}", h.title, preview)
-        })
+        .map(|(i, text)| format!("[{i}] {text}"))
         .collect::<Vec<_>>()
         .join("\n\n");
 
@@ -467,7 +515,7 @@ async fn topicality_gate(
         }
     };
 
-    let keep = parse_keep_indices(&raw, n);
+    let mut keep = parse_keep_indices(&raw, n);
 
     if keep.is_empty() {
         tracing::warn!(
@@ -494,6 +542,15 @@ async fn topicality_gate(
         return Ok((hits, None));
     }
 
+    let judged_on_topic = keep.len();
+    for i in 0..n {
+        if keep.len() >= MIN_PANEL {
+            break;
+        }
+        keep.insert(i);
+    }
+    let added_back = keep.len() - judged_on_topic;
+
     let dropped = n - keep.len();
     let kept_hits: Vec<FusedHit> = hits
         .into_iter()
@@ -505,13 +562,19 @@ async fn topicality_gate(
         target: "ttd_perf",
         dropped,
         kept = kept_hits.len(),
+        added_back,
         duration_ms = started.elapsed().as_millis() as u64,
         "ttd_perf: topicality gate dropped {dropped} off-topic candidate(s)"
     );
-    Ok((
-        kept_hits,
-        Some(format!("topicality gate dropped {dropped} off-topic source(s)")),
-    ))
+    let notice = if added_back > 0 {
+        format!(
+            "topicality gate found only {judged_on_topic} of {n} sources on topic — kept the \
+             {added_back} best-ranked of the rest to make a panel"
+        )
+    } else {
+        format!("topicality gate dropped {dropped} off-topic source(s)")
+    };
+    Ok((kept_hits, Some(notice)))
 }
 
 // ── Stage-2 panel refresher ────────────────────────────────────────────────
@@ -693,8 +756,21 @@ async fn run_three_lane_fusion(
     top_k: usize,
     policy: RetrievalPolicy,
 ) -> (Vec<FusedHit>, Option<String>, Vec<tokio::task::JoinHandle<()>>) {
-    use base::{VectorFilters, VectorStore};
+    run_fusion_with_live_queries(ctx, query, &[query.to_string()], top_k, policy).await
+}
 
+/// [`run_three_lane_fusion`] with separate wording for the live services.
+///
+/// arXiv and Semantic Scholar match keywords, so they get `live_queries`, one
+/// search each. The local embedding search and the reranker read `query` whole,
+/// where long text helps.
+async fn run_fusion_with_live_queries(
+    ctx: &LitContext,
+    query: &str,
+    live_queries: &[String],
+    top_k: usize,
+    policy: RetrievalPolicy,
+) -> (Vec<FusedHit>, Option<String>, Vec<tokio::task::JoinHandle<()>>) {
     let lit_store = &ctx.lit_store;
     let s2_client = &ctx.s2_client;
     let embedder = &ctx.embedder;
@@ -703,7 +779,7 @@ async fn run_three_lane_fusion(
     let top_k = top_k.clamp(1, TOP_K_HARD_CAP);
     let fusion_start = std::time::Instant::now();
 
-    // Embed query once (shared across arxiv + S2 cosine ranking).
+    // Embed query once, for the local lane.
     let embed_start = std::time::Instant::now();
     let query_vec = match embedder.embed(query, EmbeddingTask::Query).await {
         Ok(v) => v,
@@ -727,26 +803,21 @@ async fn run_three_lane_fusion(
         );
     }
 
+    let deadline = tokio::time::Instant::now() + ctx.live_limit;
     let arxiv_start = std::time::Instant::now();
     let s2_start = std::time::Instant::now();
-    let internal_start = std::time::Instant::now();
 
-    let (
-        (arxiv_hits, arxiv_degraded),
-        (s2_hits, s2_degraded),
-        (internal_hits, internal_degraded),
-    ) = tokio::join!(
+    let ((arxiv_hits, arxiv_papers, arxiv_degraded), (s2_hits, s2_papers, s2_degraded)) = tokio::join!(
         // ── arxiv lane ──────────────────────────────────────────────────────
         async {
             if policy == RetrievalPolicy::LocalOnly {
-                (vec![], None)
+                (vec![], vec![], None)
             } else {
                 run_arxiv_lane_for_synthesize(
-                    query,
-                    &query_vec,
-                    lit_store,
-                    embedder.as_ref(),
-                    Some(ctx.lit_pool.as_ref()),
+                    live_queries,
+                    top_k,
+                    deadline,
+                    &ctx.arxiv_client,
                     gateway,
                 )
                 .await
@@ -755,55 +826,47 @@ async fn run_three_lane_fusion(
         // ── S2 lane ─────────────────────────────────────────────────────────
         async {
             if policy == RetrievalPolicy::LocalOnly {
-                (vec![], None)
+                (vec![], vec![], None)
             } else {
-                // Acquire + backoff live inside the lane now — one paced
-                // token per attempt (budget exhaustion degrades in-lane).
-                run_s2_lane_for_synthesize(
-                    query,
-                    s2_client,
-                    Some(ctx.lit_pool.as_ref()),
-                    Some(lit_store.as_ref()),
-                    Some(embedder.as_ref()),
-                    gateway,
-                )
-                .await
+                // Pacing, budget and backoff live inside the lane.
+                run_s2_lane_for_synthesize(live_queries, top_k, deadline, s2_client, gateway).await
             }
         },
-        // ── Lit-corpus kNN lane ─────────────────────────────────────────────
-        async {
-            if policy == RetrievalPolicy::LocalOnly || warm_internal_lane_enabled() {
-                match lit_store
-                    .search(&query_vec, top_k, &VectorFilters::default())
-                    .await
-                {
-                    Ok(vec_hits) => {
-                        let hits: Vec<base::SearchResultHit> = vec_hits
-                            .into_iter()
-                            .map(|h| base::SearchResultHit {
-                                source_type: h.metadata.source_type.clone(),
-                                source_id: h.metadata.source_id.clone(),
-                                source_agent: h.metadata.source_agent.clone(),
-                                source_date: h.metadata.source_date.clone(),
-                                domain: h.metadata.domain.clone(),
-                                content: h.content.unwrap_or_else(|| h.metadata.content_preview.clone()),
-                                content_preview: h.metadata.content_preview,
-                                relevance: h.similarity,
-                            })
-                            .collect();
-                        (hits, None)
-                    }
-                    Err(e) => {
-                        let reason = format!("lit kNN lane failed: {e}");
-                        tracing::warn!(query = %query, error = %e, "synthesize: lit kNN lane error");
-                        (vec![], Some(reason))
-                    }
-                }
-            } else {
-                (vec![], None)
+    );
+    save_fetched(ctx, arxiv_papers, s2_papers, top_k).await;
+
+    // ── Lit-corpus kNN lane ─────────────────────────────────────────────────
+    // Runs after the live lanes have saved their papers, so papers new today
+    // and papers from earlier runs compete for the same local votes.
+    let internal_start = std::time::Instant::now();
+    let search_local = policy == RetrievalPolicy::LocalOnly || warm_internal_lane_enabled();
+    let (internal_hits, internal_degraded) = if search_local {
+        match search::nearest_papers(lit_store.as_ref(), &query_vec, top_k).await {
+            Ok(vec_hits) => {
+                let hits: Vec<base::SearchResultHit> = vec_hits
+                    .into_iter()
+                    .map(|h| base::SearchResultHit {
+                        source_type: h.metadata.source_type.clone(),
+                        source_id: h.metadata.source_id.clone(),
+                        source_agent: h.metadata.source_agent.clone(),
+                        source_date: h.metadata.source_date.clone(),
+                        domain: h.metadata.domain.clone(),
+                        content: h.content.unwrap_or_else(|| h.metadata.content_preview.clone()),
+                        content_preview: h.metadata.content_preview,
+                        relevance: h.similarity,
+                    })
+                    .collect();
+                (hits, None)
+            }
+            Err(e) => {
+                let reason = format!("lit kNN lane failed: {e}");
+                tracing::warn!(query = %query, error = %e, "synthesize: lit kNN lane error");
+                (vec![], Some(reason))
             }
         }
-    );
+    } else {
+        (vec![], None)
+    };
 
     tracing::info!(
         target: "ttd_perf",
@@ -840,7 +903,7 @@ async fn run_three_lane_fusion(
         lane_degraded
     };
 
-    // Three-lane RRF fusion + quality gate.
+    // Three-lane RRF fusion.
     let fused = search::fuse_rrf_three_lane(
         &internal_hits,
         &arxiv_hits,
@@ -850,19 +913,18 @@ async fn run_three_lane_fusion(
     let (mut fused, mut degradation_reason) = search::gate_fused(fused, lane_degraded);
 
     // ── Lever B: cross-encoder rerank (reorder + drop floor) ──────────────────
+    let mut reranked = false;
     if rerank_enabled() {
         if let Some(reranker) = ctx.reranker.as_ref() {
             if !fused.is_empty() {
                 let rerank_start = std::time::Instant::now();
-                let docs: Vec<String> = fused
-                    .iter()
-                    .map(|h| format!("{}\n{}", h.title, h.content_preview))
-                    .collect();
+                let docs = judge_texts(ctx.lit_pool.as_ref(), &fused).await;
                 match reranker.svc.rerank(query, &docs).await {
                     Ok(scores) => {
-                        let (reranked, rerank_reason) =
+                        let (reordered, rerank_reason) =
                             search::apply_rerank(fused, &scores, reranker.min_score);
-                        fused = reranked;
+                        fused = reordered;
+                        reranked = true;
                         degradation_reason = fold_reason(degradation_reason, rerank_reason);
                         tracing::info!(
                             target: "ttd_perf",
@@ -875,7 +937,7 @@ async fn run_three_lane_fusion(
                         tracing::warn!(
                             query = %query,
                             error = %e,
-                            "rerank failed — keeping RRF order (loud-degrade)"
+                            "rerank failed — ordering by similarity (loud-degrade)"
                         );
                         degradation_reason = fold_reason(
                             degradation_reason,
@@ -885,6 +947,15 @@ async fn run_three_lane_fusion(
                 }
             }
         }
+    }
+
+    // Lane votes say who found a paper, not whether it is about the query. When
+    // no reranker read the texts, similarity to the query decides, and votes
+    // order only the papers the local lane did not reach.
+    if !reranked {
+        let nearest: std::collections::HashMap<&str, usize> =
+            internal_hits.iter().enumerate().map(|(i, h)| (h.source_id.as_str(), i)).collect();
+        fused.sort_by_key(|h| nearest.get(h.source_id.as_str()).copied().unwrap_or(usize::MAX));
     }
 
     // Trim to top_k after gate + rerank.
@@ -1162,60 +1233,315 @@ fn spawn_fulltext_promotion(
     promotion_handles
 }
 
-/// arxiv lane — abstract-first, skip-if-ingested. Full-text promotion fires
-/// later on top-k hits.
-async fn run_arxiv_lane_for_synthesize(
-    query: &str,
-    query_vec: &[f32],
-    lit_store: &search::SqliteVecStore,
-    embedder: &dyn base::EmbeddingService,
-    lit_pool: Option<&sqlx::SqlitePool>,
-    gateway: &Arc<search::LitGateway>,
-) -> (Vec<search::ArxivHit>, Option<String>) {
-    use base::{VectorFilters, VectorStore};
-    use search::{Acquire, ArxivClient, ArxivConfig, Endpoint};
+/// One paper as a live service returned it.
+enum Fetched {
+    Arxiv(search::ArxivResult),
+    S2(search::S2PaperFull),
+}
 
-    let client = match ArxivClient::new(ArxivConfig::default()) {
-        Ok(c) => c,
-        Err(e) => {
-            let r = format!("arxiv client build failed: {e}");
-            tracing::warn!(error = %e, "synthesize: arxiv client init failed");
-            return (vec![], Some(r));
+/// The corpus id of a Semantic Scholar paper: its arXiv id when it has one.
+fn s2_paper_id(p: &search::S2PaperFull) -> String {
+    match &p.arxiv_id {
+        Some(id) => format!("arxiv:{id}"),
+        None => format!("s2:{}", p.s2_id),
+    }
+}
+
+impl Fetched {
+    fn id(&self) -> String {
+        match self {
+            Fetched::Arxiv(p) => format!("arxiv:{}", p.arxiv_id),
+            Fetched::S2(p) => s2_paper_id(p),
+        }
+    }
+
+    fn has_abstract(&self) -> bool {
+        let text = match self {
+            Fetched::Arxiv(p) => Some(&p.abstract_text),
+            Fetched::S2(p) => p.abstract_text.as_ref(),
+        };
+        text.is_some_and(|t| !t.trim().is_empty())
+    }
+
+    /// Save the paper and embed its abstract.
+    async fn save(&self, ctx: &LitContext) -> base::AlzinaResult<()> {
+        let (pool, store) = (ctx.lit_pool.as_ref(), ctx.lit_store.as_ref());
+        let embedder = ctx.embedder.as_ref();
+        match self {
+            Fetched::Arxiv(p) => search::persist_arxiv_abstract(pool, store, embedder, p).await,
+            Fetched::S2(p) => match &p.arxiv_id {
+                Some(id) => {
+                    let meta = search::ArxivResult {
+                        arxiv_id: id.clone(),
+                        title: p.title.clone(),
+                        abstract_text: p.abstract_text.clone().unwrap_or_default(),
+                        authors: p.authors.clone(),
+                        published: p
+                            .year
+                            .map(|y| format!("{y}-01-01T00:00:00Z"))
+                            .unwrap_or_default(),
+                    };
+                    search::persist_arxiv_abstract(pool, store, embedder, &meta).await
+                }
+                None => search::persist_s2_abstract(pool, store, embedder, p).await,
+            },
+        }
+    }
+}
+
+/// Papers saved at the same time. Each one waits for an embedding call.
+const SAVES_AT_ONCE: usize = 8;
+/// No save starts later than this after the first. With [`LIVE_LIMIT`] it
+/// leaves a gap search 45 of its 180 seconds for everything else.
+const SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Save every paper the live services returned with an abstract, not only the
+/// ones a lane puts forward. The local search that follows then ranks them all
+/// by similarity to the question. Papers a lane puts forward are saved even
+/// without an abstract, so that the panel can name them.
+///
+/// Both lanes are saved here, best first, so one paper is not saved twice.
+async fn save_fetched(ctx: &LitContext, arxiv: Vec<Fetched>, s2: Vec<Fetched>, top_k: usize) {
+    let started = std::time::Instant::now();
+    let ranked = |papers: Vec<Fetched>| papers.into_iter().enumerate();
+    let mut papers: Vec<(usize, Fetched)> = ranked(arxiv).chain(ranked(s2)).collect();
+    papers.sort_by_key(|(rank, _)| *rank);
+    let mut seen = std::collections::HashSet::new();
+    papers.retain(|(rank, p)| (*rank < top_k || p.has_abstract()) && seen.insert(p.id()));
+    if papers.is_empty() {
+        return;
+    }
+
+    let n_papers = papers.len();
+    let (mut n_saved, mut n_known, mut n_late) = (0usize, 0usize, 0usize);
+    let mut saves = tokio::task::JoinSet::new();
+    let mut count = |saved: Result<bool, tokio::task::JoinError>| {
+        if matches!(saved, Ok(true)) {
+            n_saved += 1;
         }
     };
+    for (_, paper) in papers {
+        let id = paper.id();
+        match search::paper_is_ingested(ctx.lit_pool.as_ref(), &id).await {
+            Ok(true) => {
+                n_known += 1;
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                paper_id = %id,
+                error = %e,
+                "synthesize: paper_is_ingested probe failed (DB fault, NOT a confirmed miss); proceeding to re-ingest"
+            ),
+        }
+        if started.elapsed() > SAVE_LIMIT {
+            n_late += 1;
+            continue;
+        }
+        if saves.len() >= SAVES_AT_ONCE
+            && let Some(saved) = saves.join_next().await
+        {
+            count(saved);
+        }
+        let ctx = ctx.clone();
+        saves.spawn(async move {
+            let saved = paper.save(&ctx).await;
+            if let Err(e) = &saved {
+                tracing::warn!(paper_id = %id, error = %e, "synthesize: saving a paper failed; skipping");
+            }
+            saved.is_ok()
+        });
+    }
+    while let Some(saved) = saves.join_next().await {
+        count(saved);
+    }
+    if n_late > 0 {
+        tracing::warn!(n_late, n_papers, "synthesize: out of time to save every fetched paper");
+    }
+    tracing::info!(
+        target: "ttd_perf",
+        n_papers,
+        n_saved,
+        n_known,
+        n_late,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "ttd_perf: fetched papers saved (abstract only, skip-if-ingested)"
+    );
+}
+
+/// How long one search may wait for arXiv and Semantic Scholar together. What
+/// has arrived by then is used, and the local search runs whatever happened.
+///
+/// In three logged runs every arXiv search that got an answer had it within 68
+/// seconds, queue included. A gap search is abandoned after 180 seconds with
+/// nothing to show, so this leaves half of that for saving papers and for the
+/// local search.
+pub const LIVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// `search`, unless `deadline` comes first.
+async fn in_time<T>(
+    deadline: tokio::time::Instant,
+    search: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    // A poll after the deadline could still spend a budget slot.
+    if tokio::time::Instant::now() < deadline
+        && let Ok(answer) = tokio::time::timeout_at(deadline, search).await
+    {
+        return answer;
+    }
+    Err("no answer within the time limit".to_string())
+}
+
+/// Fewer distinct arXiv papers than this, and the lane searches again with
+/// looser queries.
+const ARXIV_ENOUGH: usize = 5;
+/// Papers to ask for in one live search. A call costs the same for 10 or 30,
+/// every paper fetched is saved, and Stage 0 asks for as many.
+const LIVE_RESULTS: usize = 30;
+/// Short queries that share one arXiv call. In six live pairs, 30 results held
+/// 93 of the 96 papers that the two halves had in their own top tens.
+const ARXIV_QUERIES_PER_CALL: usize = 2;
+
+/// One arXiv expression that matches what any of `parts` matches.
+fn any_of(parts: &[&str]) -> String {
+    match parts {
+        [one] => one.to_string(),
+        many => many.iter().map(|p| format!("({p})")).collect::<Vec<_>>().join(" OR "),
+    }
+}
+
+/// What a live lane says about its losses, or `None` when they are few.
+///
+/// One query with no match is an ordinary answer. Several queries that all
+/// match nothing mean the service or the queries are at fault. When half or
+/// more were answered, the count at the end of the run is enough: see
+/// [`lost_searches`].
+fn live_lane_notice(
+    service: &str,
+    n_queries: usize,
+    n_papers: usize,
+    errors: &[String],
+) -> Option<String> {
+    match errors {
+        [] if n_papers == 0 && n_queries > 1 => {
+            Some(format!("{service} found nothing for any of {n_queries} queries"))
+        }
+        lost if lost.len() * 2 <= n_queries => None,
+        [] => None,
+        [first, ..] if n_queries == 1 => Some(format!("{service} search failed: {first}")),
+        [first, ..] => Some(format!(
+            "{service} search failed for {} of {n_queries} queries: {first}",
+            errors.len()
+        )),
+    }
+}
+
+/// What the services left unanswered over the whole run, and whether that makes
+/// the review degraded.
+///
+/// It does when one service left more than half of its searches unanswered: the
+/// review was then built mostly without that service, and a reader should know
+/// before trusting what it says is missing from the literature. Fewer losses
+/// are a note, because other searches and the local corpus overlap them.
+fn lost_searches(gateway: &search::LitGateway) -> (bool, Option<String>) {
+    let mut degraded = false;
+    let mut parts = Vec::new();
+    for (service, endpoint) in [
+        ("arXiv", search::Endpoint::ArxivSearch),
+        ("Semantic Scholar", search::Endpoint::S2),
+    ] {
+        let tally = gateway.search_tally(endpoint);
+        if tally.lost > 0 {
+            parts.push(format!("{} of {} {service} look-ups", tally.lost, tally.asked));
+            degraded |= tally.lost * 2 > tally.asked;
+        }
+    }
+    let note = (!parts.is_empty()).then(|| {
+        format!(
+            "{} got no answer (refused, failed, too slow or over the run's limit)",
+            parts.join(" and ")
+        )
+    });
+    (degraded, note)
+}
+
+/// arxiv lane — returns arXiv's own first `top_k` hits in arXiv's order, and
+/// every paper it fetched. Full-text promotion fires later on top-k hits.
+async fn run_arxiv_lane_for_synthesize(
+    queries: &[String],
+    top_k: usize,
+    deadline: tokio::time::Instant,
+    client: &search::ArxivClient,
+    gateway: &Arc<search::LitGateway>,
+) -> (Vec<search::ArxivHit>, Vec<Fetched>, Option<String>) {
+    use search::Endpoint;
 
     // Live probes 2026-07-02/03: this call was single-shot — one transport
     // blip degraded the arXiv lane for the whole run, twice in a row. Route
-    // it through the gateway's clawd-parity backoff. Each ATTEMPT re-acquires
-    // a paced token (1 req/3s courtesy rate) and consumes a budget slot, so
-    // retrying can never exceed the API rate — it only spends bounded budget
-    // on tail reliability.
+    // it through the gateway's clawd-parity backoff. Each ATTEMPT waits for a
+    // paced slot (1 req/3s courtesy rate), so retrying can never exceed the
+    // API rate. Only the first attempt spends budget.
     let search_start = std::time::Instant::now();
-    let search_result = gateway
-        .with_backoff(Endpoint::ArxivSearch, || async {
-            match gateway.acquire(Endpoint::ArxivSearch).await {
-                Acquire::BudgetExhausted => Err(search::RetryAdvice::Fatal(
-                    "arxiv per-run call budget exhausted — lane degraded to local".into(),
-                )),
-                Acquire::Proceed => client.search(query).await.map_err(|e| {
-                    let msg = e.to_string();
-                    if live_lane_error_is_transient(&msg) {
-                        search::RetryAdvice::Retry { error: msg, retry_after: None }
-                    } else {
-                        search::RetryAdvice::Fatal(msg)
-                    }
-                }),
-            }
-        })
-        .await;
-    let arxiv_results = match search_result {
-        Ok(r) => r,
-        Err(e) => {
-            let r = format!("arxiv search failed: {e}");
-            tracing::warn!(error = %e, "synthesize: arxiv search failed");
-            return (vec![], Some(r));
-        }
+    let limit = top_k.max(LIVE_RESULTS);
+    let ask = |expression: String| async move {
+        gateway
+            .arxiv_searches
+            .get_or_fetch(&expression, limit, || {
+                gateway.call(Endpoint::ArxivSearch, || async {
+                    client
+                        .search_up_to(&expression, limit)
+                        .await
+                        .map_err(|e| e.into_retry_advice())
+                })
+            })
+            .await
     };
+    let by_id = |p: &search::ArxivResult| p.arxiv_id.clone();
+    let forms: Vec<_> = queries
+        .iter()
+        .filter_map(|q| search::ArxivQuery::from_text(q).map(|form| (q.as_str(), form)))
+        .collect();
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut strict = Vec::new();
+    for shared in forms.chunks(ARXIV_QUERIES_PER_CALL) {
+        let parts: Vec<&str> = shared.iter().map(|(_, f)| f.strict.as_str()).collect();
+        match in_time(deadline, ask(any_of(&parts))).await {
+            Ok(papers) => strict.push(papers),
+            Err(e) => {
+                for (query, _) in shared {
+                    tracing::warn!(query = %query, error = %e, "arXiv search lost");
+                    errors.push(e.clone());
+                }
+            }
+        }
+    }
+    let mut arxiv_results = search::merge_ranked(strict, by_id);
+    // Too few papers match every term: accept any term, ranked below them. A
+    // failure is not a lack of matches, so it does not set this off.
+    if errors.is_empty() && arxiv_results.len() < ARXIV_ENOUGH.min(top_k) {
+        let mut broad = Vec::new();
+        let forms: Vec<(&str, &str)> =
+            forms.iter().filter_map(|(q, f)| Some((*q, f.broad.as_deref()?))).collect();
+        for shared in forms.chunks(ARXIV_QUERIES_PER_CALL) {
+            let parts: Vec<&str> = shared.iter().map(|(_, broad)| *broad).collect();
+            match in_time(deadline, ask(any_of(&parts))).await {
+                Ok(papers) => broad.push(papers),
+                Err(e) => {
+                    for (query, _) in shared {
+                        tracing::warn!(query = %query, error = %e, "arXiv any-term search lost");
+                        errors.push(e.clone());
+                    }
+                }
+            }
+        }
+        arxiv_results.extend(search::merge_ranked(broad, by_id));
+        arxiv_results = search::merge_ranked(vec![arxiv_results], by_id);
+    }
+    for i in 0..queries.len() {
+        gateway.record_search(Endpoint::ArxivSearch, i >= errors.len());
+    }
+    let notice = live_lane_notice("arXiv", queries.len(), arxiv_results.len(), &errors);
     tracing::info!(
         target: "ttd_perf",
         n_results = arxiv_results.len(),
@@ -1223,224 +1549,76 @@ async fn run_arxiv_lane_for_synthesize(
         "ttd_perf: arxiv API search"
     );
 
-    if arxiv_results.is_empty() {
-        return (vec![], None);
-    }
-
-    if let Some(pool) = lit_pool {
-        let persist_start = std::time::Instant::now();
-        let mut n_ingested = 0usize;
-        let mut n_skipped = 0usize;
-        for meta in &arxiv_results {
-            let paper_id = format!("arxiv:{}", meta.arxiv_id);
-            let already = match search::paper_is_ingested(pool, &paper_id).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(
-                        paper_id = %paper_id,
-                        error = %e,
-                        "synthesize: paper_is_ingested probe failed (DB fault, NOT a confirmed miss); proceeding to re-ingest"
-                    );
-                    false
-                }
-            };
-            if already {
-                n_skipped += 1;
-                continue;
-            }
-
-            match search::persist_arxiv_abstract(pool, lit_store, embedder, meta).await {
-                Ok(()) => n_ingested += 1,
-                Err(e) => tracing::warn!(
-                    arxiv_id = %meta.arxiv_id,
-                    error = %e,
-                    "synthesize: persist_arxiv_abstract failed; skipping"
-                ),
-            }
-        }
-        tracing::info!(
-            target: "ttd_perf",
-            n_papers = arxiv_results.len(),
-            n_ingested,
-            n_skipped,
-            duration_ms = persist_start.elapsed().as_millis() as u64,
-            "ttd_perf: arxiv abstract-only ingest (skip-if-ingested)"
-        );
-    }
-
-    let filters = VectorFilters::default();
-    let vec_hits = match lit_store.search(query_vec, 10, &filters).await {
-        Ok(h) => h,
-        Err(e) => {
-            let r = format!("arxiv kNN search failed: {e}");
-            tracing::warn!(error = %e, "synthesize: arxiv kNN failed");
-            return (vec![], Some(r));
-        }
-    };
-
-    let hits = vec_hits
-        .into_iter()
-        .map(|h| search::ArxivHit {
-            arxiv_id: h.metadata.source_id.clone(),
-            title: h.metadata.section.clone().unwrap_or_else(|| h.metadata.source_id.clone()),
-            section: h.metadata.section.unwrap_or_default(),
-            content: h.content.unwrap_or_else(|| h.metadata.content_preview.clone()),
-            content_preview: base::truncate_for_preview(&h.metadata.content_preview),
-            relevance: h.similarity,
+    let hits = arxiv_results
+        .iter()
+        .take(top_k)
+        .enumerate()
+        .map(|(i, r)| search::ArxivHit {
+            arxiv_id: format!("arxiv:{}", r.arxiv_id),
+            title: r.title.clone(),
+            section: "Abstract".to_string(),
+            content_preview: base::truncate_for_preview(&r.abstract_text),
+            content: r.abstract_text.clone(),
+            relevance: 1.0 / (i + 1) as f32,
         })
         .collect();
 
-    (hits, None)
+    (hits, arxiv_results.into_iter().map(Fetched::Arxiv).collect(), notice)
 }
 
 /// S2 lane — abstract-first, skip-if-ingested, canonical keying.
-/// Transient-vs-fatal classifier for live-lane search errors (arXiv Atom +
-/// S2 enrich), matched on the lanes' own error message formats.
-///
-/// Transient (retry, paced by the gateway): transport-level send/read
-/// failures — no HTTP exchange completed — plus HTTP 429 and 5xx, plus
-/// truncated-body decode failures. Fatal (surface immediately): everything
-/// else — 4xx bad-query/auth errors that retrying cannot help.
-fn live_lane_error_is_transient(msg: &str) -> bool {
-    let m = msg.to_ascii_lowercase();
-    m.contains("send failed")
-        || m.contains("body read failed")
-        || m.contains("response unreadable")
-        || m.contains("decode failed")
-        || m.contains("http 429")
-        || m.contains("http 5")
-}
-
 async fn run_s2_lane_for_synthesize(
-    query: &str,
+    queries: &[String],
+    top_k: usize,
+    deadline: tokio::time::Instant,
     s2_client: &search::S2Client,
-    lit_pool: Option<&sqlx::SqlitePool>,
-    lit_store: Option<&search::SqliteVecStore>,
-    embedder: Option<&dyn base::EmbeddingService>,
     gateway: &Arc<search::LitGateway>,
-) -> (Vec<search::S2Hit>, Option<String>) {
-    // Same single-shot fix as the arXiv lane (run 1 died here on an S2 429
-    // that was never retried): backoff through the gateway, one paced token
-    // + budget slot per attempt — retries stay under the 1 req/s line.
-    let enrich_result = gateway
-        .with_backoff(search::Endpoint::S2, || async {
-            match gateway.acquire(search::Endpoint::S2).await {
-                search::Acquire::BudgetExhausted => Err(search::RetryAdvice::Fatal(
-                    "S2 per-run call budget exhausted — lane degraded to local".into(),
-                )),
-                search::Acquire::Proceed => s2_client.enrich(query).await.map_err(|e| {
-                    let msg = e.to_string();
-                    if live_lane_error_is_transient(&msg) {
-                        search::RetryAdvice::Retry { error: msg, retry_after: None }
-                    } else {
-                        search::RetryAdvice::Fatal(msg)
-                    }
-                }),
-            }
-        })
-        .await;
-    let s2_results = match enrich_result {
-        Ok(r) => r,
-        Err(e) => {
-            let r = format!("S2 search failed: {e}");
-            tracing::warn!(error = %e, "synthesize: S2 enrich failed");
-            return (vec![], Some(r));
-        }
-    };
-
-    if s2_results.is_empty() {
-        return (vec![], None);
+) -> (Vec<search::S2Hit>, Vec<Fetched>, Option<String>) {
+    // No key means no live traffic. Do not spend paced slots to learn that.
+    if !s2_client.is_enabled() {
+        return (vec![], vec![], None);
     }
 
-    let canonical_id = |r: &search::S2Result| -> String {
-        match &r.arxiv_id {
-            Some(aid) => format!("arxiv:{aid}"),
-            None => format!("s2:{}", r.paper_id),
-        }
-    };
-    if let (Some(pool), Some(store), Some(embed)) = (lit_pool, lit_store, embedder) {
-        for r in &s2_results {
-            let paper_id = canonical_id(r);
-            let already = match search::paper_is_ingested(pool, &paper_id).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(
-                        paper_id = %paper_id,
-                        error = %e,
-                        "synthesize: paper_is_ingested probe failed (DB fault, NOT a confirmed miss); proceeding to re-ingest"
-                    );
-                    false
-                }
-            };
-            if already {
-                continue;
-            }
-            let persisted = if let Some(aid) = &r.arxiv_id {
-                let meta = search::ArxivResult {
-                    arxiv_id: aid.clone(),
-                    title: r.title.clone(),
-                    abstract_text: r.abstract_text.clone().unwrap_or_default(),
-                    authors: r.authors.clone(),
-                    published: r
-                        .year
-                        .map(|y| format!("{y}-01-01T00:00:00Z"))
-                        .unwrap_or_default(),
-                };
-                search::persist_arxiv_abstract(pool, store, embed, &meta).await
-            } else {
-                let full = search::S2PaperFull {
-                    s2_id: r.paper_id.clone(),
-                    arxiv_id: None,
-                    title: r.title.clone(),
-                    abstract_text: r.abstract_text.clone(),
-                    year: r.year,
-                    citation_count: r.citation_count.unwrap_or(0),
-                    influential_citation_count: 0,
-                    reference_count: 0,
-                    authors: r.authors.clone(),
-                    venue: None,
-                    doi: None,
-                    open_access_pdf_url: r.open_access_pdf_url.clone(),
-                };
-                search::persist_s2_abstract(pool, store, embed, &full).await
-            };
-            if let Err(e) = persisted {
-                tracing::warn!(
-                    paper_id = %paper_id,
-                    error = %e,
-                    "synthesize: S2-lane abstract persist failed; skipping"
-                );
+    // Stage 0 asks for as many, so the two share answers.
+    let limit = top_k.max(LIVE_RESULTS);
+    let mut errors: Vec<String> = Vec::new();
+    let mut answers = Vec::new();
+    for query in queries {
+        let answer = gateway.s2_searches.get_or_fetch(query, limit, || {
+            gateway.call(search::Endpoint::S2, || async {
+                s2_client.search_papers(query, limit).await.map_err(|e| e.into_retry_advice())
+            })
+        });
+        let answer = in_time(deadline, answer).await;
+        gateway.record_search(search::Endpoint::S2, answer.is_ok());
+        match answer {
+            Ok(papers) => answers.push(papers),
+            Err(e) => {
+                tracing::warn!(query = %query, error = %e, "Semantic Scholar search lost");
+                errors.push(e);
             }
         }
     }
+    let papers = search::merge_ranked(answers, |p| p.s2_id.clone());
+    let notice = live_lane_notice("Semantic Scholar", queries.len(), papers.len(), &errors);
 
-    let max_citations = s2_results
+    let hits = papers
         .iter()
-        .filter_map(|r| r.citation_count)
-        .max()
-        .unwrap_or(1)
-        .max(1);
-
-    let hits = s2_results
-        .iter()
-        .map(|r| {
-            let body = r.abstract_text.clone().unwrap_or_default();
-            let preview = base::truncate_for_preview(&body);
-            let relevance = r
-                .citation_count
-                .map(|c| (c as f32 / max_citations as f32).clamp(0.0, 1.0))
-                .unwrap_or(0.3);
+        .take(top_k)
+        .enumerate()
+        .map(|(i, p)| {
+            let body = p.abstract_text.clone().unwrap_or_default();
             search::S2Hit {
-                paper_id: canonical_id(r),
-                title: r.title.clone(),
+                paper_id: s2_paper_id(p),
+                title: p.title.clone(),
+                content_preview: base::truncate_for_preview(&body),
                 content: body,
-                content_preview: preview,
-                relevance,
+                relevance: 1.0 / (i + 1) as f32,
             }
         })
         .collect();
 
-    (hits, None)
+    (hits, papers.into_iter().map(Fetched::S2).collect(), notice)
 }
 
 // ── Citation metadata ──────────────────────────────────────────────────────
@@ -1650,17 +1828,25 @@ pub async fn run_review(
     } else {
         // Stage 0: citation-graph exploration (S2-driven). Skipped under
         // corpus-only (no web), and a cheap no-op when S2 is disabled (enrich
-        // returns empty).
+        // returns empty). Its short queries also drive the first live search.
+        let mut live_queries = vec![trimmed.clone()];
+        let mut query_notice = None;
         if opts.scope == Scope::CorpusPlusWeb {
             let stage0_start = std::time::Instant::now();
             let explore_cfg = search::ExploreConfig::from_env();
-            let seed_queries = match decompose_seed_queries(&executor, &trimmed, model).await {
+            live_queries = match decompose_seed_queries(&executor, &trimmed, model).await {
                 Ok(queries) => queries,
                 Err(e) => return Ok(refused_before_review(run_id, &e)),
             };
+            if live_queries == [trimmed.clone()] {
+                query_notice = Some(
+                    "the question was not split into short queries — live search used it whole"
+                        .to_string(),
+                );
+            }
             let stats = search::explore_from_queries(
                 &trimmed,
-                &seed_queries,
+                &live_queries,
                 &explore_cfg,
                 ctx.s2_client.as_ref(),
                 &ctx.gateway,
@@ -1677,16 +1863,22 @@ pub async fn run_review(
                 s2_calls = stats.s2_calls,
                 cache_hits = stats.s2_cache_hits,
                 budget_exhausted = stats.budget_exhausted,
+                seeds = ?stats.seeds,
+                seeds_without_references = stats.seeds_without_references,
                 duration_ms = stage0_start.elapsed().as_millis() as u64,
                 "ttd_perf: stage-0 smart_explore"
             );
+            for note in &stats.notes {
+                tracing::warn!(run_id = %run_id, note = %note, "stage-0 exploration lost ground");
+            }
         } else {
             tracing::info!(run_id = %run_id, "scope=corpus-only — skipping Stage-0 web exploration");
         }
 
         // Call site 1: initial-panel fusion (policy set by scope).
         let (fused_hits, fusion_notice, promotion_handles) =
-            run_three_lane_fusion(ctx, &trimmed, top_k, live_policy).await;
+            run_fusion_with_live_queries(ctx, &trimmed, &live_queries, top_k, live_policy).await;
+        let fusion_notice = fold_reason(query_notice, fusion_notice);
         tracing::info!(
             target: "ttd_perf",
             run_id = %run_id,
@@ -1721,7 +1913,8 @@ pub async fn run_review(
         // Lever A: topicality gate (LLM, binary drop).
         let n_found = fused_hits.len();
         let (fused_hits, topicality_notice) = if topicality_enabled() {
-            match topicality_gate(&executor, &trimmed, fused_hits, model).await {
+            match topicality_gate(&executor, &trimmed, fused_hits, model, ctx.lit_pool.as_ref())
+                .await {
                 Ok(screened) => screened,
                 Err(e) => return Ok(refused_before_review(run_id, &e)),
             }
@@ -2381,6 +2574,11 @@ async fn run_engine_and_finish(
     // C3: engine-internal degradations flip the run degraded and append their
     // reasons — never replacing the notices above.
     let (degraded, notice) = fold_engine_degradations(degraded, notice, &engine_degradations);
+    let (mostly_lost, searches_note) = lost_searches(&ctx.gateway);
+    let (degraded, notice) = match searches_note {
+        Some(note) if mostly_lost => fold_engine_degradations(degraded, notice, &[note]),
+        note => fold_note(degraded, notice, note),
+    };
     let (degraded, notice) = match coverage_notice {
         Some(c) if !degraded => (true, format!("⚠ Synthesis degraded: {c}")),
         Some(c) => (degraded, format!("{notice}; {c}")),
@@ -2726,25 +2924,6 @@ mod tests {
 
         assert_eq!(got.len(), 31);
         assert!(got.iter().all(|e| e.prose.ends_with(e.expert_id.as_str())));
-    }
-
-    /// Transient classifier matches the live lanes' own error formats:
-    /// transport send/read failures, 429, and 5xx retry; 4xx surface fatal.
-    #[test]
-    fn live_lane_transient_classifier() {
-        // Transient — the exact live-probe failure classes.
-        assert!(live_lane_error_is_transient(
-            "search error: arxiv send failed: error sending request for url (…)"
-        ));
-        assert!(live_lane_error_is_transient("search error: S2 send failed: connection reset"));
-        assert!(live_lane_error_is_transient("search error: S2 HTTP 429 Too Many Requests: {…}"));
-        assert!(live_lane_error_is_transient("search error: arxiv HTTP 503 Service Unavailable: …"));
-        assert!(live_lane_error_is_transient("arxiv Atom body read failed: timed out"));
-        assert!(live_lane_error_is_transient("S2 response decode failed: EOF while parsing"));
-        // Fatal — retrying cannot help.
-        assert!(!live_lane_error_is_transient("search error: arxiv HTTP 404: not found"));
-        assert!(!live_lane_error_is_transient("search error: S2 HTTP 403: auth failed"));
-        assert!(!live_lane_error_is_transient("arxiv search endpoint not found"));
     }
 
     #[test]
