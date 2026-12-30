@@ -146,6 +146,9 @@ pub async fn persist_chunks_for_paper(
 
     let fetched_at = chrono::Utc::now().to_rfc3339();
 
+    // Embed every chunk before the store changes: a failed embed must not cost
+    // the paper the text it already has.
+    let mut vectors = Vec::with_capacity(chunks.len());
     for chunk in chunks {
         let embed_input = chunk_embedding_input(title, &chunk.section, &chunk.content);
 
@@ -162,7 +165,12 @@ pub async fn persist_chunks_for_paper(
                     )),
                 })
             })?;
+        vectors.push(vector);
+    }
 
+    free_abstract_slot(lit_pool, lit_store, source_type, paper_id).await?;
+
+    for (chunk, vector) in chunks.iter().zip(vectors) {
         let metadata = VectorMetadata {
             source_type: source_type.to_string(),
             source_id: paper_id.to_string(),
@@ -328,7 +336,6 @@ pub async fn persist_arxiv_abstract(
         chunk_index: 0,
     };
     let chunks = vec![abstract_chunk];
-    free_abstract_slot(lit_pool, lit_store, "arxiv", &paper_id).await?;
     // persist_arxiv handles upsert_paper + lit_chunks dedup.
     persist_arxiv(lit_pool, lit_store, embedder, meta, &chunks).await
 }
@@ -416,7 +423,6 @@ pub async fn persist_s2_abstract(
 
     // Embed and store a single Abstract chunk when abstract is present.
     if let Some(abstract_text) = &p.abstract_text {
-        free_abstract_slot(lit_pool, lit_store, "s2", &paper_id).await?;
         let embed_input = chunk_embedding_input(&p.title, "Abstract", abstract_text);
 
         let vector = embedder
@@ -432,6 +438,8 @@ pub async fn persist_s2_abstract(
                     )),
                 })
             })?;
+        // After the embed: a failed one must not cost the paper its text.
+        free_abstract_slot(lit_pool, lit_store, "s2", &paper_id).await?;
 
         let metadata = VectorMetadata {
             source_type: "s2".to_string(),
@@ -501,7 +509,8 @@ fn number_after_abstract(chunks: &mut [LitChunk]) {
 /// Free chunk 0 for the abstract. Earlier versions stored the body from chunk 0
 /// up, over the abstract, so saving the abstract now would wipe the first
 /// section. Moves such a body up by one, or drops it, with its vectors, when it
-/// is an ar5iv error page. Does nothing to a paper in the current layout.
+/// is an ar5iv error page. Does nothing to a paper in the current layout, or to
+/// one with no abstract, such as a local document.
 async fn free_abstract_slot(
     lit_pool: &SqlitePool,
     lit_store: &SqliteVecStore,
@@ -532,6 +541,8 @@ async fn free_abstract_slot(
     sqlx::query(
         "UPDATE lit_chunks SET chunk_index = chunk_index + 1 \
          WHERE paper_id = ?1 \
+           AND EXISTS (SELECT 1 FROM papers WHERE paper_id = ?1 \
+                       AND trim(coalesce(abstract, '')) != '') \
            AND EXISTS (SELECT 1 FROM lit_chunks WHERE paper_id = ?1 AND chunk_index = 0 \
                        AND coalesce(section, '') != 'Abstract')",
     )
@@ -612,11 +623,7 @@ pub async fn promote_arxiv_fulltext(
     }
     number_after_abstract(&mut chunks);
 
-    let stored = match free_abstract_slot(lit_pool, lit_store, "arxiv", &paper_id).await {
-        Ok(()) => persist_arxiv(lit_pool, lit_store, embedder, meta, &chunks).await,
-        Err(e) => Err(e),
-    };
-    if let Err(e) = stored {
+    if let Err(e) = persist_arxiv(lit_pool, lit_store, embedder, meta, &chunks).await {
         tracing::warn!(
             arxiv_id = %meta.arxiv_id,
             error = %e,
@@ -1030,7 +1037,7 @@ mod staged_ingest {
             None,
             None,
             "Status Test",
-            Some("abstract"),
+            None,
             "https://ar5iv.labs.arxiv.org/abs/2501.00004",
             Some(2024),
             "[]",
@@ -1698,6 +1705,56 @@ mod promote_pdf {
         store_old_layout(&pool, &store, &["The abstract says so."]).await;
         sqlx::query("UPDATE lit_chunks SET section = 'Abstract'").execute(&pool).await.unwrap();
         assert!(!crate::lit_schema::has_fulltext(&pool, "arxiv:2501.00077").await.unwrap());
+    }
+
+    /// The embedding service is down.
+    struct FailingEmbedder;
+
+    #[async_trait::async_trait]
+    impl base::search::EmbeddingService for FailingEmbedder {
+        async fn embed(&self, _: &str, _: base::search::EmbeddingTask) -> AlzinaResult<Vec<f32>> {
+            Err(base::error::AlzinaError::Search(base::error::SearchDetail {
+                message: "down".into(),
+                degraded: true,
+                degradation_reason: None,
+            }))
+        }
+        async fn embed_batch(
+            &self,
+            _: &[String],
+            task: base::search::EmbeddingTask,
+        ) -> AlzinaResult<Vec<Vec<f32>>> {
+            self.embed("", task).await.map(|v| vec![v])
+        }
+        fn dimensions(&self) -> usize {
+            1024
+        }
+    }
+
+    /// A save that fails must leave the stored text alone, and the paper must
+    /// still count as one to save.
+    #[tokio::test]
+    async fn a_failed_save_changes_nothing_and_is_tried_again() {
+        let error = "Conversion to HTML had a Fatal error and exited abruptly.";
+        let meta = crate::arxiv::ArxivResult {
+            arxiv_id: "2501.00077".into(),
+            title: "T".into(),
+            abstract_text: "The abstract says so.".into(),
+            authors: vec![],
+            published: "2025-01-01T00:00:00Z".into(),
+        };
+        for old in [&[error][..], &["Body one.", "Body two."][..], &[][..]] {
+            let (pool, store) = make_pool_and_store().await;
+            store_old_layout(&pool, &store, old).await;
+            super::persist_arxiv_abstract(&pool, &store, &FailingEmbedder, &meta)
+                .await
+                .expect_err("the embed fails");
+            assert_eq!(text_of(&pool, "arxiv:2501.00077").await, old);
+            assert!(
+                !crate::lit_schema::paper_is_ingested(&pool, "arxiv:2501.00077").await.unwrap(),
+                "{old:?}"
+            );
+        }
     }
 
     /// Semantic Scholar may find the paper but withhold its abstract.

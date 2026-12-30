@@ -618,9 +618,9 @@ pub async fn has_fulltext(pool: &SqlitePool, paper_id: &str) -> AlzinaResult<boo
 
 /// Return `true` iff `paper_id` is stored and needs no re-save (skip-if-ingested predicate).
 ///
-/// A paper whose abstract was replaced by its full text, as earlier versions
-/// did, counts as not ingested: saving it again puts the abstract back, with
-/// its vector.
+/// A paper whose abstract is not stored as chunk 0 counts as not ingested.
+/// Either an earlier version put the full text there, or a save failed halfway.
+/// Saving the paper again puts the abstract back, with its vector.
 ///
 /// Returns `false` for an absent id. Uses a bound parameter (T-260611-01).
 pub async fn paper_is_ingested(pool: &SqlitePool, paper_id: &str) -> AlzinaResult<bool> {
@@ -628,7 +628,6 @@ pub async fn paper_is_ingested(pool: &SqlitePool, paper_id: &str) -> AlzinaResul
         sqlx::query_as(
             "SELECT 1 FROM papers p WHERE paper_id = ? \
                AND (trim(coalesce(abstract, '')) = '' \
-                    OR NOT EXISTS (SELECT 1 FROM lit_chunks c WHERE c.paper_id = p.paper_id) \
                     OR EXISTS (SELECT 1 FROM lit_chunks c WHERE c.paper_id = p.paper_id \
                                AND c.chunk_index = 0 AND c.section = 'Abstract'))",
         )
