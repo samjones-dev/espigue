@@ -714,8 +714,8 @@ pub(crate) fn build_graph_evidence(graph: &crate::ttd::artifact::ArgumentationGr
 /// so the fidelity invariant is untouched).
 ///
 /// `panel_prose` is `(expert_id, prose)` from the stage-2 panel — the same prose
-/// post-process verifies against. Sections are located by exact quote-substring
-/// match, deduped per paper, and bounded ([`MAX_SECTIONS_PER_SOURCE`] sections,
+/// post-process verifies against. Sections are located by the quote check's own
+/// rule (`verify_quote_status`), deduped per paper, and bounded ([`MAX_SECTIONS_PER_SOURCE`] sections,
 /// [`MAX_SECTION_CHARS`] chars each) to keep the Opus merger input in budget.
 /// With an empty `panel_prose` the output is byte-identical to
 /// [`build_graph_evidence`] — the section loop simply adds nothing.
@@ -777,8 +777,7 @@ pub(crate) fn build_graph_evidence_with_sections(
             }
             let contains_quote = nodes.iter().any(|n| {
                 n.quote.as_deref().map_or(false, |q| {
-                    let q = q.trim();
-                    !q.is_empty() && body.contains(q)
+                    crate::ttd::stages::graph::verify_quote_status(q, body) == "verified"
                 })
             });
             if contains_quote {
@@ -2133,6 +2132,29 @@ mod tests {
             build_graph_evidence(&g),
             "empty panel must equal the pre-B baseline"
         );
+    }
+
+    /// A quote the check accepts despite odd spacing must bring its section too.
+    #[test]
+    fn section_lookup_follows_the_quote_check_on_spacing() {
+        use crate::ttd::artifact::{ArgumentationGraph, GraphNode};
+        let mut g = ArgumentationGraph::new("s", "r", "q", "m", "v2/lit-review");
+        g.nodes.push(GraphNode {
+            id: "arxiv:a_C1".into(),
+            claim: "a claim".into(),
+            expert_id: "arxiv:a".into(),
+            quote: Some("our first result holds".into()),
+            verification_status: Some("verified".into()),
+        });
+        let prose = "## Intro\n\nNothing here.\n\n## Results\n\nNow our  first \nresult holds, by ablation.";
+        let out = build_graph_evidence_with_sections(
+            &g,
+            &[("arxiv:a".to_string(), prose.to_string())],
+            &std::collections::BTreeMap::new(),
+        );
+        assert!(out.contains("context section \"Results\""), "{out}");
+        assert!(out.contains("by ablation"), "{out}");
+        assert!(!out.contains("context section \"Intro\""), "{out}");
     }
 
     /// Stage-2 soft-filter: a rated source tags its `### header`; `Unknown` does
