@@ -605,6 +605,21 @@ async fn run_three_lane_fusion(
     top_k: usize,
     policy: RetrievalPolicy,
 ) -> (Vec<FusedHit>, Option<String>, Vec<tokio::task::JoinHandle<()>>) {
+    run_fusion_with_live_queries(ctx, query, &[query.to_string()], top_k, policy).await
+}
+
+/// [`run_three_lane_fusion`] with separate wording for the live services.
+///
+/// arXiv and Semantic Scholar match keywords, so they get `live_queries`, one
+/// search each. The local embedding search and the reranker read `query` whole,
+/// where long text helps.
+async fn run_fusion_with_live_queries(
+    ctx: &LitContext,
+    query: &str,
+    live_queries: &[String],
+    top_k: usize,
+    policy: RetrievalPolicy,
+) -> (Vec<FusedHit>, Option<String>, Vec<tokio::task::JoinHandle<()>>) {
     use base::{VectorFilters, VectorStore};
 
     let lit_store = &ctx.lit_store;
@@ -649,7 +664,7 @@ async fn run_three_lane_fusion(
                 (vec![], None)
             } else {
                 run_arxiv_lane_for_synthesize(
-                    query,
+                    live_queries,
                     top_k,
                     &ctx.arxiv_client,
                     lit_store,
@@ -667,7 +682,7 @@ async fn run_three_lane_fusion(
             } else {
                 // Pacing, budget and backoff live inside the lane.
                 run_s2_lane_for_synthesize(
-                    query,
+                    live_queries,
                     top_k,
                     s2_client,
                     Some(ctx.lit_pool.as_ref()),
@@ -1089,10 +1104,37 @@ fn spawn_fulltext_promotion(
     promotion_handles
 }
 
+/// Fewer distinct arXiv papers than this, and the lane searches again with
+/// looser queries.
+const ARXIV_ENOUGH: usize = 5;
+
+/// What a live lane says about its losses, or `None` when it has none.
+///
+/// One query with no match is an ordinary answer. Several queries that all
+/// match nothing mean the service or the queries are at fault.
+fn live_lane_notice(
+    service: &str,
+    n_queries: usize,
+    n_papers: usize,
+    errors: &[String],
+) -> Option<String> {
+    match errors {
+        [] if n_papers == 0 && n_queries > 1 => {
+            Some(format!("{service} found nothing for any of {n_queries} queries"))
+        }
+        [] => None,
+        [first, ..] if n_queries == 1 => Some(format!("{service} search failed: {first}")),
+        [first, ..] => Some(format!(
+            "{service} search failed for {} of {n_queries} queries: {first}",
+            errors.len()
+        )),
+    }
+}
+
 /// arxiv lane — returns arXiv's own hits in arXiv's order, and saves their
 /// abstracts (skip-if-ingested). Full-text promotion fires later on top-k hits.
 async fn run_arxiv_lane_for_synthesize(
-    query: &str,
+    queries: &[String],
     top_k: usize,
     client: &search::ArxivClient,
     lit_store: &search::SqliteVecStore,
@@ -1108,29 +1150,53 @@ async fn run_arxiv_lane_for_synthesize(
     // paced slot (1 req/3s courtesy rate), so retrying can never exceed the
     // API rate. Only the first attempt spends budget.
     let search_start = std::time::Instant::now();
-    let search_result = gateway
-        .arxiv_searches
-        .get_or_fetch(query, || {
-            gateway.call(Endpoint::ArxivSearch, || async {
-                client.search_up_to(query, top_k).await.map_err(|e| {
-                    let msg = e.to_string();
-                    if live_lane_error_is_transient(&msg) {
-                        search::RetryAdvice::Retry { error: msg, retry_after: None }
-                    } else {
-                        search::RetryAdvice::Fatal(msg)
-                    }
+    let ask = |expression: String| async move {
+        gateway
+            .arxiv_searches
+            .get_or_fetch(&expression, || {
+                gateway.call(Endpoint::ArxivSearch, || async {
+                    client.search_up_to(&expression, top_k).await.map_err(|e| {
+                        let msg = e.to_string();
+                        if live_lane_error_is_transient(&msg) {
+                            search::RetryAdvice::Retry { error: msg, retry_after: None }
+                        } else {
+                            search::RetryAdvice::Fatal(msg)
+                        }
+                    })
                 })
             })
-        })
-        .await;
-    let arxiv_results = match search_result {
-        Ok(r) => r,
-        Err(e) => {
-            let r = format!("arxiv search failed: {e}");
-            tracing::warn!(error = %e, "synthesize: arxiv search failed");
-            return (vec![], Some(r));
-        }
+            .await
     };
+    let by_id = |p: &search::ArxivResult| p.arxiv_id.clone();
+    let forms: Vec<_> = queries.iter().filter_map(|q| search::ArxivQuery::from_text(q)).collect();
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut strict = Vec::new();
+    for form in &forms {
+        match ask(form.strict.clone()).await {
+            Ok(papers) => strict.push(papers),
+            Err(e) => errors.push(e),
+        }
+    }
+    let mut arxiv_results = search::merge_ranked(strict, by_id);
+    // Too few papers match every term: accept any term, ranked below them. A
+    // failure is not a lack of matches, so it does not set this off.
+    if errors.is_empty() && arxiv_results.len() < ARXIV_ENOUGH.min(top_k) {
+        let mut broad = Vec::new();
+        for expression in forms.iter().filter_map(|f| f.broad.clone()) {
+            match ask(expression).await {
+                Ok(papers) => broad.push(papers),
+                Err(e) => errors.push(e),
+            }
+        }
+        arxiv_results.extend(search::merge_ranked(broad, by_id));
+        arxiv_results = search::merge_ranked(vec![arxiv_results], by_id);
+    }
+    arxiv_results.truncate(top_k);
+    let notice = live_lane_notice("arXiv", queries.len(), arxiv_results.len(), &errors);
+    if let Some(notice) = &notice {
+        tracing::warn!(notice = %notice, "synthesize: arxiv lane lost ground");
+    }
     tracing::info!(
         target: "ttd_perf",
         n_results = arxiv_results.len(),
@@ -1139,7 +1205,7 @@ async fn run_arxiv_lane_for_synthesize(
     );
 
     if arxiv_results.is_empty() {
-        return (vec![], None);
+        return (vec![], notice);
     }
 
     if let Some(pool) = lit_pool {
@@ -1196,7 +1262,7 @@ async fn run_arxiv_lane_for_synthesize(
         })
         .collect();
 
-    (hits, None)
+    (hits, notice)
 }
 
 /// S2 lane — abstract-first, skip-if-ingested, canonical keying.
@@ -1217,7 +1283,7 @@ fn live_lane_error_is_transient(msg: &str) -> bool {
 }
 
 async fn run_s2_lane_for_synthesize(
-    query: &str,
+    queries: &[String],
     top_k: usize,
     s2_client: &search::S2Client,
     lit_pool: Option<&sqlx::SqlitePool>,
@@ -1233,23 +1299,28 @@ async fn run_s2_lane_for_synthesize(
     // One call may return up to 100 papers for the same price, so ask for as
     // many as Stage 0 does: the two share answers.
     let limit = top_k.max(search::ExploreConfig::default().seed_search_limit);
-    let search_result = gateway
-        .s2_searches
-        .get_or_fetch(query, || {
-            gateway.call(search::Endpoint::S2, || async {
-                s2_client.search_papers(query, limit).await.map_err(|e| e.into_retry_advice())
+    let mut errors: Vec<String> = Vec::new();
+    let mut answers = Vec::new();
+    for query in queries {
+        let answer = gateway
+            .s2_searches
+            .get_or_fetch(query, || {
+                gateway.call(search::Endpoint::S2, || async {
+                    s2_client.search_papers(query, limit).await.map_err(|e| e.into_retry_advice())
+                })
             })
-        })
-        .await;
-    let mut papers = match search_result {
-        Ok(r) => r,
-        Err(e) => {
-            let r = format!("S2 search failed: {e}");
-            tracing::warn!(error = %e, "synthesize: S2 search failed");
-            return (vec![], Some(r));
+            .await;
+        match answer {
+            Ok(papers) => answers.push(papers),
+            Err(e) => errors.push(e),
         }
-    };
+    }
+    let mut papers = search::merge_ranked(answers, |p| p.s2_id.clone());
     papers.truncate(top_k);
+    let notice = live_lane_notice("Semantic Scholar", queries.len(), papers.len(), &errors);
+    if let Some(notice) = &notice {
+        tracing::warn!(notice = %notice, "synthesize: S2 lane lost ground");
+    }
 
     let canonical_id = |p: &search::S2PaperFull| -> String {
         match &p.arxiv_id {
@@ -1314,7 +1385,7 @@ async fn run_s2_lane_for_synthesize(
         })
         .collect();
 
-    (hits, None)
+    (hits, notice)
 }
 
 // ── Citation metadata ──────────────────────────────────────────────────────
@@ -1465,14 +1536,22 @@ pub async fn run_review(
     } else {
         // Stage 0: citation-graph exploration (S2-driven). Skipped under
         // corpus-only (no web), and a cheap no-op when S2 is disabled (enrich
-        // returns empty).
+        // returns empty). Its short queries also drive the first live search.
+        let mut live_queries = vec![trimmed.clone()];
+        let mut query_notice = None;
         if opts.scope == Scope::CorpusPlusWeb {
             let stage0_start = std::time::Instant::now();
             let explore_cfg = search::ExploreConfig::from_env();
-            let seed_queries = decompose_seed_queries(&executor, &trimmed, model).await;
+            live_queries = decompose_seed_queries(&executor, &trimmed, model).await;
+            if live_queries == [trimmed.clone()] {
+                query_notice = Some(
+                    "the question was not split into short queries — live search used it whole"
+                        .to_string(),
+                );
+            }
             let stats = search::explore_from_queries(
                 &trimmed,
-                &seed_queries,
+                &live_queries,
                 &explore_cfg,
                 ctx.s2_client.as_ref(),
                 &ctx.gateway,
@@ -1503,7 +1582,8 @@ pub async fn run_review(
 
         // Call site 1: initial-panel fusion (policy set by scope).
         let (fused_hits, fusion_notice, promotion_handles) =
-            run_three_lane_fusion(ctx, &trimmed, top_k, live_policy).await;
+            run_fusion_with_live_queries(ctx, &trimmed, &live_queries, top_k, live_policy).await;
+        let fusion_notice = fold_reason(query_notice, fusion_notice);
         tracing::info!(
             target: "ttd_perf",
             run_id = %run_id,

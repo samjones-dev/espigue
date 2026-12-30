@@ -59,6 +59,77 @@ pub struct ArxivFullText {
     pub had_ar5iv: bool,
 }
 
+// ── Query builder ─────────────────────────────────────────────────────────
+
+/// Words that carry no topic. arXiv joins bare words with `OR`, so each one of
+/// these left in a query matches most of the archive.
+const STOP_WORDS: &[&str] = &[
+    "a", "about", "across", "after", "all", "among", "an", "and", "any", "are", "as", "at", "be",
+    "been", "before", "being", "between", "both", "but", "by", "can", "could", "did", "do", "does",
+    "during", "each", "for", "from", "had", "has", "have", "how", "if", "in", "into", "is", "it",
+    "its", "may", "might", "more", "most", "not", "of", "on", "or", "other", "our", "over",
+    "should", "so", "some", "such", "than", "that", "the", "their", "them", "then", "there",
+    "these", "they", "this", "those", "through", "to", "under", "using", "versus", "via", "vs",
+    "was", "we", "were", "what", "when", "where", "whether", "which", "while", "who", "why",
+    "will", "with", "within", "without", "would",
+];
+
+/// Above this many terms an `AND` query matches almost nothing.
+const MAX_AND_TERMS: usize = 5;
+
+/// One search in arXiv's query syntax.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArxivQuery {
+    /// Try this first: every term must match, when there are few enough.
+    pub strict: String,
+    /// Any term may match. `None` when `strict` already allows that.
+    pub broad: Option<String>,
+}
+
+impl ArxivQuery {
+    /// Build a query from free text: drop stop words, search quoted and
+    /// hyphenated words as phrases. `None` when nothing is left to search for.
+    pub fn from_text(text: &str) -> Option<Self> {
+        fn split(s: &str) -> Vec<&str> {
+            s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect()
+        }
+        let mut terms: Vec<String> = Vec::new();
+        let mut add = |words: Vec<&str>| {
+            let term = match words.as_slice() {
+                [] => return,
+                [word] => format!("all:{}", word.to_lowercase()),
+                phrase => format!("all:\"{}\"", phrase.join(" ").to_lowercase()),
+            };
+            if !terms.contains(&term) {
+                terms.push(term);
+            }
+        };
+        // Every second piece sits between quotes. An unclosed quote is not one.
+        let pieces: Vec<&str> = text.split('"').collect();
+        for (i, piece) in pieces.iter().enumerate() {
+            if i % 2 == 1 && i + 1 < pieces.len() {
+                add(split(piece));
+                continue;
+            }
+            for word in piece.split(|c: char| !c.is_alphanumeric() && c != '-') {
+                let parts = split(word);
+                let topic = |w: &&str| {
+                    w.chars().count() > 1 && !STOP_WORDS.contains(&w.to_lowercase().as_str())
+                };
+                if parts.len() > 1 || parts.iter().all(topic) {
+                    add(parts);
+                }
+            }
+        }
+        let any = terms.join(" OR ");
+        match terms.len() {
+            0 => None,
+            2..=MAX_AND_TERMS => Some(Self { strict: terms.join(" AND "), broad: Some(any) }),
+            _ => Some(Self { strict: any, broad: None }),
+        }
+    }
+}
+
 // ── Config + client ────────────────────────────────────────────────────────
 
 /// Configuration knobs for the arxiv/ar5iv client.
@@ -705,5 +776,42 @@ mod tests {
         assert_eq!(strip_arxiv_id("http://arxiv.org/abs/2105.14103"), "2105.14103");
         assert_eq!(strip_arxiv_id("http://arxiv.org/abs/1706.03762v5"), "1706.03762");
         assert_eq!(strip_arxiv_id("2105.14103"), "2105.14103");
+    }
+
+    #[test]
+    fn query_drops_stop_words_and_keeps_phrases() {
+        let q = ArxivQuery::from_text("How does sleep affect the \"working memory\" of night-shift nurses?")
+            .unwrap();
+        assert_eq!(
+            q.strict,
+            "all:sleep AND all:affect AND all:\"working memory\" AND all:\"night shift\" AND all:nurses"
+        );
+        assert_eq!(q.broad.unwrap(), q.strict.replace(" AND ", " OR "));
+    }
+
+    /// A long query cannot match on every term, so it goes straight to `OR`:
+    /// one call, not two.
+    #[test]
+    fn long_query_has_no_strict_form() {
+        let q = ArxivQuery::from_text(
+            "What is known about how the loss of sleep in early childhood changes memory, \
+             attention and mood in the years that follow?",
+        )
+        .unwrap();
+        assert_eq!(q.broad, None);
+        for term in q.strict.split(" OR ") {
+            let word = term.strip_prefix("all:").unwrap();
+            assert!(!STOP_WORDS.contains(&word), "stop word {word:?} in {}", q.strict);
+        }
+        assert!(q.strict.starts_with("all:known OR all:loss OR all:sleep"), "{}", q.strict);
+    }
+
+    #[test]
+    fn query_edge_cases() {
+        assert_eq!(ArxivQuery::from_text("how is it?"), None);
+        let one = ArxivQuery::from_text("sleep Sleep").unwrap();
+        assert_eq!((one.strict.as_str(), one.broad), ("all:sleep", None));
+        // An unclosed quote does not swallow the rest of the query.
+        assert_eq!(ArxivQuery::from_text("sleep \"loss").unwrap().strict, "all:sleep AND all:loss");
     }
 }

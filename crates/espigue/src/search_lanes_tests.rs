@@ -172,7 +172,7 @@ async fn arxiv_lane_returns_the_feed_in_feed_order() {
     .await;
 
     let (hits, degraded) = run_arxiv_lane_for_synthesize(
-        "bee waggle dance",
+        &["bee waggle dance".to_string()],
         7,
         &r.ctx.arxiv_client,
         &r.ctx.lit_store,
@@ -260,4 +260,116 @@ async fn repeat_searches_cost_one_outside_call() {
 
     assert_eq!(r.s2.received_requests().await.unwrap().len(), 1);
     assert_eq!(r.arxiv.received_requests().await.unwrap().len(), 1);
+}
+
+// ── #37: the first search sends short queries ──────────────────────────────
+
+/// Answers the seed-query task and refuses every other one, so a review runs
+/// as far as its first search and then stops.
+struct SplitsTheQuestion(&'static str);
+
+#[async_trait::async_trait]
+impl AgentExecutor for SplitsTheQuestion {
+    async fn execute(
+        &self,
+        _agent: &base::identity::AgentId,
+        _prompt: &str,
+        _model: &str,
+        task: &str,
+    ) -> AlzinaResult<String> {
+        if task == "seed_query_decompose" {
+            return Ok(self.0.to_string());
+        }
+        Err(base::error::AlzinaError::Search(base::error::SearchDetail {
+            message: "test executor stops here".into(),
+            degraded: true,
+            degradation_reason: None,
+        }))
+    }
+}
+
+/// The search terms each request sent, decoded.
+async fn sent(server: &MockServer, param: &str) -> Vec<String> {
+    let requests = server.received_requests().await.unwrap();
+    requests
+        .iter()
+        .filter_map(|r| r.url.query_pairs().find(|(k, _)| k == param).map(|(_, v)| v.into_owned()))
+        .collect()
+}
+
+const FIVE_PAPERS: &[(&str, &str)] = &[
+    ("2401.00001", "one"),
+    ("2401.00002", "two"),
+    ("2401.00003", "three"),
+    ("2401.00004", "four"),
+    ("2401.00005", "five"),
+];
+
+#[tokio::test]
+async fn first_search_sends_the_short_queries_never_the_question() {
+    let mut r = rig(20).await;
+    r.ctx.executor = Arc::new(SplitsTheQuestion("bee waggle dance\nhoneybee foraging"));
+    mount_arxiv(&r.arxiv, feed(FIVE_PAPERS)).await;
+    mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
+
+    let question = "How does the waggle dance of the bee tell the hive about food?";
+    let _ = run_review(question, &ReviewOptions::default(), &r.ctx).await;
+
+    assert_eq!(
+        sent(&r.arxiv, "search_query").await,
+        ["all:bee AND all:waggle AND all:dance", "all:honeybee AND all:foraging"]
+    );
+    // Stage 0 asked first, and the first search reused its answers.
+    assert_eq!(sent(&r.s2, "query").await, ["bee waggle dance", "honeybee foraging"]);
+}
+
+/// Few strict matches: the lane searches again for any term, and ranks those
+/// papers below the strict ones.
+#[tokio::test]
+async fn thin_strict_search_falls_back_to_any_term() {
+    let r = rig(5).await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::query_param("search_query", "all:bee AND all:dance"))
+        .respond_with(feed(&[("2401.00005", "five")]))
+        .mount(&r.arxiv)
+        .await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::query_param("search_query", "all:bee OR all:dance"))
+        .respond_with(feed(FIVE_PAPERS))
+        .mount(&r.arxiv)
+        .await;
+
+    let (hits, notice) = run_arxiv_lane_for_synthesize(
+        &["bee dance".to_string()],
+        10,
+        &r.ctx.arxiv_client,
+        &r.ctx.lit_store,
+        r.ctx.embedder.as_ref(),
+        Some(r.ctx.lit_pool.as_ref()),
+        &r.ctx.gateway,
+    )
+    .await;
+    assert_eq!(notice, None);
+    let got: Vec<_> = hits.iter().map(|h| h.title.as_str()).collect();
+    assert_eq!(got, ["five", "one", "two", "three", "four"]);
+}
+
+/// A service that finds nothing for every short query says so, and the run's
+/// notice carries it.
+#[tokio::test]
+async fn silent_service_is_named_in_the_notice() {
+    let r = rig(20).await;
+    mount_arxiv(&r.arxiv, feed(FIVE_PAPERS)).await;
+    mount_s2(&r.s2, s2_reply(&[])).await;
+
+    let queries = ["bee dance".to_string(), "honeybee foraging".to_string()];
+    let (hits, notice, _) =
+        run_fusion_with_live_queries(&r.ctx, "bees?", &queries, 10, RetrievalPolicy::Live).await;
+    assert_eq!(hits.len(), 5);
+    let notice = notice.unwrap_or_default();
+    assert!(
+        notice.contains("Semantic Scholar found nothing for any of 2 queries"),
+        "{notice:?}"
+    );
+    assert!(!notice.contains("arXiv"), "{notice:?}");
 }

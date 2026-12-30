@@ -110,6 +110,33 @@ struct AccRow {
     content_preview: String,
 }
 
+/// Merge one service's answers to several queries into one ranked lane.
+///
+/// A paper counts once, at its best rank, so each query's top paper comes
+/// before any query's second. Ties go to the paper that more queries found,
+/// then to the earlier query.
+pub fn merge_ranked<T>(answers: Vec<Vec<T>>, id: impl Fn(&T) -> String) -> Vec<T> {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    // (best rank, queries that found it, paper)
+    let mut merged: Vec<(usize, usize, T)> = Vec::new();
+    for answer in answers {
+        for (rank, paper) in answer.into_iter().enumerate() {
+            match index.get(&id(&paper)) {
+                Some(&i) => {
+                    merged[i].0 = merged[i].0.min(rank);
+                    merged[i].1 += 1;
+                }
+                None => {
+                    index.insert(id(&paper), merged.len());
+                    merged.push((rank, 1, paper));
+                }
+            }
+        }
+    }
+    merged.sort_by_key(|(rank, found_by, _)| (*rank, std::cmp::Reverse(*found_by)));
+    merged.into_iter().map(|(_, _, paper)| paper).collect()
+}
+
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /// Fuse three retrieval lanes via RRF into a single ranked list.
@@ -896,5 +923,12 @@ mod tests {
             r.contains("arxiv fetch failed"),
             "lane reason must appear in folded reason: {r}"
         );
+    }
+
+    #[test]
+    fn merge_ranked_interleaves_queries_and_prefers_agreement() {
+        let answers = vec![vec!["a", "b", "c"], vec!["d", "c"], vec!["e", "b", "d"]];
+        // d is first for one query and also found by another, so it leads.
+        assert_eq!(merge_ranked(answers, |p| p.to_string()), ["d", "a", "e", "b", "c"]);
     }
 }

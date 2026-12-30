@@ -94,7 +94,7 @@ pub use s2_enrichment::{
 // hybrid.rs is NOT modified — the RRF math is inlined here.
 pub mod lit_fusion;
 pub use lit_fusion::{
-    ArxivHit, FusedHit, RRF_K_DEFAULT, S2Hit, apply_rerank, fuse_rrf_three_lane, gate_fused,
+    ArxivHit, FusedHit, RRF_K_DEFAULT, S2Hit, apply_rerank, fuse_rrf_three_lane, gate_fused, merge_ranked,
 };
 
 // ── Phase 21 Plan 03 module registrations ────────────────────────────────
@@ -125,7 +125,7 @@ pub use pdf_fetch::{PdfFetchConfig, fetch_pdf_bytes, pdftotext_extract};
 // `arxiv` provides ArxivClient (Atom search + ar5iv full-text fetch +
 // rate-limit + loud degradation) modelled on `s2_enrichment.rs`.
 pub mod arxiv;
-pub use arxiv::{ArxivClient, ArxivConfig, ArxivFullText, ArxivResult};
+pub use arxiv::{ArxivClient, ArxivConfig, ArxivFullText, ArxivQuery, ArxivResult};
 
 // `lit_chunking` provides section-aware HTML chunker returning Vec<LitChunk>
 // with paragraph fallback. New code — not the generic chunking.rs token-window
