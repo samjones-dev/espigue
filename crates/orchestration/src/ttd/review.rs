@@ -223,6 +223,10 @@ fn trust_section(
         [one] => format!(" Finding {one} has none."),
         [rest @ .., last] => format!(" Findings {} and {last} have none.", rest.join(", ")),
     };
+    let unknown = match references.iter().filter(|r| r.full_text.is_none()).count() {
+        0 => String::new(),
+        n => format!(" For {n} it is not known what the run had."),
+    };
     let abstracts = references.iter().filter(|r| r.full_text == Some(false)).count();
     let collected = match header.run.papers_collected {
         Some(n) => n.to_string(),
@@ -255,7 +259,7 @@ fn trust_section(
             .to_string(),
         format!(
             "- Papers: {collected} collected, {} cited. For {abstracts} of those cited, the run \
-             had only the abstract.",
+             had only the abstract.{unknown}",
             references.len(),
         ),
     ];

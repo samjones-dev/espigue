@@ -1433,10 +1433,9 @@ async fn fetch_paper_meta(
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!(
-        "SELECT paper_id, title, year, authors, url, fulltext_status = 'indexed' \
-         FROM papers WHERE paper_id IN ({placeholders})"
+        "SELECT paper_id, title, year, authors, url FROM papers WHERE paper_id IN ({placeholders})"
     );
-    let mut q = sqlx::query_as::<_, (String, Option<String>, Option<i64>, String, Option<String>, bool)>(
+    let mut q = sqlx::query_as::<_, (String, Option<String>, Option<i64>, String, Option<String>)>(
         &sql,
     );
     for sid in source_ids {
@@ -1444,9 +1443,15 @@ async fn fetch_paper_meta(
     }
     match q.fetch_all(pool).await {
         Ok(rows) => {
-            for (paper_id, title, year, authors_json, url, full_text) in rows {
+            for (paper_id, title, year, authors_json, url) in rows {
                 let authors: Vec<String> = serde_json::from_str(&authors_json).unwrap_or_default();
-                let full_text = Some(full_text);
+                // The stored text decides: the label can say "indexed" for an abstract.
+                let full_text = search::has_fulltext(pool, &paper_id)
+                    .await
+                    .inspect_err(|e| {
+                        tracing::warn!(paper_id = %paper_id, error = %e, "full text check failed");
+                    })
+                    .ok();
                 map.insert(paper_id, PaperMeta { authors, year, title, url, full_text });
             }
         }
@@ -2993,21 +2998,33 @@ mod tests {
 
     #[tokio::test]
     async fn paper_meta_says_which_papers_were_read_in_full() {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::query(
-            "CREATE TABLE papers (paper_id TEXT PRIMARY KEY, title TEXT NOT NULL, year INTEGER, \
-             authors TEXT NOT NULL, url TEXT NOT NULL, fulltext_status TEXT NOT NULL)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        for (id, status) in [("p1", "indexed"), ("p2", "none"), ("p3", "failed")] {
-            sqlx::query("INSERT INTO papers VALUES (?, 'T', 2024, '[\"Ann Lee\"]', 'u', ?)")
-                .bind(id)
-                .bind(status)
-                .execute(&pool)
-                .await
-                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let ctx = LitContext::open(crate::context::ContextConfig::new(&db, "unused".into()));
+        let pool = ctx.await.unwrap().lit_pool;
+        // p2 is labelled as full text, but only its abstract is stored.
+        for (id, status, section) in
+            [("p1", "indexed", "Method"), ("p2", "indexed", "Abstract"), ("p3", "none", "Abstract")]
+        {
+            sqlx::query(
+                "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at, \
+                 fulltext_status) VALUES (?, 'arxiv', 'T', 'u', '[\"Ann Lee\"]', 'now', ?)",
+            )
+            .bind(id)
+            .bind(status)
+            .execute(pool.as_ref())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO lit_chunks (source_type, source_id, chunk_index, content_preview, \
+                 indexed_at, content, paper_id, section) \
+                 VALUES ('arxiv', 'c', 0, 'x', 'now', 'Some text', ?, ?)",
+            )
+            .bind(id)
+            .bind(section)
+            .execute(pool.as_ref())
+            .await
+            .unwrap();
         }
         let ids = ["p1", "p2", "p3"].map(str::to_string);
         let meta = fetch_paper_meta(&pool, &ids).await;
@@ -3523,6 +3540,8 @@ mod tests {
             "9 paper(s) in this store cannot be found by their abstract",
         ] {
             assert!(result.notice.contains(note), "{note:?} is missing: {}", result.notice);
+            assert!(result.review_markdown.contains(note), "{note:?} is not in review.md");
+            assert!(result.synthesis_yaml.contains(note), "{note:?} is not in synthesis.yaml");
         }
     }
 
