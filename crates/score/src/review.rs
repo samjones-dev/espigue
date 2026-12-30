@@ -89,7 +89,9 @@ impl Review {
             return Err(format!("a quote has the status '{status}', which this tool does not know"));
         }
         if review.claims.iter().flat_map(|c| &c.quotes).all(|q| q.status == "unverified") {
-            return Err("it holds no checked quote, or the field was renamed".into());
+            return Err("it holds no checked quote. If the field was not renamed, the run lost every quote: \
+                        count it as a failure, and do not leave it out of the comparison"
+                .into());
         }
         Ok(review)
     }

@@ -246,6 +246,8 @@ fn a_file_that_cannot_be_counted_is_refused() {
         assert_ne!(yaml, REVIEW, "{what}");
         assert!(Review::parse(&yaml).is_err(), "{what} was counted");
     }
+    let lost_all = REVIEW.replace("  quotes:", "  evidence:");
+    assert!(Review::parse(&lost_all).err().unwrap().contains("count it as a failure"));
 }
 
 /// Three runs of the known review, each altered in the same way.
