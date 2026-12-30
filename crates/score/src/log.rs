@@ -11,7 +11,35 @@ static COLOUR: LazyLock<Regex> = LazyLock::new(|| Regex::new("\x1b\\[[0-9;]*m").
 pub struct RunLog {
     pub run_id: Option<String>,
     pub question: Option<String>,
+    /// How many times a run starts or resumes in this log.
+    pub starts: usize,
+    /// The run grew from a saved one, so the log covers only its later stages.
+    pub resumed: bool,
+    /// Whether the run says it was degraded. Unknown if the log has no end.
+    pub degraded: Option<bool>,
+    span: Option<(Time, Time)>,
     pub readings: Readings,
+}
+
+type Time = DateTime<chrono::FixedOffset>;
+
+impl RunLog {
+    /// Why this log cannot speak for a review, if it cannot. Runs resumed
+    /// from one saved run share its id, so the time decides too.
+    pub fn mismatch(&self, study_id: &str, generated_at: &str) -> Option<String> {
+        let short = self.run_id.as_deref().and_then(|id| id.split('-').next()).unwrap_or("");
+        let written = DateTime::parse_from_rfc3339(generated_at).ok();
+        let inside = self.span.zip(written).is_some_and(|((first, last), t)| first <= t && t <= last);
+        if self.starts != 1 {
+            Some(format!("holds {} run starts, not one", self.starts))
+        } else if self.degraded.is_none() {
+            Some("does not reach the end of the run".into())
+        } else if short.is_empty() || !study_id.ends_with(short) || !inside {
+            Some("belongs to another run".into())
+        } else {
+            None
+        }
+    }
 }
 
 /// The text of `key=` in a log line: up to the closing quote, or to a space.
@@ -43,7 +71,14 @@ pub fn parse(raw: &str) -> RunLog {
         first = first.or(Some(time));
         last = Some(time);
 
-        if line.contains("synthesize: starting") {
+        if line.contains("resume: run restored") {
+            log.starts += 1;
+            log.resumed = true;
+            log.run_id = field(line, "run_id").map(str::to_owned);
+        } else if line.contains("synthesize: completed") {
+            log.degraded = field(line, "degraded").map(|d| d == "true");
+        } else if line.contains("synthesize: starting") {
+            log.starts += 1;
             log.run_id = field(line, "run_id").map(str::to_owned);
             // The question has no quotes around it, so it runs to the next key.
             log.question = line
@@ -67,6 +102,7 @@ pub fn parse(raw: &str) -> RunLog {
     let (Some(first), Some(last)) = (first, last) else {
         return log;
     };
+    log.span = Some((first, last));
     let mut put = |name, value, step| log.readings.insert(name, Reading { value, step });
     put("minutes", (last - first).num_seconds() as f64 / 60.0, 1.0);
     put("failed calls", failed as f64, 1.0);

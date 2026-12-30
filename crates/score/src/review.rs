@@ -22,7 +22,14 @@ pub struct Review {
     pub prompt_version: String,
     #[serde(default, deserialize_with = "null_as_empty")]
     pub code_version: String,
+    pub generated_at: String,
     pub claims: Vec<Claim>,
+    // Not scored. They come after the claims, so a file cut short lacks them.
+    pub narrative: String,
+    pub narrative_statements: Vec<serde::de::IgnoredAny>,
+    /// The last field in the file. The writer leaves it out when it is empty.
+    #[serde(default)]
+    pub gaps: Vec<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -66,8 +73,28 @@ impl Claim {
 }
 
 impl Review {
+    /// Read a review, or say why it cannot be counted. A field that was
+    /// renamed or cut off must not turn into a zero.
     pub fn parse(yaml: &str) -> Result<Self, String> {
-        serde_yaml::from_str(yaml).map_err(|e| e.to_string())
+        let review: Self = serde_yaml::from_str(yaml).map_err(|e| e.to_string())?;
+        if review.claims.is_empty() {
+            return Err("it holds no claims".into());
+        }
+        if review.narrative.trim().is_empty() || review.narrative_statements.is_empty() {
+            return Err("the narrative or its statements are empty, so the file may be cut short".into());
+        }
+        let mut statuses = review.claims.iter().flat_map(|c| &c.quotes).map(|q| q.status.as_str()).peekable();
+        if statuses.peek().is_none() {
+            return Err("no claim has a quote, so the review lost them all or the field was renamed".into());
+        }
+        let known = ["verified", "paraphrased", "absent", "unverified"];
+        if let Some(status) = statuses.find(|s| !known.contains(s)) {
+            return Err(format!("a quote has the status '{status}', which this tool does not know"));
+        }
+        if review.claims.iter().flat_map(|c| &c.quotes).all(|q| q.status == "unverified") {
+            return Err("no quote was ever checked".into());
+        }
+        Ok(review)
     }
 
     pub fn readings(&self) -> Readings {

@@ -8,6 +8,7 @@ use std::process::Command;
 
 const REVIEW: &str = r#"
 study_id: espigue-aaaa1111
+generated_at: 2026-01-01T10:29:59.5Z
 claims:
 - text: Shared memory reduces coordination overhead by 40% in planning tasks.
   sources: [paper:one, paper:two]
@@ -24,6 +25,7 @@ claims:
 narrative: "Shared memory helps (Li et al., 2025; Yang et al., 2026)."
 narrative_statements:
 - {text: "Shared memory helps (Li et al., 2025; Yang et al., 2026).", claim_refs: [C1]}
+gaps: [{description: g}]
 "#;
 
 fn value(r: &Readings, name: &str) -> f64 {
@@ -107,7 +109,7 @@ const LOG: &str = r#"2026-01-01T10:00:00Z  INFO espigue::pipeline: synthesize: s
 2026-01-01T10:03:00Z  WARN espigue::openrouter::retry: OpenRouter request failed (transport); retrying attempt=1
 2026-01-01T10:04:00Z  INFO ttd_perf: ttd_perf: fusion S2 lane n_hits=0 degraded=true duration_ms=5
 2026-01-01T10:05:00Z  INFO ttd_perf: ttd_perf: fusion arxiv lane (search + fetch + embed + persist) n_hits=9 degraded=false duration_ms=5
-2026-01-01T10:30:00Z  INFO espigue::pipeline: synthesize: completed run_id=aaaa1111-22
+2026-01-01T10:30:00Z  INFO espigue::pipeline: synthesize: completed run_id=aaaa1111-22 bib_count=9 degraded=false duration_ms=5
 The review prints here and mentions ttd_perf: claude code call and fusion S2 lane degraded=true.
 "#;
 
@@ -162,14 +164,88 @@ fn the_command_refuses_copies_and_mixed_questions() {
     assert!(!ok && text.contains("different questions"), "{text}");
 }
 
+/// Repeat runs of the later stages grow from one saved run and share its id.
 #[test]
-fn a_log_from_another_run_does_not_lend_its_cost() {
+fn runs_resumed_from_one_saved_run_are_repeats_not_copies() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs: Vec<String> = ["one", "two"].into_iter().zip(["29:59", "28:00"]).map(|(name, time)| {
+        let dir = root.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("synthesis.yaml"), REVIEW.replace("29:59", time)).unwrap();
+        let resumed = LOG.replace("synthesize: starting three-lane fusion + TTD run", "resume: run restored");
+        std::fs::write(dir.join("run.log"), resumed).unwrap();
+        dir.to_str().unwrap().to_owned()
+    }).collect();
+    let (ok, text) = cli(&[&dirs[0], "--vs", &dirs[1]]);
+    assert!(ok && text.contains("| list cost (USD) | 0.25"), "{text}");
+    assert!(text.contains("grew from one saved run") && !text.contains("question is not recorded"), "{text}");
+    assert!(cli(&[&dirs[0]]).1.contains("| resumed | yes |"));
+
+    let full = folder(root.path(), "aaaa0001", "q one");
+    assert!(cli(&[&dirs[0], "--vs", &full]).1.contains("Do not compare cost"));
+}
+
+#[test]
+fn a_log_that_is_not_this_run_does_not_lend_its_cost() {
     let root = tempfile::tempdir().unwrap();
     let a = folder(root.path(), "aaaa0001", "q one");
     assert!(cli(&[&a]).1.contains("list cost"));
-    std::fs::write(root.path().join("aaaa0001/plain.log"), LOG).unwrap();
-    let (_, text) = cli(&[&a]);
-    assert!(text.contains("belongs to another run") && !text.contains("list cost"), "{text}");
+    let own = LOG.replace("aaaa1111", "aaaa0001");
+    let (cut, _) = own.split_once("2026-01-01T10:30").unwrap();
+    for (log, reason) in [
+        (LOG.to_owned(), "belongs to another run"),
+        (own.replace("2026-01-01", "2026-01-02"), "belongs to another run"),
+        (cut.to_owned(), "does not reach the end"),
+        (format!("{own}{own}"), "holds 2 run starts"),
+    ] {
+        std::fs::write(root.path().join("aaaa0001/plain.log"), log).unwrap();
+        let (_, text) = cli(&[&a]);
+        assert!(text.contains(reason) && !text.contains("list cost"), "{reason}: {text}");
+    }
+}
+
+#[test]
+fn a_degraded_run_is_named() {
+    let root = tempfile::tempdir().unwrap();
+    let a = folder(root.path(), "aaaa0001", "q one");
+    let b = folder(root.path(), "aaaa0002", "q one");
+    assert!(cli(&[&b]).1.contains("| degraded | no |"));
+    let bad = LOG.replace("aaaa1111", "aaaa0001").replace("degraded=false duration_ms=5\nThe review", "degraded=true duration_ms=5\nThe review");
+    std::fs::write(root.path().join("aaaa0001/plain.log"), bad.replace("shared memory in teams", "q one")).unwrap();
+    assert!(cli(&[&a]).1.contains("| degraded | yes |"));
+    assert!(cli(&[&a, "--vs", &b]).1.contains("Degraded runs: aaaa0001."));
+}
+
+#[test]
+fn a_file_without_its_last_list_is_pointed_out() {
+    let root = tempfile::tempdir().unwrap();
+    let a = folder(root.path(), "aaaa0001", "q one");
+    assert!(!cli(&[&a]).1.contains("cut short"));
+    let cut = REVIEW.replace("aaaa1111", "aaaa0001").replace("gaps: [{description: g}]\n", "");
+    std::fs::write(root.path().join("aaaa0001/synthesis.yaml"), cut).unwrap();
+    assert!(cli(&[&a]).1.contains("cut short"));
+}
+
+#[test]
+fn a_file_that_cannot_be_counted_is_refused() {
+    let quote = "status: verified";
+    let cut = REVIEW.split_once("narrative_statements").unwrap().0;
+    for (what, yaml) in [
+        ("quotes renamed", REVIEW.replace("  quotes:", "  evidence:")),
+        ("status missing", REVIEW.replace("status: verified, ", "")),
+        ("status renamed", REVIEW.replace(quote, "state: verified")),
+        ("status unknown", REVIEW.replace(quote, "status: verified-normalized")),
+        ("status in capitals", REVIEW.replace(quote, "status: Verified")),
+        ("never checked", REVIEW.replace(quote, "status: unverified").replace("status: absent", "status: unverified")),
+        ("sources missing", REVIEW.replace("  sources: [paper:three]\n", "")),
+        ("cut late", cut.to_owned()),
+        ("cut early", REVIEW[..REVIEW.find("Validators").unwrap()].to_owned()),
+        ("no claims", format!("{}claims: []\n{}", REVIEW.split_once("claims:").unwrap().0, &REVIEW[REVIEW.find("narrative:").unwrap()..])),
+        ("empty", String::new()),
+    ] {
+        assert_ne!(yaml, REVIEW, "{what}");
+        assert!(Review::parse(&yaml).is_err(), "{what} was counted");
+    }
 }
 
 /// Three runs of the known review, each altered in the same way.

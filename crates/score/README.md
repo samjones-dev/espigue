@@ -10,7 +10,11 @@ cargo run -p score -- examples/reviews/*.yaml
 cargo run -p score -- old1 old2 old3 --vs new1 new2 new3 --decide "pairs with verified quote %"
 ```
 
-A run is a `synthesis.yaml` file, or a folder that holds one. If `plain.log` or `run.log` sits next to `synthesis.yaml`, the cost comes from there.
+A run is a `synthesis.yaml` file, or a folder that holds one. If `plain.log` or `run.log` sits next to `synthesis.yaml`, the cost comes from there. The log must be complete, hold one run, and match the review by run id and time. Otherwise the tool says so and ignores it.
+
+Runs resumed from one saved run share its id. They count as repeats, but their spread leaves out the noise of the stages that they share.
+
+The tool refuses a file that it cannot count: without claims, quotes or a narrative, or with a quote status that it does not know. It points out a file without gaps, its last list, because that file may be cut short. It prints whether each run was degraded, or `?` when no log says so.
 
 ## Counts
 

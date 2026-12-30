@@ -14,8 +14,11 @@ MEASURE is a name from the first column. Choose one or two before you make the r
 
 struct Run {
     name: String,
+    yaml: String,
     review: Review,
     question: Option<String>,
+    resumed: Option<bool>,
+    degraded: Option<bool>,
     readings: Readings,
 }
 
@@ -26,19 +29,19 @@ fn load(arg: &str) -> Result<Run, String> {
     let yaml = read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let review = Review::parse(&yaml).map_err(|e| format!("{}: {e}", file.display()))?;
     let mut readings = review.readings();
+    if review.gaps.is_empty() {
+        eprintln!("note: {} has no gaps, its last list. The claims were counted, but the file may be cut short.", file.display());
+    }
 
-    let mut question = None;
+    let (mut question, mut resumed, mut degraded) = (None, None, None);
     let log_file = ["plain.log", "run.log"].map(|n| file.with_file_name(n)).into_iter().find(|p| p.is_file());
     if let Some(path) = log_file.filter(|_| file.ends_with("synthesis.yaml")) {
         let log = log::parse(&read(&path).map_err(|e| format!("{}: {e}", path.display()))?);
-        // study_id ends in the first part of the run id. A log left behind by
-        // another run must not lend this review its cost.
-        let short = log.run_id.as_deref().and_then(|id| id.split('-').next()).unwrap_or("");
-        if !short.is_empty() && review.study_id.ends_with(short) {
-            question = log.question;
-            readings.extend(log.readings);
+        if let Some(reason) = log.mismatch(&review.study_id, &review.generated_at) {
+            eprintln!("note: {} is ignored, because it {reason}", path.display());
         } else {
-            eprintln!("note: {} belongs to another run, so it is ignored", path.display());
+            (question, resumed, degraded) = (log.question, Some(log.resumed), log.degraded);
+            readings.extend(log.readings);
         }
     }
 
@@ -48,12 +51,18 @@ fn load(arg: &str) -> Result<Run, String> {
         Some(name) => name.to_owned(),
         None => folder.unwrap_or(stem),
     };
-    Ok(Run { name, review, question, readings })
+    Ok(Run { name, yaml, review, question, resumed, degraded, readings })
 }
 
 fn table(runs: &[Run]) {
     println!("| measure |{}", runs.iter().map(|r| format!(" {} |", r.name)).collect::<String>());
     println!("| --- |{}", " ---: |".repeat(runs.len()));
+    let yes_no = |label: &str, get: fn(&Run) -> Option<bool>| {
+        let cell = |r| get(r).map_or(" ? |", |yes| if yes { " yes |" } else { " no |" });
+        println!("| {label} |{}", runs.iter().map(cell).collect::<String>());
+    };
+    yes_no("degraded", |r| r.degraded);
+    yes_no("resumed", |r| r.resumed);
     for m in MEASURES {
         if runs.iter().all(|r| !r.readings.contains_key(m)) {
             continue;
@@ -142,7 +151,25 @@ fn warnings(a: &[Run], b: &[Run]) -> Vec<String> {
     if settings_changed.len() > 1 {
         out.push(format!("More than one thing changed: {}. The cause is not known.", settings_changed.join(", ")));
     }
-    if a.iter().chain(b).any(|r| r.question.is_none()) {
+    let runs = || a.iter().chain(b);
+    let names = |wanted: fn(&Run) -> bool| runs().filter(|r| wanted(r)).map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ");
+    let degraded = names(|r| r.degraded == Some(true));
+    if !degraded.is_empty() {
+        out.push(format!("Degraded runs: {degraded}. A stage or a source failed there."));
+    }
+    let unknown = names(|r| r.degraded.is_none());
+    if !unknown.is_empty() {
+        out.push(format!("No usable log, so it is not known whether these runs were degraded: {unknown}."));
+    }
+    let resumed = runs().filter(|r| r.resumed == Some(true)).count();
+    if resumed > 0 && resumed < runs().count() {
+        out.push("Some runs were resumed, and their logs cover only the later stages. Do not compare cost.".into());
+    }
+    let ids: BTreeSet<_> = runs().map(|r| &r.review.study_id).collect();
+    if ids.len() < runs().count() {
+        out.push("Some runs grew from one saved run, so the spread leaves out the noise of its earlier stages.".into());
+    }
+    if ids.len() > 1 && runs().any(|r| r.question.is_none()) {
         out.push("The question is not recorded for every run. Check that both groups answer the same one.".into());
     }
     if a.len() != b.len() {
@@ -189,8 +216,8 @@ fn run(args: Args) -> Result<(), String> {
 
     // A copy of a run looks like a repeat with no noise.
     let mut seen = BTreeSet::new();
-    if let Some(twin) = a.iter().chain(&b).find(|r| !seen.insert(&r.review.study_id)) {
-        return Err(format!("{} appears twice ({}). A copy is not a repeat run.", twin.name, twin.review.study_id));
+    if let Some(twin) = a.iter().chain(&b).find(|r| !seen.insert(&r.yaml)) {
+        return Err(format!("{} appears twice. A copy is not a repeat run.", twin.name));
     }
     let questions: BTreeSet<_> = a.iter().chain(&b).filter_map(|r| r.question.as_deref()).collect();
     if questions.len() > 1 {
