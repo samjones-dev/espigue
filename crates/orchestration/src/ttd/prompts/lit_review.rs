@@ -238,12 +238,12 @@ Output ONLY the XML block below. No preamble, no commentary, no markdown code fe
 CRITICAL CONSTRAINTS:
 - Every claim MUST have at least one `<source id="..."/>` and preserve its `<node_refs>` \
 (a claim whose quotes all come from `retrieved (no graph node)` sources omits `<node_refs>`).
-- Every claim SHOULD carry one `<quote>` for each paper in its `<sources>`.
+- Give a paper in `<sources>` a `<quote>` where a passage of it shows what the claim uses it for, \
+and none where no passage does.
 - Each `<quote>` MUST be copied character-for-character from the '## Quote evidence' \
 section. A quote from a graph node carries both `source` (the paper id) and `node` (the \
 node id); a quote from a source marked `retrieved (no graph node)` carries `source` only. \
-Do NOT invent quotes or node ids; if no evidence passage from a paper supports the claim, omit \
-the quote for that paper.
+Do NOT invent quotes or node ids.
 - support_level MUST be exactly one of: established, converging, contested, emerging, single-source.
 - evidence_grade MUST be exactly one of: strong, moderate, weak, anecdotal.
 - gap type MUST be exactly one of: epistemic, empirical, methodological, theoretical.
@@ -1032,16 +1032,16 @@ plus quotes from retrieved sources marked `retrieved (no graph node)`.
 
 ## Quote authoring rules
 
-For every claim you author, take EACH paper that the claim cites in turn: look it up in the \
-'## Quote evidence' section, find the node under it whose quote best supports the claim, and \
-copy one verbatim quote from that paper into the claim, tagging it with that node id: \
-`<quote source="PAPER_ID" node="NODE_ID">copied text</quote>`. A claim that cites three \
-papers carries up to three quotes, one for each. Copy \
+For every claim you author, take EACH paper that the claim cites in turn and look it up in the \
+'## Quote evidence' section. Where one of its passages shows what the claim uses that paper for, \
+copy that passage into the claim, one for each paper, tagging it with its node id: \
+`<quote source="PAPER_ID" node="NODE_ID">copied text</quote>`. Where none does, cite the paper \
+without a quote, or drop it from this claim if it adds nothing to it. A quote that is only about \
+the same topic is worse than none: the reader takes a quoted paper as checked. Copy enough of the \
+passage that it shows the point by itself. Copy \
 character-for-character — quotes are checked mechanically. Set the claim's \
 `<node_refs>` to the node id(s) you quoted from. Do NOT invent quotes or copy \
-from anywhere else. If a cited paper has no passage that genuinely supports the claim, \
-omit the quote for that paper (one is attached deterministically \
-afterwards where possible) — never fabricate one.
+from anywhere else, and never fabricate one.
 
 Evidence sources marked `retrieved (no graph node)` are first-class: do NOT drop \
 or down-rank a claim because its source is retrieved rather than graph-anchored. \
@@ -1062,7 +1062,8 @@ for a retrieved quote.
 
 ## Merge rules
 
-- Preserve the UNION of sources across all candidates for each claim.
+- Preserve the UNION of sources across all candidates for each claim, except a paper that adds
+  nothing to the claim.
 - When candidates disagree on support_level for the same claim, choose the level \
   best supported by the evidence_grade of the sourcing papers — not by candidate rank.
 - Preserve all lineage, method, year, and evidence_grade fields from the best-evidenced candidate.
@@ -1247,7 +1248,8 @@ character-for-character: quotes are checked mechanically. If a paper has no pass
 that bears on this review, leave the paper out. Never fabricate a quote.
 A block marked `abstract` or `opening of the paper` has no node. Quote its text with
 `source=` only: `<quote source="PAPER_ID">copied text</quote>`.
-Also back a claim that cites a paper but has no quote from it, where a node shows it.
+Copy enough of the passage that it shows the point by itself. A passage that is only
+about the same topic as a claim does not back it: leave the paper out of that claim.
 
 {node_evidence}
 
@@ -2448,6 +2450,7 @@ mod tests {
         assert!(!prompt.contains("## Depth of each claim"), "must not ask for long claims");
         assert!(!prompt.contains("<synthesis>"), "must not show the full-synthesis schema");
         assert!(prompt.contains("what the paper itself did or found"), "background is not a result");
+        assert!(prompt.contains("leave the paper out of that claim"), "a quote must not fill a slot");
         assert!(prompt.contains("sentence as a second `<quote>`"), "a true number needs a way in");
         // Missing paper title/year present
         assert!(prompt.contains("Methane from permafrost"), "missing missing paper title");
@@ -2523,6 +2526,9 @@ mod tests {
             render_synthesis_merger_v2(&[&synthesis], "q", "400", "", &std::collections::BTreeMap::new());
         assert!(prompt.contains("EACH paper that the claim cites"));
         assert!(!prompt.contains("ONE verbatim quote"), "one quote for a whole claim is the old rule");
+        // A quote that shows nothing of the claim hides that the paper is unchecked.
+        assert!(prompt.contains("cite the paper \\\nwithout a quote"), "a quote must not fill a slot");
+        assert!(prompt.contains("and none where no passage does"), "nor in the schema");
 
         let example = crate::ttd::stages::synthesis::parse_synthesis_xml(
             V2_MERGER_SCHEMA, "m", "v", crate::ttd::term_sheet::PromptProfile::V2LitReview,
