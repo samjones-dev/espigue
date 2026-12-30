@@ -2587,6 +2587,51 @@ mod tests {
             assert!(lost[0].contains("trajectory 2 final re-score"), "{lost:?}");
         }
 
+        /// Gap resolve asks again when the first reply is unusable. A refusal of
+        /// that second call must come up typed too, not as a heuristic draft.
+        #[tokio::test]
+        async fn refused_second_resolve_call_is_reported() {
+            use crate::ttd::artifact::{ArgumentationGraph, SynthesisArtifact};
+            use crate::ttd::stages::{graph::*, synthesis::*};
+            use crate::ttd::term_sheet::PromptProfile;
+
+            struct RefusesSecond(AtomicUsize);
+            #[async_trait]
+            impl AgentExecutor for RefusesSecond {
+                async fn execute(
+                    &self,
+                    _a: &base::identity::AgentId,
+                    _i: &str,
+                    _m: &str,
+                    _t: &str,
+                ) -> base::AlzinaResult<String> {
+                    match self.0.fetch_add(1, Ordering::SeqCst) {
+                        0 => Ok("no xml here".into()),
+                        _ => Err(AlzinaError::AccountRejected("HTTP 402".into())),
+                    }
+                }
+            }
+            let c = TtdConfig::default();
+            let f = FitnessEval::new(vec![]);
+            let gaps = [IdentifiedGap { description: "g".into(), query: "q".into() }];
+            let hits = [RetrievedContext { source_id: "s".into(), content: "c".into(), section: None }];
+            let profile = PromptProfile::V3LitReviewLong;
+
+            let ex: Arc<dyn AgentExecutor> = Arc::new(RefusesSecond(AtomicUsize::new(0)));
+            let graph = ArgumentationGraph::new("s", "r", "q", "m", "v");
+            let stage1 = GraphGapResolve { agent_id: "a".into(), model: "m".into(), profile }
+                .resolve(&graph, &f, &gaps, &hits, &ex, &c)
+                .await;
+            assert!(matches!(&stage1, Err(e) if e.is_account_rejected()), "{stage1:?}");
+
+            let ex: Arc<dyn AgentExecutor> = Arc::new(RefusesSecond(AtomicUsize::new(0)));
+            let synthesis = SynthesisArtifact::new("s", "r", "q", "m", "v");
+            let stage2 = SynthesisGapResolve { agent_id: "a".into(), model: "m".into(), profile }
+                .resolve(&synthesis, &f, &gaps, &hits, &ex, &c)
+                .await;
+            assert!(matches!(&stage2, Err(e) if e.is_account_rejected()), "{stage2:?}");
+        }
+
         /// The judges turn an ordinary failure into "no score". A refused account
         /// must come up typed instead, after one call, in every stage and dialect.
         #[tokio::test]
