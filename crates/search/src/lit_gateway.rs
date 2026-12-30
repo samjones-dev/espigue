@@ -165,14 +165,25 @@ impl Lane {
         if s.calls_made >= self.max_calls {
             return Acquire::BudgetExhausted;
         }
-        let now = Instant::now();
-        let wait_until = s.next_allowed.max(now);
-        s.next_allowed = wait_until + self.min_interval;
         s.calls_made += 1;
+        let wait_until = Self::reserve(&mut s, self.min_interval);
         drop(s);
 
         tokio::time::sleep_until(wait_until).await;
         Acquire::Proceed
+    }
+
+    /// Wait for the next slot without spending budget.
+    async fn pace(&self) {
+        let wait_until = Self::reserve(&mut *self.state.lock().await, self.min_interval);
+        tokio::time::sleep_until(wait_until).await;
+    }
+
+    /// Reserve the next slot and return when it opens.
+    fn reserve(s: &mut LaneState, min_interval: Duration) -> Instant {
+        let wait_until = s.next_allowed.max(Instant::now());
+        s.next_allowed = wait_until + min_interval;
+        wait_until
     }
 
     async fn calls_made(&self) -> usize {
@@ -375,6 +386,36 @@ impl LitGateway {
             "{} failed after {MAX_RETRIES} attempts: {last_err}",
             endpoint.label()
         ))
+    }
+
+    /// One outside call, retried with [`with_backoff`](Self::with_backoff).
+    ///
+    /// The first attempt spends a budget slot. A retry waits its turn like any
+    /// call but spends nothing, so rate limiting costs a run time, not reach.
+    /// `Err` when the budget is gone or every attempt failed.
+    pub async fn call<T, F, Fut>(&self, endpoint: Endpoint, mut op: F) -> Result<T, String>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, RetryAdvice>>,
+    {
+        if self.acquire(endpoint).await == Acquire::BudgetExhausted {
+            return Err(format!(
+                "{} per-run call budget exhausted — lane degraded to local",
+                endpoint.label()
+            ));
+        }
+        let mut retry = false;
+        self.with_backoff(endpoint, || {
+            let wait_turn = std::mem::replace(&mut retry, true);
+            let attempt = op();
+            async move {
+                if wait_turn {
+                    self.lane(endpoint).pace().await;
+                }
+                attempt.await
+            }
+        })
+        .await
     }
 
     /// Single-flight begin: returns true if this caller owns the flight for
@@ -635,5 +676,36 @@ mod tests {
         );
         assert_eq!((a.unwrap(), b.unwrap()), (vec![1], vec![1]));
         assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Two refusals and a success spend one budget slot, and each attempt still
+    /// waits its turn.
+    #[tokio::test(start_paused = true)]
+    async fn retries_are_paced_but_spend_no_budget() {
+        let gw = LitGateway::new(1, 1, 1, true);
+        let started = Instant::now();
+        let mut attempts = Vec::new();
+        let got = gw
+            .call(Endpoint::ArxivSearch, || {
+                attempts.push(());
+                let n = attempts.len();
+                async move {
+                    if n < 3 {
+                        Err(RetryAdvice::Retry {
+                            error: "HTTP 429".into(),
+                            retry_after: Some(Duration::ZERO),
+                        })
+                    } else {
+                        Ok(n)
+                    }
+                }
+            })
+            .await;
+        assert_eq!(got, Ok(3));
+        assert_eq!(gw.snapshot().await.arxiv_calls, 1);
+        assert!(started.elapsed() >= 2 * ARXIV_DELAY, "{:?}", started.elapsed());
+
+        let refused = gw.call(Endpoint::ArxivSearch, || async { Ok::<_, RetryAdvice>(1) }).await;
+        assert!(refused.unwrap_err().contains("budget exhausted"));
     }
 }

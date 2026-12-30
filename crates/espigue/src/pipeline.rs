@@ -665,8 +665,7 @@ async fn run_three_lane_fusion(
             if policy == RetrievalPolicy::LocalOnly {
                 (vec![], None)
             } else {
-                // Acquire + backoff live inside the lane now — one paced
-                // token per attempt (budget exhaustion degrades in-lane).
+                // Pacing, budget and backoff live inside the lane.
                 run_s2_lane_for_synthesize(
                     query,
                     top_k,
@@ -1101,32 +1100,28 @@ async fn run_arxiv_lane_for_synthesize(
     lit_pool: Option<&sqlx::SqlitePool>,
     gateway: &Arc<search::LitGateway>,
 ) -> (Vec<search::ArxivHit>, Option<String>) {
-    use search::{Acquire, Endpoint};
+    use search::Endpoint;
 
     // Live probes 2026-07-02/03: this call was single-shot — one transport
     // blip degraded the arXiv lane for the whole run, twice in a row. Route
-    // it through the gateway's clawd-parity backoff. Each ATTEMPT re-acquires
-    // a paced token (1 req/3s courtesy rate) and consumes a budget slot, so
-    // retrying can never exceed the API rate — it only spends bounded budget
-    // on tail reliability.
+    // it through the gateway's clawd-parity backoff. Each ATTEMPT waits for a
+    // paced slot (1 req/3s courtesy rate), so retrying can never exceed the
+    // API rate. Only the first attempt spends budget.
     let search_start = std::time::Instant::now();
     let search_result = gateway
         .arxiv_searches
-        .get_or_fetch(query, || gateway.with_backoff(Endpoint::ArxivSearch, || async {
-            match gateway.acquire(Endpoint::ArxivSearch).await {
-                Acquire::BudgetExhausted => Err(search::RetryAdvice::Fatal(
-                    "arxiv per-run call budget exhausted — lane degraded to local".into(),
-                )),
-                Acquire::Proceed => client.search_up_to(query, top_k).await.map_err(|e| {
+        .get_or_fetch(query, || {
+            gateway.call(Endpoint::ArxivSearch, || async {
+                client.search_up_to(query, top_k).await.map_err(|e| {
                     let msg = e.to_string();
                     if live_lane_error_is_transient(&msg) {
                         search::RetryAdvice::Retry { error: msg, retry_after: None }
                     } else {
                         search::RetryAdvice::Fatal(msg)
                     }
-                }),
-            }
-        }))
+                })
+            })
+        })
         .await;
     let arxiv_results = match search_result {
         Ok(r) => r,
@@ -1235,23 +1230,14 @@ async fn run_s2_lane_for_synthesize(
         return (vec![], None);
     }
 
-    // Backoff through the gateway, one paced token + budget slot per attempt.
     // One call may return up to 100 papers for the same price, so ask for as
     // many as Stage 0 does: the two share answers.
     let limit = top_k.max(search::ExploreConfig::default().seed_search_limit);
     let search_result = gateway
         .s2_searches
         .get_or_fetch(query, || {
-            gateway.with_backoff(search::Endpoint::S2, || async {
-                match gateway.acquire(search::Endpoint::S2).await {
-                    search::Acquire::BudgetExhausted => Err(search::RetryAdvice::Fatal(
-                        "S2 per-run call budget exhausted — lane degraded to local".into(),
-                    )),
-                    search::Acquire::Proceed => s2_client
-                        .search_papers(query, limit)
-                        .await
-                        .map_err(|e| e.into_retry_advice()),
-                }
+            gateway.call(search::Endpoint::S2, || async {
+                s2_client.search_papers(query, limit).await.map_err(|e| e.into_retry_advice())
             })
         })
         .await;
