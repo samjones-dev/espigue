@@ -317,7 +317,8 @@ pub struct LitGateway {
     /// for the same key gets `false` from `begin_flight` and should skip.
     in_flight: StdMutex<HashSet<String>>,
     tallies: StdMutex<HashMap<Endpoint, SearchTally>>,
-    saves: StdMutex<SearchTally>,
+    /// Each paper the run wanted to save, and whether it is saved by now.
+    saves: StdMutex<HashMap<String, bool>>,
     /// arXiv searches answered this run.
     pub arxiv_searches: SearchMemo<crate::arxiv::ArxivResult>,
     /// Semantic Scholar searches answered this run, shared by Stage 0 and the
@@ -488,21 +489,27 @@ impl LitGateway {
         self.tallies.lock().unwrap().insert(endpoint, tally);
     }
 
-    /// Note whether a paper that a search found was saved.
-    pub fn record_save(&self, saved: bool) {
-        let mut saves = self.saves.lock().unwrap();
-        saves.asked += 1;
-        saves.lost += usize::from(!saved);
+    /// Note whether a paper that a search found is saved now. A later search may
+    /// save a paper that failed before, and a saved paper stays saved.
+    pub fn record_save(&self, paper_id: &str, saved: bool) {
+        *self.saves.lock().unwrap().entry(paper_id.to_string()).or_default() |= saved;
     }
 
-    /// What [`record_save`](Self::record_save) has counted.
+    /// The papers noted by [`record_save`](Self::record_save), and how many of
+    /// them are still not saved.
     pub fn save_tally(&self) -> SearchTally {
-        *self.saves.lock().unwrap()
+        let saves = self.saves.lock().unwrap();
+        SearchTally { asked: saves.len(), lost: saves.values().filter(|saved| !**saved).count() }
     }
 
-    /// Go on counting saves from `tally`, for a run that starts again.
-    pub fn restore_save_tally(&self, tally: SearchTally) {
-        *self.saves.lock().unwrap() = tally;
+    /// What [`record_save`](Self::record_save) has noted, to keep for a resume.
+    pub fn saves(&self) -> HashMap<String, bool> {
+        self.saves.lock().unwrap().clone()
+    }
+
+    /// Go on from `saves`, for a run that starts again.
+    pub fn restore_saves(&self, saves: HashMap<String, bool>) {
+        *self.saves.lock().unwrap() = saves;
     }
 
     /// Whether the run has made every call it may make to `endpoint`.

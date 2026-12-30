@@ -825,7 +825,7 @@ impl AgentExecutor for WholeRun {
     ) -> AlzinaResult<String> {
         if let ("synthesis_draft", Some(gateway)) = (task, &self.down) {
             gateway.record_search(search::Endpoint::ArxivSearch, false);
-            gateway.record_save(false);
+            gateway.record_save("arxiv:lost", false);
             return Err(base::error::AlzinaError::Orchestration("down".into()));
         }
         Ok(match task {
@@ -1188,4 +1188,31 @@ async fn papers_that_could_not_be_saved_are_counted() {
     let note = "3 of 5 papers that the searches found could not be saved";
     let lost = lost_searches(&r.ctx.gateway);
     assert_eq!((lost.len(), lost[0].mostly, lost[0].text.as_str()), (1, true, note));
+
+    // The same papers, found too late once more, are no new losses.
+    save_fetched(&r.ctx, papers(&["d", "e"]), vec![], 10, no_time).await;
+    assert_eq!(lost_searches(&r.ctx.gateway)[0].text, note);
+
+    // A later search saves them all.
+    r.ctx.embedder = Arc::new(WordEmbedder);
+    save_fetched(&r.ctx, papers(&["broken", "d", "e"]), vec![], 10, SAVE_LIMIT).await;
+    assert_eq!(lost_searches(&r.ctx.gateway), []);
+
+    // In a new run on this store, papers it already holds count as found.
+    r.ctx.gateway = Arc::new(LitGateway::new(0, 0, 0, true));
+    r.ctx.embedder = Arc::new(RefusesBroken);
+    save_fetched(&r.ctx, papers(&["a", "c", "broken 2"]), vec![], 10, SAVE_LIMIT).await;
+    let note = "1 of 3 papers that the searches found could not be saved";
+    assert_eq!(lost_searches(&r.ctx.gateway)[0].text, note);
+}
+
+/// Two searches save the same paper at once, and one of them fails. The paper
+/// is saved, whichever ends last.
+#[test]
+fn a_saved_paper_stays_saved() {
+    let gateway = LitGateway::new(1, 1, 1, true);
+    for saved in [false, true, false] {
+        gateway.record_save("arxiv:1", saved);
+    }
+    assert_eq!(gateway.save_tally(), search::SearchTally { asked: 1, lost: 0 });
 }
