@@ -15,7 +15,7 @@ use base::EmbeddingTask;
 use orchestration::{
     ttd::{
         artifact::{ArgumentationGraph, SynthesisArtifact},
-        citations::{apply_author_year_citations, PaperMeta},
+        citations::{apply_author_year_citations, count_quoted, PaperMeta},
         emit::{emit_review, Models, ReviewHeader, RunInfo, RunSettings},
         engine::{run_engine_with_bib, EngineConfig, ResumeState},
         retrieval::{CallbackLitSearch, LitRetriever, RetrievalPolicy},
@@ -192,6 +192,8 @@ pub struct ReviewResult {
     pub run_id: String,
     /// Deduped rows written to `synthesis_bibliography` for this run.
     pub bib_count: usize,
+    /// Claim and paper pairs with a checked quote, out of all such pairs.
+    pub quoted_citations: (usize, usize),
     /// Final narrative text (empty on degraded paths that never synthesised).
     pub narrative: String,
     /// When true, the result is a partial/degraded synthesis.
@@ -1494,6 +1496,7 @@ pub async fn run_review(
                 graph_markdown: String::new(),
                 run_id,
                 bib_count: 0,
+                quoted_citations: (0, 0),
                 narrative: String::new(),
                 degraded: true,
                 notice,
@@ -1572,6 +1575,7 @@ pub async fn run_review(
                 graph_markdown: String::new(),
                 run_id,
                 bib_count: 0,
+                quoted_citations: (0, 0),
                 narrative: String::new(),
                 degraded: true,
                 notice: notice_msg,
@@ -1605,6 +1609,7 @@ pub async fn run_review(
                 graph_markdown: String::new(),
                 run_id,
                 bib_count: 0,
+                quoted_citations: (0, 0),
                 narrative: String::new(),
                 degraded: true,
                 notice,
@@ -1630,6 +1635,7 @@ pub async fn run_review(
             graph_markdown: String::new(),
             run_id,
             bib_count: 0,
+            quoted_citations: (0, 0),
             narrative: String::new(),
             degraded: true,
             notice,
@@ -2057,6 +2063,8 @@ async fn run_engine_and_finish(
         }
     };
 
+    let quoted_citations = published.as_ref().map_or((0, 0), |(s, _)| count_quoted(s));
+
     tracing::info!(
         run_id = %run_id,
         bib_count = bib_count,
@@ -2081,6 +2089,7 @@ async fn run_engine_and_finish(
         graph_markdown,
         run_id,
         bib_count,
+        quoted_citations,
         narrative,
         degraded,
         notice,

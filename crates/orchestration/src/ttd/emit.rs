@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 
 use crate::ttd::artifact::{ArgumentationGraph, SynthesisArtifact, code_version};
+use crate::ttd::citations::is_quoted;
 use crate::ttd::mod_types::TtdError;
 
 // ── Phase 23 fidelity gap note ────────────────────────────────────────────────
@@ -206,7 +207,7 @@ pub fn emit_synthesis_stamped(
 /// Schema version of the published `synthesis.yaml`.
 ///
 /// "2.1" only adds to "2.0": `question`, `run`, `models` and `references` at the
-/// top, and an `id` on each claim. No earlier field moved or changed its type.
+/// top, and an `id` and `citations` on each claim. No earlier field moved or changed its type.
 pub const PUBLISHED_SCHEMA_VERSION: &str = "2.1";
 
 /// What was asked and how the run went.
@@ -262,10 +263,13 @@ pub struct Reference {
     pub url: Option<String>,
     /// True: the run had the full text. False: only the abstract. Null: unknown.
     pub full_text: Option<bool>,
+    /// True when at least one claim carries a checked quote from this paper.
+    pub quoted: bool,
 }
 
 /// Serialise the published `synthesis.yaml`: every field of the artifact, plus
-/// the header, the references and claim ids.
+/// the header, the references, and for each claim an id and which of its papers
+/// have a checked quote.
 ///
 /// The additions live here and not on [`SynthesisArtifact`], which is the shape
 /// the stages pass around and checkpoint.
@@ -290,6 +294,17 @@ pub fn emit_review(
             if let Value::Mapping(rest) = std::mem::take(claim) {
                 fields.extend(rest);
             }
+            let source_claim = &synthesis.claims[i];
+            let citations: Vec<Value> = source_claim
+                .sources
+                .iter()
+                .map(|source| {
+                    let status = if is_quoted(source_claim, source) { "quoted" } else { "cited-only" };
+                    let entry = [("source", source.as_str()), ("status", status)];
+                    Value::Mapping(entry.map(|(k, v)| (k.into(), v.into())).into_iter().collect())
+                })
+                .collect();
+            fields.insert("citations".into(), citations.into());
             *claim = Value::Mapping(fields);
         }
     }
@@ -776,8 +791,11 @@ mod tests {
         use crate::ttd::citations::{PaperMeta, apply_author_year_citations};
         let mut synthesis = SynthesisArtifact::new("s", "r", "q", "small", "v3");
         synthesis.claims =
-            serde_yaml::from_str("[{text: one, sources: [p1, p2]}, {text: two, sources: [p2]}]")
-                .unwrap();
+            serde_yaml::from_str(
+                "[{text: one, sources: [p1, p2], quotes: [{source: p1, text: q, status: verified}]}, \
+                 {text: two, sources: [p2]}]",
+            )
+            .unwrap();
         synthesis.narrative = "It helps [C1].".into();
         let paper = PaperMeta {
             authors: vec!["Ann Lee".into()],
@@ -798,6 +816,11 @@ mod tests {
         assert_eq!(v["schema_version"], PUBLISHED_SCHEMA_VERSION);
         assert_eq!(v["claims"][0]["id"], "C1");
         assert_eq!(v["claims"][1]["id"], "C2");
+        assert_eq!(v["claims"][0]["citations"][0]["status"], "quoted");
+        assert_eq!(v["claims"][0]["citations"][1]["source"], "p2");
+        assert_eq!(v["claims"][0]["citations"][1]["status"], "cited-only");
+        assert_eq!(v["references"][0]["quoted"], true);
+        assert_eq!(v["references"][1]["quoted"], false);
         assert_eq!(v["references"][0]["label"], "Lee, 2024");
         assert_eq!(v["references"][0]["full_text"], false);
         assert_eq!(v["references"][1]["id"], "p2");

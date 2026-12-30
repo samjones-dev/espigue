@@ -510,6 +510,10 @@ async fn finish_review(cli: &Cli, ctx: &LitContext, result: &ReviewResult) -> an
         anyhow::bail!("review produced no synthesis — no output files written ({reason})");
     }
 
+    if let Some(line) = quoted_line(result) {
+        println!("{line}");
+    }
+
     let (yaml_path, graph_path) = write_outputs(&cli.out, result)?;
 
     println!("synthesis:    {}", yaml_path.display());
@@ -540,6 +544,12 @@ async fn finish_review(cli: &Cli, ctx: &LitContext, result: &ReviewResult) -> an
     }
 
     Ok(exit_for(result))
+}
+
+/// How much of the review rests on checked quotes, for the run summary.
+fn quoted_line(result: &ReviewResult) -> Option<String> {
+    let (quoted, total) = result.quoted_citations;
+    (total > 0).then(|| format!("citations:    {quoted} of {total} have a checked quote"))
 }
 
 /// Write `synthesis.yaml` + `graph.md` into `out`, returning their paths.
@@ -660,6 +670,7 @@ mod tests {
             graph_markdown: "# graph".to_string(),
             run_id: "test-run".to_string(),
             bib_count: 0,
+            quoted_citations: (0, 0),
             narrative: String::new(),
             degraded,
             notice: if degraded {
@@ -696,6 +707,17 @@ mod tests {
         r.notice =
             "⚠ Synthesis note: topicality gate dropped 2 off-topic source(s)".to_string();
         assert_eq!(exit_for(&r), EXIT_CLEAN);
+    }
+
+    #[test]
+    fn summary_counts_quoted_citations() {
+        let mut r = result("claims: []", false);
+        assert_eq!(quoted_line(&r), None);
+        r.quoted_citations = (74, 157);
+        assert_eq!(
+            quoted_line(&r).as_deref(),
+            Some("citations:    74 of 157 have a checked quote")
+        );
     }
 
     #[test]

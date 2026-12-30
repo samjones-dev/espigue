@@ -217,6 +217,10 @@ in machine-readable form:
 - **Verified quotes** per claim — the verbatim sentence, its source, the source
   node it resolves to, and a `status` from the mechanical check above. `snapped:
   true` means the tool swapped the model's wording for the closest real sentence.
+- **`citations`** per claim — one entry per cited paper, with the `status` `quoted`
+  or `cited-only`. `cited-only` means no checked quote from that paper stands behind
+  the claim. The prose marks such a paper with †. A checked quote shows that the
+  passage exists. It does not show that the claim reads it well.
 - **The shape of the field** as first-class lists: `areas_of_agreement`,
   `areas_of_disagreement`, `uncertainties`, and `minority_reports` — not buried in
   prose.
@@ -224,7 +228,7 @@ in machine-readable form:
   claims it rests on — sentence-level traceability from prose to evidence.
 - **`references`** — one entry per cited paper: `id` (as used in a claim's
   `sources`), the `label` used in the prose, `title`, `authors`, `year`, `url`, and
-  `full_text`, which is false when the run had only the abstract.
+  `full_text`, which is false when the run had only the abstract, and `quoted`.
 - **`gaps`** — the open research questions the synthesis surfaced, each typed
   `empirical` / `methodological` / `theoretical`.
 - A provenance header (`model`, `prompt_version`, `code_version`, `generated_at`)
