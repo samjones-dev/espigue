@@ -294,8 +294,9 @@ statement, give one `<quote>` from each.
 stand in that claim and in no other, character-for-character.
 - Correct only what a quote shows to be wrong. The claim must read well with the new words in place.
 Do not use a correction to add a finding: a finding that no claim states is a new claim.
-- Every number that you write MUST stand in the quote or in the claim that you correct. A claim with
-any other number is refused.
+- Every number that you write MUST stand in a quote or in the claim that you correct. A claim with
+any other number is refused. When a number stands in another sentence of the paper, give that
+sentence as a second `<quote>`.
 - State what the paper itself did or found, not the problem or the earlier work that it describes.
 Its abstract tells you which is which.
 - You see passages, not whole papers. Do not write that a paper or the corpus lacks something ("no
@@ -2447,6 +2448,7 @@ mod tests {
         assert!(!prompt.contains("## Depth of each claim"), "must not ask for long claims");
         assert!(!prompt.contains("<synthesis>"), "must not show the full-synthesis schema");
         assert!(prompt.contains("what the paper itself did or found"), "background is not a result");
+        assert!(prompt.contains("sentence as a second `<quote>`"), "a true number needs a way in");
         // Missing paper title/year present
         assert!(prompt.contains("Methane from permafrost"), "missing missing paper title");
         assert!(prompt.contains("2023"), "missing missing paper year");
