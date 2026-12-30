@@ -131,14 +131,21 @@ impl LitContext {
         }
 
         // Open the pool directly (do NOT run the memory schema migration here).
-        let lit_pool = sqlx::SqlitePool::connect_with(
-            sqlx::sqlite::SqliteConnectOptions::from_str(&format!(
-                "sqlite:{}",
-                cfg.db_path.display()
-            ))?
-            .create_if_missing(true),
-        )
-        .await?;
+        //
+        // One connection, so writes queue here in turn. SQLite takes one writer
+        // at a time, and with more connections a write waits for the lock only
+        // 5 seconds. One slow write then failed every save behind it. No code
+        // may hold this connection while it asks the pool for another.
+        let lit_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::from_str(&format!(
+                    "sqlite:{}",
+                    cfg.db_path.display()
+                ))?
+                .create_if_missing(true),
+            )
+            .await?;
 
         // Migrate at the configured embedding dimension (lit_vec0 = float[dim]).
         search::lit_migrate(&lit_pool, cfg.embedding_dim)
