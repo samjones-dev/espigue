@@ -1017,6 +1017,11 @@ struct FoldCounts {
 /// run (97 claims), no two claims of one review shared more than 0.43.
 const SAME_CLAIM_THRESHOLD: f64 = 0.5;
 
+/// A single word stands somewhere in every paper, and a longer cut of a held
+/// quote shows nothing new. The same size as the smallest quote that snapping
+/// works with.
+const MIN_NEW_QUOTE_WORDS: usize = SNAP_MIN_OVERLAP_TOKENS;
+
 /// Fold a revision reply, with its quotes already checked, into the merged
 /// synthesis (#31).
 ///
@@ -1026,7 +1031,8 @@ const SAME_CLAIM_THRESHOLD: f64 = 0.5;
 ///
 /// Each returned claim is used whole or refused whole, because its text may
 /// lean on every paper that it names. It must:
-/// 1. bring a verified quote that the claim does not have yet;
+/// 1. bring a verified quote with at least `MIN_NEW_QUOTE_WORDS` content words
+///    that the claim's quotes from that paper do not have yet;
 /// 2. have a verified quote from every paper that it adds;
 /// 3. write no number that is in neither its verified quotes nor the claim that
 ///    it corrects. This also catches an arXiv id typed into the text;
@@ -1058,8 +1064,11 @@ fn fold_revision(
         let held = old.map_or(&[][..], |c| &c.quotes);
         let mut fresh: Vec<ClaimQuote> = Vec::new();
         for q in std::mem::take(&mut new.quotes) {
-            let repeats = |o: &ClaimQuote| o.source == q.source && o.text.contains(&q.text);
-            if q.is_verified() && !held.iter().chain(&fresh).any(repeats) {
+            let mut words = content_tokens(&q.text);
+            for o in held.iter().chain(&fresh).filter(|o| o.source == q.source) {
+                words = &words - &content_tokens(&o.text);
+            }
+            if q.is_verified() && words.len() >= MIN_NEW_QUOTE_WORDS {
                 fresh.push(q);
             }
         }
@@ -1106,6 +1115,7 @@ fn fold_revision(
 
         new.node_refs = new.quotes.iter().filter_map(|q| q.node_id.clone()).collect();
         let Some(i) = named else {
+            clear_stale_single_source(&mut new);
             synthesis.claims.push(new);
             n.added += 1;
             continue;
@@ -1126,6 +1136,7 @@ fn fold_revision(
         extend_unique(&mut claim.sources, new.sources);
         extend_unique(&mut claim.node_refs, new.node_refs);
         extend_unique(&mut claim.counterarguments, new.counterarguments);
+        clear_stale_single_source(claim);
     }
 
     settle_points("A", &mut synthesis.areas_of_agreement, |t| t, &settled);
@@ -1134,6 +1145,14 @@ fn fold_revision(
     settle_points("G", &mut synthesis.gaps, |g| &mut g.description, &settled);
 
     (synthesis, n)
+}
+
+/// "single-source" is false once a second paper backs the claim. Code cannot
+/// tell which other level is right, so it leaves none.
+fn clear_stale_single_source(claim: &mut Claim) {
+    if claim.sources.len() > 1 && claim.support_level.as_deref() == Some("single-source") {
+        claim.support_level = None;
+    }
 }
 
 /// What an accepted claim says about an open point.
@@ -2240,7 +2259,7 @@ time-stamped edges."
         }
     }
 
-    /// None of these replies may change anything, and all but the last three
+    /// None of these replies may change anything, and all but the last four
     /// must be reported.
     #[tokio::test]
     async fn an_unusable_reply_changes_nothing() {
@@ -2255,9 +2274,15 @@ time-stamped edges."
             // A good change, but the ids of a whole synthesis are not to be trusted.
             ("old full format", format!("<synthesis><claims>{good}</claims></synthesis>"), true),
             ("cut off", format!("<revision>{good}"), true),
+            ("a stray <", fix(&format!("<method>p < 0.05</method>{q3}")), true),
+            ("no closing tag", revision(&good.replace("</claim>", "")), true),
             ("empty claim", new("", &q3), true),
             ("new words without evidence", fix(""), true),
-            ("evidence it already has", fix(&quote("arxiv:1", "methane at twice")), true),
+            ("evidence it already has", fix(&quote("arxiv:1", "Abrupt thaw released methane at twice")), true),
+            // PAPER_1 goes on with "More text follows."
+            ("a held quote made longer", fix(&quote("arxiv:1", &format!("{PAPER_1} More text"))), true),
+            ("a quote of one word", fix(&quote("arxiv:3", "sediment")), true),
+            ("a new claim with a quote of one word", new("Wildfire exposes frozen ground.", &quote("arxiv:4", "moss")), true),
             ("made-up quote", fix(&quote("arxiv:3", "Nobody wrote this.")), true),
             (
                 "one of two added papers has no quote",
@@ -2278,6 +2303,7 @@ time-stamped edges."
             ("new claim from a paper nobody has", new("Wildfire exposes frozen ground.", &quote("arxiv:99", PAPER_4)), true),
             ("nothing to change", revision(""), false),
             ("nothing to change, short form", "<revision/>".into(), false),
+            ("nothing to change, short form with a space", "<revision />".into(), false),
             ("nothing to change, with a comment", format!("I found none. {}", revision("")), false),
         ];
         for (name, reply, reported) in cases {
@@ -2356,6 +2382,47 @@ time-stamped edges."
         assert_eq!(after.claims[0].sources, ["arxiv:1", "arxiv:3", "arxiv:4"]);
         assert_eq!(after.claims.len(), 2);
         assert!(reasons.is_empty(), "something was used: {reasons:?}");
+    }
+
+    /// A claim that cannot be read takes no other claim with it, and an empty
+    /// block in the remarks does not hide the real one.
+    #[tokio::test]
+    async fn unreadable_parts_do_not_hide_a_good_claim() {
+        let good = change("C1", WORDS, RIGHT, &quote("arxiv:3", PAPER_3));
+        for (why, reply) in [
+            ("stray <", revision(&format!("{}{good}", edit("new", "p < 0.05", "")))),
+            ("no closing tag", revision(&format!("<claim id=\"new\"><text>Cut.</text>{good}"))),
+            ("empty block first", format!("I will not return <revision></revision>. {}", revision(&good))),
+            ("wrapped", revision(&format!("<claims>{good}</claims>"))),
+        ] {
+            let (after, reasons) = revise(&reply).await;
+            assert_eq!(after.claims[0].text, C1_CORRECTED, "{why}");
+            assert_eq!(after.claims.len(), 2, "{why}");
+            assert!(reasons.is_empty(), "{why}: {reasons:?}");
+        }
+        let two = parse_revision_xml(&revision("<claim id=\"C1\"><claim id=\"C2\">a < b</claim>"), "m", "v").unwrap();
+        assert_eq!((two.edits.claims.len(), two.n_unreadable), (0, 2), "both are counted");
+        let wrapped = parse_revision_xml(&revision(&format!("<claims>{good}</claims>")), "m", "v").unwrap();
+        assert_eq!((wrapped.edits.claims.len(), wrapped.n_unreadable), (1, 0), "the wrapper is no claim");
+    }
+
+    /// The fixture's C1 is "single-source"; C2 has no level.
+    #[tokio::test]
+    async fn single_source_does_not_outlive_a_second_paper() {
+        let q3 = quote("arxiv:3", PAPER_3);
+        for (level, expected) in [
+            ("", None),
+            ("<support_level>single-source</support_level>", None),
+            ("<support_level>emerging</support_level>", Some("emerging")),
+        ] {
+            let (after, _) = revise(&revision(&change("C1", WORDS, "", &format!("{level}{q3}")))).await;
+            assert_eq!(after.claims[0].sources.len(), 2);
+            assert_eq!(after.claims[0].support_level.as_deref(), expected);
+        }
+        let new = edit("new", "Wildfire exposes frozen ground.", &format!("<support_level>single-source</support_level>{}", quote("arxiv:4", PAPER_4)));
+        let (after, _) = revise(&revision(&new)).await;
+        assert_eq!(after.claims[2].support_level.as_deref(), Some("single-source"), "still true here");
+        assert_eq!(after.claims[0].support_level.as_deref(), Some("single-source"), "and here");
     }
 
     /// A number may come from the new quote, from a quote that the claim already

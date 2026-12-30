@@ -1288,13 +1288,38 @@ pub(crate) fn parse_revision_xml(
     model: &str,
     prompt_version: &str,
 ) -> Result<RevisionReply, TtdError> {
-    let xml_block = extract_xml_block(output, "revision")
-        .or_else(|| output.contains("<revision/>").then(String::new))
-        .ok_or_else(|| TtdError::ParseFailed("no <revision> block in LLM output".into()))?;
-    let (edits, marks) =
-        parse_synthesis_block(&xml_block, model, prompt_version, PromptProfile::V2LitReview);
-    let n_unreadable = xml_block.matches("</claim>").count().saturating_sub(marks.len());
-    Ok(RevisionReply { edits, marks, n_unreadable })
+    // From the first opening tag to the last closing tag: a model may show an
+    // empty <revision></revision> in its remarks before the real one.
+    let block = match (output.find("<revision"), output.rfind("</revision>")) {
+        (Some(start), Some(end)) if start < end => &output[start..end],
+        (Some(start), _) if output[start..].starts_with("<revision/>")
+            || output[start..].starts_with("<revision />") => "",
+        _ => return Err(TtdError::ParseFailed("no <revision> block in LLM output".into())),
+    };
+
+    // Parse each claim alone. A stray `<` in one, or a missing closing tag, must
+    // not take the claims after it along.
+    let mut reply = RevisionReply {
+        edits: parse_synthesis_block("", model, prompt_version, PromptProfile::V2LitReview).0,
+        marks: Vec::new(),
+        n_unreadable: 0,
+    };
+    for claim in block.split("<claim").skip(1).filter(|c| !c.starts_with("s>")) {
+        let parsed = claim.rfind("</claim>").and_then(|end| {
+            let xml = format!("<claim{}</claim>", &claim[..end]);
+            let (one, marks) =
+                parse_synthesis_block(&xml, model, prompt_version, PromptProfile::V2LitReview);
+            one.claims.into_iter().next().zip(marks.into_iter().next())
+        });
+        if let Some((claim, mark)) = parsed {
+            reply.edits.claims.push(claim);
+            reply.marks.push(mark);
+        } else {
+            tracing::warn!(xml = %claim, "revision claim could not be read");
+            reply.n_unreadable += 1;
+        }
+    }
+    Ok(reply)
 }
 
 /// Parse the claims and sections inside one XML block. Also returns the mark of
