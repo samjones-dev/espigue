@@ -1011,6 +1011,17 @@ async fn note_fulltext_try(pool: &sqlx::SqlitePool, gateway: &search::LitGateway
     }
 }
 
+/// Set the status of a paper whose full text is still wanted. One known to have
+/// none keeps "unavailable": the review would else say that a download failed.
+async fn set_wanted_status(pool: &sqlx::SqlitePool, paper_id: &str, status: &str) {
+    if fulltext_status(pool, paper_id).await.as_deref() == Some("unavailable") {
+        return;
+    }
+    if let Err(e) = search::set_fulltext_status(pool, paper_id, status).await {
+        tracing::warn!(%paper_id, status, error = %e, "full-text status not set — it may drift from the chunks");
+    }
+}
+
 /// How the last try at the full text of a paper ended, as the store has it.
 async fn fulltext_status(pool: &sqlx::SqlitePool, paper_id: &str) -> Option<String> {
     sqlx::query_scalar::<_, Option<String>>("SELECT fulltext_status FROM papers WHERE paper_id = ?")
@@ -1103,7 +1114,7 @@ fn spawn_fulltext_promotion(
                         paper_id = %s2_paper_id,
                         "ttd_perf: PDF budget exhausted in background promotion"
                     );
-                    let _ = search::set_fulltext_status(pool_clone_pdf.as_ref(), &s2_paper_id, "failed").await;
+                    set_wanted_status(&pool_clone_pdf, &s2_paper_id, "failed").await;
                     return;
                 }
 
@@ -1197,7 +1208,7 @@ fn spawn_fulltext_promotion(
                     arxiv_id = %arxiv_id,
                     "ttd_perf: ar5iv budget exhausted in background promotion"
                 );
-                let _ = search::set_fulltext_status(pool_clone.as_ref(), &paper_id, "failed").await;
+                set_wanted_status(&pool_clone, &paper_id, "failed").await;
                 return;
             }
 

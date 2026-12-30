@@ -1456,3 +1456,21 @@ fn undownloaded_papers_are_a_loss_only_past_half() {
     assert!(!undownloaded_note(2, 4).unwrap().0);
     assert!(undownloaded_note(3, 4).unwrap().0);
 }
+
+/// A paper has no page. A later run finds it when its budget is gone. That is
+/// still no failed download.
+#[tokio::test]
+async fn a_refused_try_does_not_hide_that_a_paper_has_no_page() {
+    let mut r = rig(0).await;
+    seed_paper(&r.ctx, "arxiv:2401.00001").await;
+    seed_paper(&r.ctx, "arxiv:2401.00002").await;
+    pages_answer(&r, 404).await;
+    r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(0, 1, 0, 0, true));
+    fetch_full_texts(&r, &["arxiv:2401.00001"]).await;
+    r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(0, 0, 0, 0, true));
+    let both = ["arxiv:2401.00001", "arxiv:2401.00002"];
+    fetch_full_texts(&r, &both).await;
+    let cited = both.map(String::from);
+    assert_eq!(count_undownloaded(&r.ctx.lit_pool, &cited[..1]).await, 0);
+    assert_eq!(count_undownloaded(&r.ctx.lit_pool, &cited).await, 1, "the other was refused");
+}
