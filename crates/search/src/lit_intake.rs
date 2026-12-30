@@ -303,13 +303,32 @@ pub async fn persist_arxiv_abstract(
     embedder: &dyn base::search::EmbeddingService,
     meta: &ArxivResult,
 ) -> base::error::AlzinaResult<()> {
+    let paper_id = format!("arxiv:{}", meta.arxiv_id);
+    let mut content = meta.abstract_text.clone();
+    if content.trim().is_empty() {
+        // Semantic Scholar withholds some abstracts. Keep the one we have.
+        let stored: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT abstract FROM papers WHERE paper_id = ?")
+                .bind(&paper_id)
+                .fetch_optional(lit_pool)
+                .await
+                .map_err(|e| {
+                    AlzinaError::Search(SearchDetail {
+                        message: format!("persist_arxiv_abstract: {e}"),
+                        degraded: true,
+                        degradation_reason: Some(format!("could not read the abstract of {paper_id}: {e}")),
+                    })
+                })?;
+        content = stored.and_then(|(a,)| a).unwrap_or(content);
+    }
     let abstract_chunk = LitChunk {
         section: "Abstract".to_string(),
         section_id: "".to_string(),
-        content: meta.abstract_text.clone(),
+        content,
         chunk_index: 0,
     };
     let chunks = vec![abstract_chunk];
+    free_abstract_slot(lit_pool, lit_store, "arxiv", &paper_id).await?;
     // persist_arxiv handles upsert_paper + lit_chunks dedup.
     persist_arxiv(lit_pool, lit_store, embedder, meta, &chunks).await
 }
@@ -397,6 +416,7 @@ pub async fn persist_s2_abstract(
 
     // Embed and store a single Abstract chunk when abstract is present.
     if let Some(abstract_text) = &p.abstract_text {
+        free_abstract_slot(lit_pool, lit_store, "s2", &paper_id).await?;
         let embed_input = chunk_embedding_input(&p.title, "Abstract", abstract_text);
 
         let vector = embedder
@@ -467,7 +487,8 @@ pub async fn persist_s2_abstract(
 }
 
 /// Text ar5iv puts on the page, under status 200, when it could not convert a paper.
-const AR5IV_FATAL_ERROR: &str = "Conversion to HTML had a Fatal error";
+/// Earlier versions stored it as the paper's text.
+pub const AR5IV_FATAL_ERROR: &str = "Conversion to HTML had a Fatal error";
 
 /// Number body chunks from 1. Chunk 0 is the abstract, and the store replaces
 /// any chunk that shares a paper and an index.
@@ -475,6 +496,50 @@ fn number_after_abstract(chunks: &mut [LitChunk]) {
     for chunk in chunks {
         chunk.chunk_index += 1;
     }
+}
+
+/// Free chunk 0 for the abstract. Earlier versions stored the body from chunk 0
+/// up, over the abstract, so saving the abstract now would wipe the first
+/// section. Moves such a body up by one, or drops it, with its vectors, when it
+/// is an ar5iv error page. Does nothing to a paper in the current layout.
+async fn free_abstract_slot(
+    lit_pool: &SqlitePool,
+    lit_store: &SqliteVecStore,
+    source_type: &str,
+    paper_id: &str,
+) -> AlzinaResult<()> {
+    use base::search::VectorStore;
+
+    let err = |e: sqlx::Error| {
+        AlzinaError::Search(SearchDetail {
+            message: format!("free_abstract_slot: {e}"),
+            degraded: true,
+            degradation_reason: Some(format!("could not make room for the abstract of {paper_id}: {e}")),
+        })
+    };
+    let error_page: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM lit_chunks WHERE paper_id = ? AND content LIKE ? LIMIT 1")
+            .bind(paper_id)
+            .bind(format!("{AR5IV_FATAL_ERROR}%"))
+            .fetch_optional(lit_pool)
+            .await
+            .map_err(err)?;
+    if error_page.is_some() {
+        lit_store.delete_by_source(source_type, paper_id).await?;
+        return Ok(());
+    }
+    // One statement, so two runs that save the same paper cannot both move it.
+    sqlx::query(
+        "UPDATE lit_chunks SET chunk_index = chunk_index + 1 \
+         WHERE paper_id = ?1 \
+           AND EXISTS (SELECT 1 FROM lit_chunks WHERE paper_id = ?1 AND chunk_index = 0 \
+                       AND coalesce(section, '') != 'Abstract')",
+    )
+    .bind(paper_id)
+    .execute(lit_pool)
+    .await
+    .map_err(err)?;
+    Ok(())
 }
 
 /// Promote an already-abstract-indexed arxiv paper to full text.
@@ -555,7 +620,11 @@ pub async fn promote_arxiv_fulltext(
     }
     number_after_abstract(&mut chunks);
 
-    if let Err(e) = persist_arxiv(lit_pool, lit_store, embedder, meta, &chunks).await {
+    let stored = match free_abstract_slot(lit_pool, lit_store, "arxiv", &paper_id).await {
+        Ok(()) => persist_arxiv(lit_pool, lit_store, embedder, meta, &chunks).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = stored {
         tracing::warn!(
             arxiv_id = %meta.arxiv_id,
             error = %e,
@@ -1547,6 +1616,93 @@ mod promote_pdf {
         let (status, text) = promote_from_page("200 OK", page).await;
         assert_eq!(status, "indexed");
         assert_eq!(text, ["The abstract says so.", "Body one.", "Body two."]);
+    }
+
+    /// Store `body` from chunk 0 up, over the abstract, as earlier versions did.
+    async fn store_old_layout(pool: &sqlx::SqlitePool, store: &SqliteVecStore, body: &[&str]) {
+        crate::lit_schema::upsert_paper(
+            pool, "arxiv:2501.00077", "arxiv", Some("2501.00077"), None, None, "T",
+            Some("The abstract says so."), "", None, "[]", None, "",
+        )
+        .await
+        .unwrap();
+        let chunks: Vec<_> = body
+            .iter()
+            .enumerate()
+            .map(|(i, text)| crate::lit_chunking::LitChunk {
+                section: "S".into(),
+                section_id: String::new(),
+                content: text.to_string(),
+                chunk_index: i,
+            })
+            .collect();
+        super::persist_chunks_for_paper(
+            pool, store, &StubEmbedder, "arxiv:2501.00077", "arxiv", "T", None, &chunks,
+        )
+        .await
+        .unwrap();
+        crate::lit_schema::set_fulltext_status(pool, "arxiv:2501.00077", "indexed").await.unwrap();
+    }
+
+    /// The live lanes save any paper that is not "ingested". For one stored by
+    /// an earlier version, that must bring the abstract back into the text and
+    /// into vector search, keep a real body, and drop an ar5iv error page.
+    #[tokio::test]
+    async fn saving_an_abstract_again_mends_the_old_layout() {
+        use base::search::VectorStore;
+        let error = "Conversion to HTML had a Fatal error and exited abruptly.";
+        for (old, mended) in [
+            (&["Body one.", "Body two."][..], &["The abstract says so.", "Body one.", "Body two."][..]),
+            (&[error][..], &["The abstract says so."][..]),
+            (&["{internallinenumbers*}", error][..], &["The abstract says so."][..]),
+        ] {
+            let (pool, store) = make_pool_and_store().await;
+            store_old_layout(&pool, &store, old).await;
+            let ingested = || crate::lit_schema::paper_is_ingested(&pool, "arxiv:2501.00077");
+            assert!(!ingested().await.unwrap(), "{old:?} must be saved again");
+
+            let meta = crate::arxiv::ArxivResult {
+                arxiv_id: "2501.00077".into(),
+                title: "T".into(),
+                abstract_text: "The abstract says so.".into(),
+                authors: vec![],
+                published: "2025-01-01T00:00:00Z".into(),
+            };
+            super::persist_arxiv_abstract(&pool, &store, &StubEmbedder, &meta).await.unwrap();
+
+            assert!(ingested().await.unwrap());
+            assert_eq!(text_of(&pool, "arxiv:2501.00077").await, mended);
+            let mut query = vec![0.0f32; 1024];
+            query[0] = 1.0;
+            let mut found: Vec<_> = store
+                .search(&query, 10, &Default::default())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|h| h.metadata.content_preview)
+                .collect();
+            found.sort();
+            let mut want = mended.to_vec();
+            want.sort();
+            assert_eq!(found, want, "every chunk must be in vector search");
+        }
+    }
+
+    /// Semantic Scholar may find the paper but withhold its abstract.
+    #[tokio::test]
+    async fn saving_with_no_abstract_keeps_the_stored_one() {
+        let (pool, store) = make_pool_and_store().await;
+        store_old_layout(&pool, &store, &["Body one."]).await;
+        let meta = crate::arxiv::ArxivResult {
+            arxiv_id: "2501.00077".into(),
+            title: "T".into(),
+            abstract_text: String::new(),
+            authors: vec![],
+            published: String::new(),
+        };
+        super::persist_arxiv_abstract(&pool, &store, &StubEmbedder, &meta).await.unwrap();
+        let text = text_of(&pool, "arxiv:2501.00077").await;
+        assert_eq!(text, ["The abstract says so.", "Body one."]);
     }
 
     #[tokio::test]

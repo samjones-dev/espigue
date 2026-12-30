@@ -596,12 +596,22 @@ pub async fn set_open_access_pdf_url(
     Ok(())
 }
 
-/// Return `true` iff a `papers` row exists for `paper_id` (skip-if-ingested predicate).
+/// Return `true` iff `paper_id` is stored and needs no re-save (skip-if-ingested predicate).
+///
+/// A paper whose abstract was replaced by its full text, as earlier versions
+/// did, counts as not ingested: saving it again puts the abstract back, with
+/// its vector.
 ///
 /// Returns `false` for an absent id. Uses a bound parameter (T-260611-01).
 pub async fn paper_is_ingested(pool: &SqlitePool, paper_id: &str) -> AlzinaResult<bool> {
     let row: Option<(i64,)> =
-        sqlx::query_as("SELECT 1 FROM papers WHERE paper_id = ? LIMIT 1")
+        sqlx::query_as(
+            "SELECT 1 FROM papers p WHERE paper_id = ? \
+               AND (trim(coalesce(abstract, '')) = '' \
+                    OR NOT EXISTS (SELECT 1 FROM lit_chunks c WHERE c.paper_id = p.paper_id) \
+                    OR EXISTS (SELECT 1 FROM lit_chunks c WHERE c.paper_id = p.paper_id \
+                               AND c.chunk_index = 0 AND c.section = 'Abstract'))",
+        )
             .bind(paper_id)
             .fetch_optional(pool)
             .await

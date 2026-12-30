@@ -106,7 +106,7 @@ pub mod lit_intake;
 pub use lit_intake::{
     chunk_embedding_input, persist_arxiv, persist_arxiv_abstract, persist_chunks_for_paper,
     persist_s2_abstract, persist_s2_result, promote_arxiv_fulltext, promote_pdf_fulltext,
-    s2_client_for_lit,
+    s2_client_for_lit, AR5IV_FATAL_ERROR,
 };
 
 // ── Capped HTTP body reads (T-lq4-02 extension) ──────────────────────────────

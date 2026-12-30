@@ -166,6 +166,10 @@ pub struct ExpertResponse {
 /// and concatenated with `"\n\n"`. Chunks with a non-empty `section` field are
 /// prefixed with `"## {section}\n\n"`.
 ///
+/// Stores written by earlier versions may hold full text over the abstract, or
+/// an ar5iv error page as the text. The abstract is then read from `papers`,
+/// and the error message is left out.
+///
 /// If no `lit_chunks` rows exist for a paper (S2 abstract-only), the adapter
 /// falls back to `FusedHit.content` and logs at `tracing::debug!` level.
 /// The paper is never dropped.
@@ -203,7 +207,7 @@ pub async fn build_panel(
         let source_id = SourceId::try_new(paper_id.clone())?;
 
         // -- Step 1: fetch all chunks in chunk_index order --
-        let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+        let mut rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT chunk_index, section, content \
              FROM lit_chunks \
              WHERE paper_id = ? \
@@ -212,6 +216,23 @@ pub async fn build_panel(
         .bind(paper_id.as_str())
         .fetch_all(lit_pool)
         .await?;
+
+        let abstract_stored =
+            rows.iter().any(|(i, s, _)| *i == 0 && s.as_deref() == Some("Abstract"));
+        if !rows.is_empty() && !abstract_stored {
+            rows.retain(|(_, _, text)| {
+                !text.as_deref().unwrap_or("").starts_with(search::AR5IV_FATAL_ERROR)
+            });
+            let stored: Option<(Option<String>,)> =
+                sqlx::query_as("SELECT abstract FROM papers WHERE paper_id = ?")
+                    .bind(paper_id.as_str())
+                    .fetch_optional(lit_pool)
+                    .await?;
+            let stored = stored.and_then(|(a,)| a).filter(|a| !a.trim().is_empty());
+            if let Some(text) = stored {
+                rows.insert(0, (0, Some("Abstract".to_string()), Some(text)));
+            }
+        }
 
         // -- Step 2: assemble prose body --
         let prose = if rows.is_empty() {
