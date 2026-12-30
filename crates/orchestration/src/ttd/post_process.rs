@@ -1035,10 +1035,10 @@ struct FoldCounts {
 /// run (97 claims), no two claims of one review shared more than 0.43.
 const SAME_CLAIM_THRESHOLD: f64 = 0.5;
 
-/// A single word stands somewhere in every paper, and a longer cut of a held
-/// quote shows nothing new. The same size as the smallest quote that snapping
-/// works with.
-const MIN_NEW_QUOTE_WORDS: usize = SNAP_MIN_OVERLAP_TOKENS;
+/// A quote must bring at least this many words, beyond any checked quote of the
+/// claim that it overlaps. A single word stands somewhere in every paper, and a
+/// longer cut of a held quote shows nothing new.
+const MIN_NEW_QUOTE_WORDS: usize = 4;
 
 /// Fold a revision reply, with its quotes already checked, into the merged
 /// synthesis (#31).
@@ -1049,8 +1049,8 @@ const MIN_NEW_QUOTE_WORDS: usize = SNAP_MIN_OVERLAP_TOKENS;
 ///
 /// Each returned claim is used whole or refused whole, because its text may
 /// lean on every paper that it names. It must:
-/// 1. bring a verified quote with at least `MIN_NEW_QUOTE_WORDS` content words
-///    that the claim's quotes from that paper do not have yet;
+/// 1. bring a verified quote that says at least `MIN_NEW_QUOTE_WORDS` words more
+///    than the claim's verified quotes;
 /// 2. have a verified quote from every paper that it adds;
 /// 3. write no number that is in neither its verified quotes nor the claim that
 ///    it corrects. This also catches an arXiv id typed into the text;
@@ -1077,11 +1077,17 @@ fn fold_revision(
         let held = old.map_or(&[][..], |c| &c.quotes);
         let mut fresh: Vec<ClaimQuote> = Vec::new();
         for q in std::mem::take(&mut new.quotes) {
-            let mut words = content_tokens(&q.text);
-            for o in held.iter().chain(&fresh).filter(|o| o.source == q.source) {
-                words = &words - &content_tokens(&o.text);
-            }
-            if q.is_verified() && words.len() >= MIN_NEW_QUOTE_WORDS {
+            // Numbers count as words. A failed quote is no evidence, so it must
+            // not stand in the way of a good one.
+            let n_words = |text: &str| text.split_whitespace().count();
+            let overlapped = held
+                .iter()
+                .chain(&fresh)
+                .filter(|o| o.is_verified() && (o.text.contains(&q.text) || q.text.contains(&o.text)))
+                .map(|o| n_words(&o.text))
+                .max()
+                .unwrap_or(0);
+            if q.is_verified() && n_words(&q.text) >= overlapped + MIN_NEW_QUOTE_WORDS {
                 fresh.push(q);
             }
         }
@@ -2303,6 +2309,35 @@ time-stamped edges."
             assert_eq!(after, before, "{name}");
             assert_eq!(reasons.len(), usize::from(reported), "{name}: {reasons:?}");
         }
+    }
+
+    /// Which quotes count as new evidence for C1, whose checked quote is PAPER_1.
+    /// It also holds a failed quote, "Lake sediment cores record a pulse of 7.".
+    #[test]
+    fn a_quote_must_bring_four_new_words() {
+        let used = |source: &str, quotes: &[&str], text: &str| {
+            let mut merged = make_synthesis(&[(C1, "divided", vec!["arxiv:1", "arxiv:3"])]);
+            let quotes: String = quotes.iter().map(|q| quote(source, q)).collect();
+            let old = quote("arxiv:1", PAPER_1) + &quote("arxiv:3", "Lake sediment cores record a pulse of 7.");
+            let read = |xml: &str| parse_revision_xml(&revision(xml), "m", "v").unwrap();
+            merged.claims[0].quotes = read(&change("C1", WORDS, "", &old)).edits.claims[0].quotes.clone();
+            merged.claims[0].quotes[0].status = Some("verified".into());
+            merged.claims[0].quotes[1].status = Some("absent".into());
+            let mut reply = read(&change("C1", WORDS, text, &quotes));
+            for q in &mut reply.edits.claims[0].quotes {
+                q.status = Some("verified".into());
+            }
+            fold_revision(merged, reply).0.claims[0].quotes.len() - 2
+        };
+        assert_eq!(used("arxiv:3", &["three words only"], ""), 0);
+        assert_eq!(used("arxiv:3", &["91.00% CR-SH; 10.00% CR-MH"], ""), 1, "numbers are words");
+        assert_eq!(used("arxiv:3", &["Lake sediment cores record a pulse"], ""), 1, "a failed quote does not block it");
+        assert_eq!(used("arxiv:1", &["Abrupt thaw released methane"], ""), 0, "part of a held quote");
+        assert_eq!(used("arxiv:1", &[&format!("{PAPER_1} And two")], ""), 0, "three words longer");
+        assert_eq!(used("arxiv:1", &[&format!("{PAPER_1} And so on too.")], ""), 1, "four words longer");
+        assert_eq!(used("arxiv:3", &["Cores record sharp pulses.", "Cores record sharp pulses."], ""), 1, "once is enough");
+        // The failed quote shows no number either.
+        assert_eq!(used("arxiv:3", &["Lake sediment cores record a pulse"], "by 7 points"), 0);
     }
 
     /// The dissent that a reply brings is added to the dissent that is there.
