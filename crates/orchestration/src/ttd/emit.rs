@@ -44,7 +44,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 
-use crate::ttd::artifact::{ArgumentationGraph, SynthesisArtifact, code_version};
+use crate::ttd::artifact::{ArgumentationGraph, ClaimQuote, SynthesisArtifact, code_version};
 use crate::ttd::citations::is_quoted;
 use crate::ttd::mod_types::TtdError;
 
@@ -300,7 +300,16 @@ pub fn emit_review(
                 .sources
                 .iter()
                 .map(|source| {
-                    let status = if is_quoted(source_claim, source) { "quoted" } else { "cited-only" };
+                    let found = |q: &ClaimQuote| {
+                        q.source == *source && q.status.as_deref() == Some("verified")
+                    };
+                    let status = if is_quoted(source_claim, source) {
+                        "quoted"
+                    } else if source_claim.quotes.iter().any(found) {
+                        "short-quote"
+                    } else {
+                        "cited-only"
+                    };
                     let entry = [("source", source.as_str()), ("status", status)];
                     Value::Mapping(entry.map(|(k, v)| (k.into(), v.into())).into_iter().collect())
                 })
@@ -793,8 +802,8 @@ mod tests {
         let mut synthesis = SynthesisArtifact::new("s", "r", "q", "small", "v3");
         synthesis.claims =
             serde_yaml::from_str(
-                "[{text: one, sources: [p1, p2], quotes: [{source: p1, text: q, status: verified}]}, \
-                 {text: two, sources: [p2]}]",
+                "[{text: one, sources: [p1, p2], quotes: [{source: p1, text: a b c d e f g h i j, status: verified}]}, \
+                 {text: two, sources: [p2], quotes: [{source: p2, text: a b, status: verified}]}]",
             )
             .unwrap();
         synthesis.narrative = "It helps [C1].".into();
@@ -820,6 +829,7 @@ mod tests {
         assert_eq!(v["claims"][0]["citations"][0]["status"], "quoted");
         assert_eq!(v["claims"][0]["citations"][1]["source"], "p2");
         assert_eq!(v["claims"][0]["citations"][1]["status"], "cited-only");
+        assert_eq!(v["claims"][1]["citations"][0]["status"], "short-quote");
         assert_eq!(v["references"][0]["quoted"], true);
         assert_eq!(v["references"][1]["quoted"], false);
         assert_eq!(v["references"][0]["label"], "Lee, 2024");

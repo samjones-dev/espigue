@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ttd::artifact::{Claim, SynthesisArtifact};
+use crate::ttd::artifact::{Claim, ClaimQuote, SynthesisArtifact};
 use crate::ttd::emit::Reference;
 
 /// Resolved metadata for one paper, parsed from the `papers` table row.
@@ -159,6 +159,19 @@ fn letter_suffix(i: usize) -> String {
 /// Follows the label of a paper cited with no checked quote behind it.
 pub const CITED_ONLY_MARK: &str = "†";
 
+/// The fewest words a checked quote needs to count as a passage.
+///
+/// In six runs, 22 of 103 checked quotes had 8 words or fewer, such as "However,
+/// no prior system combines", and most of those with 9 were cut off too.
+pub const MIN_QUOTE_WORDS: usize = 10;
+
+/// True when the quote was found in its paper and is long enough to be read on
+/// its own.
+pub(crate) fn is_passage(quote: &ClaimQuote) -> bool {
+    quote.status.as_deref() == Some("verified")
+        && quote.text.split_whitespace().count() >= MIN_QUOTE_WORDS
+}
+
 /// One claim resting on one paper.
 #[derive(Debug, Clone, PartialEq)]
 struct Pair {
@@ -167,12 +180,9 @@ struct Pair {
     quoted: bool,
 }
 
-/// True when `claim` carries a quote from `source` that passed the check.
+/// True when `claim` carries a checked passage from `source`.
 pub(crate) fn is_quoted(claim: &Claim, source: &str) -> bool {
-    claim
-        .quotes
-        .iter()
-        .any(|q| q.source == source && q.status.as_deref() == Some("verified"))
+    claim.quotes.iter().any(|q| q.source == source && is_passage(q))
 }
 
 /// The papers one claim cites, without repeats.
@@ -457,7 +467,7 @@ pub fn apply_author_year_citations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ttd::artifact::{Claim, ClaimQuote, NarrativeStatement, SynthesisArtifact};
+    use crate::ttd::artifact::NarrativeStatement;
 
     fn meta(authors: &[&str], year: Option<i64>) -> PaperMeta {
         PaperMeta {
@@ -487,7 +497,7 @@ mod tests {
     }
 
     fn quote(source: &str, status: &str) -> ClaimQuote {
-        serde_yaml::from_str(&format!("{{source: '{source}', text: words, status: {status}}}"))
+        serde_yaml::from_str(&format!("{{source: '{source}', text: one two three four five six seven eight nine ten, status: {status}}}"))
             .unwrap()
     }
 
@@ -585,6 +595,15 @@ mod tests {
             [true, false, false]
         );
         assert_eq!(count_quoted(&art), (1, 4));
+    }
+
+    /// A few checked words are not a passage.
+    #[test]
+    fn a_short_quote_does_not_count() {
+        let mut one = claim("one", &["p1"]);
+        assert!(is_quoted(&one, "p1"));
+        one.quotes[0].text = "one two three four five six seven eight nine".into();
+        assert!(!is_quoted(&one, "p1"));
     }
 
     /// Smith is C1 and Jones is C2.

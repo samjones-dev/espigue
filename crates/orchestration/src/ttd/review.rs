@@ -6,7 +6,7 @@
 
 use crate::ttd::artifact::{Claim, SynthesisArtifact};
 use crate::ttd::citations::{
-    CITED_ONLY_MARK, InternalId, count_quoted, is_quoted, parse_internal_id,
+    CITED_ONLY_MARK, InternalId, count_quoted, is_passage, is_quoted, parse_internal_id,
 };
 use crate::ttd::emit::{Reference, ReviewHeader};
 use crate::ttd::engine::split_sentences;
@@ -171,11 +171,13 @@ fn finding_in_full(n: usize, claim: &Claim, references: &[Reference]) -> String 
     let mut parts = vec![format!("### Finding {n}"), one_line(&claim.text)];
     let checked = claim.quotes.iter().filter(|q| q.status.as_deref() == Some("verified"));
     for quote in checked {
-        let note = if quote.snapped {
-            " The tool chose this sentence: the model's own wording was not in the paper."
-        } else {
-            ""
-        };
+        let mut note = String::new();
+        if quote.snapped {
+            note += " The tool chose this sentence: the model's own wording was not in the paper.";
+        }
+        if !is_passage(quote) {
+            note += " Too short to count as a passage.";
+        }
         parts.push(format!("> “{}” — {}.{note}", one_line(&quote.text), paper(&quote.source)));
     }
     let cited_only: Vec<String> = claim
@@ -265,10 +267,12 @@ mod tests {
   support_level: contested
   evidence_grade: moderate
   quotes:
-  - {source: p1, text: Sharing saves tokens., status: verified, snapped: true}
+  - {source: p1, text: Sharing one memory saves tokens in each of the tests., status: verified, snapped: true}
   - {source: p2, text: Invented words., status: absent}
 - text: Locks are rare.
   sources: [p2]
+  quotes:
+  - {source: p2, text: Locks are, status: verified}
 ",
         )
         .unwrap();
@@ -374,11 +378,12 @@ mod tests {
         assert!(first.contains("It saves 6.5% | of tokens."), "{first}");
         assert!(
             first.contains(
-                "> “Sharing saves tokens.” — [Lee, 2024](https://example.org/p1). The tool chose"
+                "> “Sharing one memory saves tokens in each of the tests.” — [Lee, 2024](https://example.org/p1). The tool chose"
             ),
             "{first}"
         );
         assert!(first.contains("No checked quote from: [Roy, 2024](https://example.org/p2)."));
+        assert!(second.contains("“Locks are” — [Roy, 2024](https://example.org/p2). Too short"));
         assert!(!review.contains("Invented words"));
         assert!(second.split("## References").next().unwrap().contains(
             "**This finding has no checked quote.** It cites: [Roy, 2024]"
