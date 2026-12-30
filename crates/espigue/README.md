@@ -205,22 +205,35 @@ is tuned against measurable quality, not just a prompt that sounds confident.
 prose (`graph.md`) is one rendering of it; everything behind that prose is present
 in machine-readable form:
 
-- **Claims**, each a structured record: the claim and its author-year citation,
+- **`question`**, exactly as you asked it.
+- **`run`** — the run `id`, whether it was `degraded`, the `notice` that says what
+  went wrong or was left out, the `espigue_version`, how many papers were
+  collected, and the `settings`.
+- **`models`** — `draft` writes the candidates and `merge` writes the final text.
+- **Claims**, each a structured record: an `id` (`C1`, `C2`), the claim and its author-year citation,
   the sources behind it, a `support_level` (converging / established / contested),
   an `evidence_grade`, the `method` the evidence came from, the `year`, and a
   `lineage` line tracing who first showed it and who corroborated.
 - **Verified quotes** per claim — the verbatim sentence, its source, the source
-  node it resolves to, and a `status` (`verified` / `snapped` / `paraphrased` /
-  `absent`) from the mechanical check above.
+  node it resolves to, and a `status` from the mechanical check above. `snapped:
+  true` means the tool swapped the model's wording for the closest real sentence.
 - **The shape of the field** as first-class lists: `areas_of_agreement`,
   `areas_of_disagreement`, `uncertainties`, and `minority_reports` — not buried in
   prose.
 - **`narrative_statements`**, mapping each sentence of the review back to the
   claims it rests on — sentence-level traceability from prose to evidence.
+- **`references`** — one entry per cited paper: `id` (as used in a claim's
+  `sources`), the `label` used in the prose, `title`, `authors`, `year`, `url`, and
+  `full_text`, which is false when the run had only the abstract.
 - **`gaps`** — the open research questions the synthesis surfaced, each typed
   `empirical` / `methodological` / `theoretical`.
 - A provenance header (`model`, `prompt_version`, `code_version`, `generated_at`)
-  so any review reproduces.
+  that records how the file was made. Models vary between calls, so a second run
+  gives a different review. `code_version` is the git commit of the folder you ran
+  in; use `run.espigue_version` to name the tool.
+
+`schema_version` is `2.1`. It adds `question`, `run`, `models`, `references` and
+claim ids to `2.0` and moves nothing, so code written for `2.0` still works.
 
 Each review is therefore a small, queryable knowledge graph of a field: you can
 sort claims by evidence grade, pull only the contested ones, or follow any quote

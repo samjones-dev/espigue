@@ -16,6 +16,7 @@ use orchestration::{
     ttd::{
         artifact::{ArgumentationGraph, SynthesisArtifact},
         citations::{apply_author_year_citations, PaperMeta},
+        emit::{emit_review, Models, ReviewHeader, RunInfo, RunSettings},
         engine::{run_engine_with_bib, EngineConfig, ResumeState},
         retrieval::{CallbackLitSearch, LitRetriever, RetrievalPolicy},
         term_sheet::PromptProfile,
@@ -1383,9 +1384,10 @@ async fn fetch_paper_meta(
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!(
-        "SELECT paper_id, title, year, authors, url FROM papers WHERE paper_id IN ({placeholders})"
+        "SELECT paper_id, title, year, authors, url, fulltext_status = 'indexed' \
+         FROM papers WHERE paper_id IN ({placeholders})"
     );
-    let mut q = sqlx::query_as::<_, (String, Option<String>, Option<i64>, String, Option<String>)>(
+    let mut q = sqlx::query_as::<_, (String, Option<String>, Option<i64>, String, Option<String>, bool)>(
         &sql,
     );
     for sid in source_ids {
@@ -1393,9 +1395,10 @@ async fn fetch_paper_meta(
     }
     match q.fetch_all(pool).await {
         Ok(rows) => {
-            for (paper_id, title, year, authors_json, url) in rows {
+            for (paper_id, title, year, authors_json, url, full_text) in rows {
                 let authors: Vec<String> = serde_json::from_str(&authors_json).unwrap_or_default();
-                map.insert(paper_id, PaperMeta { authors, year, title, url });
+                let full_text = Some(full_text);
+                map.insert(paper_id, PaperMeta { authors, year, title, url, full_text });
             }
         }
         Err(e) => {
@@ -1721,6 +1724,39 @@ fn fold_note(degraded: bool, notice: String, note: Option<String>) -> (bool, Str
     }
 }
 
+/// What the published review says about its own making.
+fn review_header(
+    question: &str,
+    opts: &ReviewOptions,
+    run_id: &str,
+    top_k: usize,
+    papers_collected: usize,
+    degraded: bool,
+    notice: &str,
+) -> ReviewHeader {
+    ReviewHeader {
+        question: question.to_string(),
+        run: RunInfo {
+            id: run_id.to_string(),
+            degraded,
+            notice: notice.to_string(),
+            espigue_version: env!("CARGO_PKG_VERSION").to_string(),
+            papers_collected,
+            settings: RunSettings {
+                profile: prompt_profile_str(opts.profile).to_string(),
+                scope: scope_str(opts.scope).to_string(),
+                top_k,
+                seed_papers: opts.seed_papers.clone(),
+                embedding_model: opts.embedding_model.clone(),
+            },
+        },
+        models: Models {
+            draft: opts.model.clone(),
+            merge: opts.merger_model.clone().unwrap_or_else(|| opts.model.clone()),
+        },
+    }
+}
+
 /// Note for internal ids left in running prose, or `None` when there are none.
 fn leftover_ids_note(ids: &[String]) -> Option<String> {
     (!ids.is_empty()).then(|| {
@@ -1921,7 +1957,9 @@ async fn run_engine_and_finish(
     let mut engine_degradations: Vec<String> = Vec::new();
     // Internal ids the writer left in running prose: a note for the reader.
     let mut leftover_ids: Vec<String> = Vec::new();
-    let (synthesis_yaml, graph_markdown, narrative, run_degraded, run_notice) = match engine_result {
+    // The finished review, serialised once the run's notice is known.
+    let mut published = None;
+    let (engine_yaml, graph_markdown, narrative, run_degraded, run_notice) = match engine_result {
         Ok(mut result) => {
             engine_degradations = std::mem::take(&mut result.degradations);
             let graph_markdown = result.graph.to_markdown();
@@ -1937,18 +1975,10 @@ async fn run_engine_and_finish(
                         }
                     }
                     let meta = fetch_paper_meta(ctx.lit_pool.as_ref(), &cited).await;
-                    leftover_ids = apply_author_year_citations(&mut result.synthesis, &meta);
-                    match result.synthesis.to_yaml() {
-                        Ok(y) => y,
-                        Err(e) => {
-                            tracing::warn!(
-                                run_id = %run_id,
-                                error = %e,
-                                "synthesize: citation re-serialise failed; emitting pre-citation yaml"
-                            );
-                            result.yaml
-                        }
-                    }
+                    let citations = apply_author_year_citations(&mut result.synthesis, &meta);
+                    leftover_ids = citations.leftover_ids;
+                    published = Some((result.synthesis, citations.references));
+                    result.yaml
                 }
                 PromptProfile::V1Delphi => result.yaml,
             };
@@ -2011,6 +2041,21 @@ async fn run_engine_and_finish(
     let (degraded, notice) = fold_note(degraded, notice, topicality_notice);
     let (degraded, notice) = fold_note(degraded, notice, seed_notice);
     let (degraded, notice) = fold_note(degraded, notice, leftover_ids_note(&leftover_ids));
+
+    let synthesis_yaml = match &published {
+        None => engine_yaml,
+        Some((synthesis, references)) => {
+            let header = review_header(question, opts, &run_id, top_k, bib_count, degraded, &notice);
+            emit_review(synthesis, &header, references).unwrap_or_else(|e| {
+                tracing::warn!(
+                    run_id = %run_id,
+                    error = %e,
+                    "synthesize: citation re-serialise failed; emitting pre-citation yaml"
+                );
+                engine_yaml
+            })
+        }
+    };
 
     tracing::info!(
         run_id = %run_id,
@@ -2321,6 +2366,51 @@ mod tests {
                 "prompt_profile_str({profile:?}) must parse back"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn paper_meta_says_which_papers_were_read_in_full() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            "CREATE TABLE papers (paper_id TEXT PRIMARY KEY, title TEXT NOT NULL, year INTEGER, \
+             authors TEXT NOT NULL, url TEXT NOT NULL, fulltext_status TEXT NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (id, status) in [("p1", "indexed"), ("p2", "none"), ("p3", "failed")] {
+            sqlx::query("INSERT INTO papers VALUES (?, 'T', 2024, '[\"Ann Lee\"]', 'u', ?)")
+                .bind(id)
+                .bind(status)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let ids = ["p1", "p2", "p3"].map(str::to_string);
+        let meta = fetch_paper_meta(&pool, &ids).await;
+        assert_eq!(meta["p1"].authors, ["Ann Lee"]);
+        assert_eq!(
+            ids.map(|id| meta[&id].full_text),
+            [Some(true), Some(false), Some(false)]
+        );
+    }
+
+    #[test]
+    fn review_header_names_both_models_and_the_run_state() {
+        let opts = ReviewOptions {
+            model: "small".into(),
+            merger_model: Some("large".into()),
+            ..ReviewOptions::default()
+        };
+        let h = review_header("Why?", &opts, "run-1", 7, 40, true, "a lane failed");
+        assert_eq!((h.question.as_str(), h.run.id.as_str()), ("Why?", "run-1"));
+        assert_eq!((h.models.draft.as_str(), h.models.merge.as_str()), ("small", "large"));
+        assert_eq!((h.run.degraded, h.run.notice.as_str()), (true, "a lane failed"));
+        assert_eq!((h.run.settings.top_k, h.run.papers_collected), (7, 40));
+
+        let one_model = ReviewOptions { merger_model: None, ..opts };
+        let h = review_header("Why?", &one_model, "run-1", 7, 40, false, "");
+        assert_eq!(h.models.merge, "small");
     }
 
     #[test]

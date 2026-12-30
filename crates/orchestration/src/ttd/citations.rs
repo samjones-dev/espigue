@@ -30,6 +30,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ttd::artifact::SynthesisArtifact;
+use crate::ttd::emit::Reference;
 
 /// Resolved metadata for one paper, parsed from the `papers` table row.
 ///
@@ -46,6 +47,17 @@ pub struct PaperMeta {
     pub title: Option<String>,
     /// Canonical URL (arxiv abstract link for arxiv sources).
     pub url: Option<String>,
+    /// Whether the store holds the paper's full text (`false`: abstract only).
+    pub full_text: Option<bool>,
+}
+
+/// What citation rendering hands back beside the changed artifact.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Citations {
+    /// One entry per cited paper, in reference-list order.
+    pub references: Vec<Reference>,
+    /// Internal ids still in the prose, for the caller to report.
+    pub leftover_ids: Vec<String>,
 }
 
 /// Extract a citation surname from a full author name.
@@ -287,39 +299,41 @@ fn leftover_ids(prose: &str, terms: &BTreeSet<String>) -> Vec<String> {
     found.into_iter().map(str::to_string).collect()
 }
 
-/// Render the `## References` block body (one markdown bullet per cited source),
-/// or empty string when nothing is cited.
-///
-/// Entries follow the union of `claim.sources` across all claims, in first-seen
-/// order. Each entry: `- {author-year}. {title}. {url}` with missing parts
-/// gracefully omitted; sources without metadata render their raw id.
-fn render_references(
+/// Build one reference entry per cited paper, in the order given.
+fn build_references(
     cited: &[String],
     labels: &BTreeMap<String, String>,
     meta: &BTreeMap<String, PaperMeta>,
-) -> String {
-    if cited.is_empty() {
-        return String::new();
-    }
-
-    let mut lines: Vec<String> = Vec::new();
-    for sid in cited {
-        let line = match meta.get(sid) {
-            Some(m) => {
-                let head = labels.get(sid).unwrap_or(sid);
-                let mut entry = format!("- {head}");
-                if let Some(title) = m.title.as_deref().filter(|t| !t.trim().is_empty()) {
-                    entry.push_str(&format!(". {}", title.trim()));
-                }
-                if let Some(url) = m.url.as_deref().filter(|u| !u.trim().is_empty()) {
-                    entry.push_str(&format!(". {}", url.trim()));
-                }
-                entry
+) -> Vec<Reference> {
+    let text = |t: &Option<String>| t.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    cited
+        .iter()
+        .map(|id| {
+            let m = meta.get(id).cloned().unwrap_or_default();
+            Reference {
+                id: id.clone(),
+                label: labels.get(id).unwrap_or(id).clone(),
+                title: text(&m.title),
+                authors: m.authors,
+                year: m.year,
+                url: text(&m.url),
+                full_text: m.full_text,
             }
-            None => format!("- {sid}"),
-        };
-        lines.push(line);
-    }
+        })
+        .collect()
+}
+
+/// Render the `## References` block body, one markdown bullet per entry:
+/// `- {label}. {title}. {url}`, with missing parts left out.
+fn render_references(references: &[Reference]) -> String {
+    let lines: Vec<String> = references
+        .iter()
+        .map(|r| {
+            let parts = [Some(&r.label), r.title.as_ref(), r.url.as_ref()];
+            let parts: Vec<&str> = parts.into_iter().flatten().map(String::as_str).collect();
+            format!("- {}", parts.join(". "))
+        })
+        .collect();
     lines.join("\n")
 }
 
@@ -330,15 +344,15 @@ fn render_references(
 ///    with author-year groups (fork 1).
 /// 3. Appends a `## References` section to `narrative` (fork 2).
 ///
-/// Returns the internal ids still left in the prose (see [`leftover_ids`]), for
-/// the caller to report.
+/// Returns the reference entries and the internal ids still left in the prose
+/// (see [`leftover_ids`]).
 ///
 /// Caller MUST gate this on `V2LitReview`/`V3LitReviewLong` — running it on v1
 /// would mutate byte-identical output.
 pub fn apply_author_year_citations(
     synthesis: &mut SynthesisArtifact,
     meta: &BTreeMap<String, PaperMeta>,
-) -> Vec<String> {
+) -> Citations {
     // One label per paper, shared by claims, prose and references.
     let cited = cited_sources(synthesis);
     let labels = assign_labels(&cited, meta);
@@ -362,18 +376,18 @@ pub fn apply_author_year_citations(
         stmt.text = replace_markers(&stmt.text, &claim_sources, &labels, &terms);
     }
 
-    let leftover = leftover_ids(&synthesis.narrative, &terms);
+    let leftover_ids = leftover_ids(&synthesis.narrative, &terms);
 
     // 3. Append a References section (fork 2).
-    let references = render_references(&cited, &labels, meta);
+    let references = build_references(&cited, &labels, meta);
     if !references.is_empty() {
         if !synthesis.narrative.is_empty() {
             synthesis.narrative.push_str("\n\n");
         }
         synthesis.narrative.push_str("## References\n\n");
-        synthesis.narrative.push_str(&references);
+        synthesis.narrative.push_str(&render_references(&references));
     }
-    leftover
+    Citations { references, leftover_ids }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -389,6 +403,7 @@ mod tests {
             year,
             title: Some("A Study of Things".to_string()),
             url: Some("https://arxiv.org/abs/2105.14103".to_string()),
+            full_text: Some(true),
         }
     }
 
@@ -480,7 +495,7 @@ mod tests {
             vec![claim(claim_1, &["arxiv:s1"]), claim("two", &["arxiv:s2"])],
             narrative,
         );
-        let leftover = apply_author_year_citations(&mut art, &m);
+        let leftover = apply_author_year_citations(&mut art, &m).leftover_ids;
         let prose = art.narrative.split("\n\n## References").next().unwrap().to_string();
         (prose, leftover)
     }
