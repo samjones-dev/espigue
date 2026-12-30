@@ -1,110 +1,64 @@
-//! Decide whether two groups of runs differ by more than their own spread.
+//! Test the one or two measures that the user named before the runs.
 //!
-//! The test is a pooled two-sample t-test. The error budget of 1 in 20 is
-//! shared across all the measures in a family, because eight looks at pure
-//! noise would otherwise find a "real" change in about one comparison in
-//! three.
+//! The test is a pooled two-sample t-test. Two named measures share the error
+//! budget of 1 in 20. Everything else is printed as it is, with no test.
 
-use crate::{Better, Family, MEASURES, Measure, Readings};
+use crate::Readings;
 
 const ERROR_BUDGET: f64 = 0.05;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    Better,
-    /// The measure improved, but its guard fell by more than the spread.
-    Suspect,
-    Worse,
-    /// A size moved by more than the noise.
-    Changed,
-    /// The difference sits inside the noise.
-    Noise,
-    /// A run lacks this number, or neither group has a repeat.
-    Unknown,
+pub enum Outcome {
+    Rose,
+    Fell,
+    /// The change sits inside the noise. This is not evidence of no change.
+    InsideNoise,
+    /// A run lacks this number.
+    Missing,
+    /// Neither group has a repeat run, so the noise is unknown.
+    NoRepeat,
 }
 
 #[derive(Debug)]
-pub struct Row {
-    pub measure: &'static Measure,
-    pub a: Vec<f64>,
-    pub b: Vec<f64>,
-    /// How far the means must differ before the difference counts.
+pub struct Decision {
+    pub outcome: Outcome,
+    pub change: Option<f64>,
+    /// The smallest change that would count.
     pub needs: Option<f64>,
-    pub verdict: Verdict,
 }
 
 pub fn mean(xs: &[f64]) -> f64 {
     xs.iter().sum::<f64>() / xs.len() as f64
 }
 
-struct Moved {
-    a: Vec<f64>,
-    b: Vec<f64>,
-    diff: f64,
-    spread: f64,
-    needs: f64,
-}
-
-fn moved(name: &str, a: &[Readings], b: &[Readings], tests: usize) -> Option<Moved> {
-    let all = |runs: &[Readings]| runs.iter().map(|r| r.get(name).copied()).collect::<Option<Vec<_>>>();
-    let (ra, rb) = (all(a)?, all(b)?);
-    let step = ra.iter().chain(&rb).map(|r| r.step).fold(0.0, f64::max);
-    let (a, b): (Vec<f64>, Vec<f64>) =
-        (ra.iter().map(|r| r.value).collect(), rb.iter().map(|r| r.value).collect());
-    let freedom = (a.len() + b.len()).checked_sub(2).filter(|f| *f > 0 && !a.is_empty() && !b.is_empty())?;
-    let squares = |xs: &[f64]| xs.iter().map(|x| (x - mean(xs)).powi(2)).sum::<f64>();
+/// `named` is how many measures the user named, and so how many tests share
+/// the error budget.
+pub fn decide(measure: &str, a: &[Readings], b: &[Readings], named: usize) -> Decision {
+    let all = |runs: &[Readings]| runs.iter().map(|r| r.get(measure).copied()).collect::<Option<Vec<_>>>();
+    let (Some(a), Some(b)) = (all(a), all(b)) else {
+        return Decision { outcome: Outcome::Missing, change: None, needs: None };
+    };
     // The spread is never taken as less than one item. Three equal small
     // counts do not prove that the count has no noise.
+    let step = a.iter().chain(&b).map(|r| r.step).fold(0.0, f64::max);
+    let values = |rs: &[crate::Reading]| rs.iter().map(|r| r.value).collect::<Vec<_>>();
+    let (a, b) = (values(&a), values(&b));
+    let change = mean(&b) - mean(&a);
+    let freedom = (a.len() + b.len()).saturating_sub(2);
+    if freedom == 0 {
+        return Decision { outcome: Outcome::NoRepeat, change: Some(change), needs: None };
+    }
+    let squares = |xs: &[f64]| xs.iter().map(|x| (x - mean(xs)).powi(2)).sum::<f64>();
     let spread = ((squares(&a) + squares(&b)) / freedom as f64).sqrt().max(step);
-    let needs = critical_t(freedom, ERROR_BUDGET / tests as f64)
+    let needs = critical_t(freedom, ERROR_BUDGET / named as f64)
         * spread
         * (1.0 / a.len() as f64 + 1.0 / b.len() as f64).sqrt();
-    let diff = mean(&b) - mean(&a);
-    Some(Moved { a, b, diff, spread, needs })
-}
-
-pub fn compare(a: &[Readings], b: &[Readings]) -> Vec<Row> {
-    let row = |measure: &'static Measure| {
-        let tests = MEASURES.iter().filter(|m| m.family == measure.family).count();
-        let Some(m) = moved(measure.name, a, b, tests) else {
-            let known = |runs: &[Readings]| runs.iter().filter_map(|r| r.get(measure.name)).map(|r| r.value).collect();
-            return Row { measure, a: known(a), b: known(b), needs: None, verdict: Verdict::Unknown };
-        };
-        let guard_fell = measure.guard.is_some_and(|guard| match moved(guard, a, b, 1) {
-            Some(g) => g.diff < -g.spread,
-            None => true,
-        });
-        let verdict = if m.diff.abs() <= m.needs {
-            Verdict::Noise
-        } else {
-            match (measure.better, m.diff > 0.0) {
-                (Better::Neither, _) => Verdict::Changed,
-                (Better::Higher, true) | (Better::Lower, false) if guard_fell => Verdict::Suspect,
-                (Better::Higher, true) | (Better::Lower, false) => Verdict::Better,
-                _ => Verdict::Worse,
-            }
-        };
-        Row { measure, a: m.a, b: m.b, needs: Some(m.needs), verdict }
+    let outcome = match change {
+        c if c > needs => Outcome::Rose,
+        c if c < -needs => Outcome::Fell,
+        _ => Outcome::InsideNoise,
     };
-    MEASURES.iter().map(row).collect()
-}
-
-/// One sentence for the whole comparison. Only quality measures vote.
-pub fn summary(rows: &[Row]) -> &'static str {
-    let any = |v| rows.iter().any(|r| r.measure.family == Family::Quality && r.verdict == v);
-    if rows.iter().all(|r| r.needs.is_none()) {
-        "CANNOT SAY. Neither group has a repeat run, so the noise is unknown."
-    } else if any(Verdict::Worse) && any(Verdict::Better) {
-        "MIXED. Some quality measures rose and some fell, both by more than the noise."
-    } else if any(Verdict::Worse) {
-        "WORSE. At least one quality measure fell by more than the noise."
-    } else if any(Verdict::Suspect) {
-        "NOT PROVEN. A quality measure rose, but the number that guards it fell."
-    } else if any(Verdict::Better) {
-        "BETTER. At least one quality measure improved by more than the noise, and none got worse."
-    } else {
-        "NO REAL DIFFERENCE FOUND. Every quality change sits inside the noise, or could not be compared."
-    }
+    Decision { outcome, change: Some(change), needs: Some(needs) }
 }
 
 /// The two-sided critical value of Student's t.

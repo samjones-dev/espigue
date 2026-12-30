@@ -1,62 +1,58 @@
-# Score: did the reviews get better?
+# Score: count the checked quotes in finished reviews
 
-`score` reads finished reviews and counts how much of what they say a reader can trace to words in a paper. It makes no model calls and needs no network.
+`score` counts how much of a review carries a checked quote, and compares two groups of runs. It makes no model calls and needs no network. It does not say whether a review is good.
 
 ```bash
-# Print the checks for the public samples.
+# Print the counts for the public samples.
 cargo run -p score -- examples/reviews/*.yaml
 
-# Compare two groups of runs.
-cargo run -p score -- old1 old2 old3 --vs new1 new2 new3
+# Compare two groups on a measure that you chose before the runs.
+cargo run -p score -- old1 old2 old3 --vs new1 new2 new3 --decide "pairs with verified quote %"
 ```
 
 A run is a `synthesis.yaml` file, or a folder that holds one. If `plain.log` or `run.log` sits next to `synthesis.yaml`, the cost comes from there.
 
-## Quality
+## Counts
 
-A claim is backed when a verified quote comes from a paper that the claim cites, and the quote is about the same thing. The quote must share three long words with the claim, or one number of two digits or more.
+| Measure | What it counts |
+| --- | --- |
+| claims | claims in the review |
+| claim-paper pairs | one claim and one paper that it cites |
+| verified quotes | quotes that the file marks `verified` |
+| off-topic quotes | verified quotes that share fewer than 3 long words with their claim, or come from a paper that the claim does not cite |
+| claims with on-topic quote % | claims with at least one verified quote that is not off topic |
+| pairs with verified quote % | pairs where the claim has a verified quote from that paper |
 
-Each number has a guard, because each can be raised by a change that makes reviews worse. A gain does not count while its guard falls by more than its spread.
+On topic does not mean supported. One reader checked 88 claims that carry a checked quote on the same subject. The quote supported the main point of 52, only a part of 31, and nothing in 5.
 
-| Measure | Good | How to cheat | Guard |
-| --- | --- | --- | --- |
-| backed claims %: claims with a backing quote | up | drop the hard claims | backed claims |
-| backed links %: claim-to-paper links with a backing quote | up | cite one paper each time | backed papers |
-| backed papers: papers that back at least one claim | up | pad each claim with papers | backed links % |
-| traced numbers %: numbers in claims that appear in the claim's own verified quotes | up | leave numbers out | traced numbers |
-| backed prose %: sentences that cite a backed claim | up | cite the same few claims | backed claims |
-| top paper %: claims that cite the most-cited paper | down | pad each claim with papers | backed links % |
-| ambiguous labels: labels such as 'Yang et al., 2026' that mean two papers | down | cite fewer papers | backed papers |
-| leaked ids: marks such as `C7` or `T2` left in the text | down | write less | words |
+Cost is minutes, model calls, tokens, list cost, failed calls and lost searches. A lost search is an arXiv or Semantic Scholar search that failed or ran out of budget. Only the Claude Code backend logs each call. For other runs, calls, tokens and cost show `?`, not zero. A Claude Code call that fails for good is not logged as a failed call, so that count can be low.
 
-## Size
+## Compare two groups
 
-These numbers have no good direction. They show what else moved: claims, backed claims, traced numbers, cited papers, off-topic quotes, words, uncited sentences and absence sentences.
+Choose one or two measures before you make the runs, and name them with `--decide`. The tool tests only those. It prints the rest as they are, and gives no verdict on the review as a whole.
 
-An absence sentence says that nobody has done something. The count comes from a word pattern and is rough.
+Read each result with the three sizes printed under it. The shares rise when claims are dropped, merged or given fewer papers. They also rise when random sentences are added as quotes.
 
-## Cost
+'Cannot tell' means that these runs cannot show a change. It does not mean that there was none.
 
-Minutes, model calls, tokens, list cost, failed calls and lost searches. A lost search is an arXiv or Semantic Scholar search that failed or ran out of budget.
+The test is a pooled t-test with a 1 in 20 chance of a false alarm, shared between the measures that you name. To count, a change must beat this many times the spread:
 
-Only the Claude Code backend logs each call. For other runs, calls, tokens and cost show `?`, not zero. A Claude Code call that fails for good is not logged as a failed call, so that count can be low.
+| Runs in each group | One measure named | Two named |
+| --- | ---: | ---: |
+| 3 | 2.3 | 2.9 |
+| 5 | 1.5 | 1.7 |
+| 8 | 1.1 | 1.3 |
 
-## When a difference counts
-
-- The test is a pooled t-test. It shares a 1 in 20 chance of a false alarm across all the quality measures.
-- `needs` is the smallest change that counts. Look at it before you plan a comparison.
-- With 3 runs in each group, a quality change must be 4.3 times the spread (one standard deviation) to count. With 5 runs it is 2.3 times, and with 8 runs 1.6 times.
-- One run against one run gets no answer. Use three or more in each group.
-- The spread is never taken as less than one item, even when the runs agree exactly.
-- The command refuses a copied run, and refuses runs that its logs show to answer different questions.
-- It warns when more than one setting changed, or when it cannot tell.
-
-'No real difference found' does not mean that the groups are equal. It means that these runs cannot show one.
+- The spread is one standard deviation, and never less than one item. With 15 claims, one item is 6.7 points. So with 3 runs in each group and one measure named, a share of claims must move at least 15.1 points.
+- A spread from 3 runs is only a rough guess. The true one can be half as large or 6 times as large.
+- One run against one run gets no answer.
+- The command refuses a copied run, and refuses runs that their logs show to answer different questions.
+- It warns when the groups differ in size, when more than one setting changed, or when it cannot tell.
 
 ## What it cannot see
 
 - Whether a quote supports the claim or contradicts it.
 - Whether the review found the right papers, or answers the question.
-- Whether `verified` is true. It trusts the label in the file, so a change that loosens quote checking will look like a gain.
+- Whether `verified` is true. It trusts the label in the file, so looser quote checking will raise the counts.
 
-A person has to check those. Do not merge a change on this score alone.
+A person has to check those. Do not merge a change on these counts alone.

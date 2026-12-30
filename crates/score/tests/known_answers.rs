@@ -1,9 +1,9 @@
 //! Constructed reviews and groups whose right answer is known in advance.
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use score::compare::{Verdict, compare, summary};
+use score::compare::{Outcome, decide};
 use score::review::Review;
-use score::{MEASURES, Reading, Readings, log};
+use score::{Reading, Readings, log};
 use std::process::Command;
 
 const REVIEW: &str = r#"
@@ -11,126 +11,94 @@ study_id: espigue-aaaa1111
 claims:
 - text: Shared memory reduces coordination overhead by 40% in planning tasks.
   sources: [paper:one, paper:two]
-  citation: (Li et al., 2025; Yang et al., 2026)
   quotes:
   - {source: paper:one, status: verified, text: "shared memory cut coordination overhead by 40% on planning"}
 - text: Poisoned records persist across sessions and reach 12% of later answers.
   sources: [paper:three]
-  citation: (Yang et al., 2026)
   quotes:
   - {source: paper:three, status: verified, text: "We thank the reviewers for their helpful remarks"}
   - {source: paper:three, status: absent, text: "poisoned records persist across sessions, reaching 12%"}
   - {source: paper:nine, status: verified, text: "poisoned records persist across sessions, reaching 12%"}
 - text: Validators stop conflicting writes.
   sources: [paper:one]
-  citation: (Li et al., 2025)
-  quotes: null
-narrative: "Shared memory helps (Li et al., 2025; Yang et al., 2026). Records persist (Yang et al., 2026). See [C2]. No study compares the two."
+narrative: "Shared memory helps (Li et al., 2025; Yang et al., 2026)."
 narrative_statements:
 - {text: "Shared memory helps (Li et al., 2025; Yang et al., 2026).", claim_refs: [C1]}
-- {text: "Records persist (Yang et al., 2026).", claim_refs: [C2]}
 "#;
 
 fn value(r: &Readings, name: &str) -> f64 {
     r[name].value
 }
 
-#[test]
-fn a_known_review_gets_the_known_score() {
-    let r = Review::parse(REVIEW).unwrap().readings();
-    let near = |name: &str, want: f64| assert!((value(&r, name) - want).abs() < 0.01, "{name}: {}", value(&r, name));
-    // Only claim 1 has a verified quote, from its own paper, on its subject.
-    near("backed claims %", 33.33);
-    near("backed links %", 25.0);
-    near("backed papers", 1.0);
-    near("off-topic quotes", 1.0);
-    // 40 is in the quote. 12 is only in quotes that do not count.
-    near("traced numbers %", 50.0);
-    near("backed prose %", 25.0);
-    near("uncited sentences %", 50.0);
-    near("top paper %", 66.67);
-    // "Yang et al., 2026" is both paper two and paper three.
-    near("ambiguous labels", 1.0);
-    near("leaked ids", 1.0);
-    near("absence sentences", 1.0);
+fn score(yaml: &str) -> Readings {
+    Review::parse(yaml).unwrap().readings()
 }
 
 #[test]
-fn padding_a_claim_with_papers_lowers_its_score() {
-    let padded = REVIEW.replace("[paper:one, paper:two]", "[paper:one, paper:two, paper:four, paper:five]");
-    let (before, after) = (Review::parse(REVIEW).unwrap().readings(), Review::parse(&padded).unwrap().readings());
-    assert!(value(&after, "cited papers") > value(&before, "cited papers"));
-    assert!(value(&after, "backed links %") < value(&before, "backed links %"));
-    assert_eq!(value(&after, "backed papers"), value(&before, "backed papers"));
+fn a_known_review_gets_the_known_counts() {
+    let r = score(REVIEW);
+    for (name, want) in [
+        ("claims", 3.0),
+        ("claim-paper pairs", 4.0),
+        ("verified quotes", 3.0),
+        // The thanks to reviewers, and the quote from a paper not cited.
+        ("off-topic quotes", 2.0),
+        ("claims with on-topic quote %", 100.0 / 3.0),
+        ("pairs with verified quote %", 50.0),
+    ] {
+        assert!((value(&r, name) - want).abs() < 0.01, "{name}: {}", value(&r, name));
+    }
 }
 
-fn runs(values: &[&[(&'static str, f64)]]) -> Vec<Readings> {
-    values.iter().map(|run| run.iter().map(|(n, v)| (*n, Reading { value: *v, step: 1.0 })).collect()).collect()
+fn runs(name: &'static str, values: &[f64]) -> Vec<Readings> {
+    values.iter().map(|v| Readings::from([(name, Reading { value: *v, step: 1.0 })])).collect()
 }
 
-fn verdict(a: &[Readings], b: &[Readings], name: &str) -> Verdict {
-    compare(a, b).into_iter().find(|r| r.measure.name == name).unwrap().verdict
-}
-
-fn backed(shares: [f64; 3], counts: [f64; 3]) -> Vec<Readings> {
-    (0..3).flat_map(|i| runs(&[&[("backed claims %", shares[i]), ("backed claims", counts[i])]])).collect()
-}
-
-#[test]
-fn a_large_steady_gain_is_better_and_the_reverse_is_worse() {
-    let (low, high) = (backed([40.0, 42.0, 44.0], [10.0, 11.0, 10.0]), backed([80.0, 82.0, 81.0], [20.0, 21.0, 20.0]));
-    assert_eq!(verdict(&low, &high, "backed claims %"), Verdict::Better);
-    assert!(summary(&compare(&low, &high)).starts_with("BETTER"));
-    assert_eq!(verdict(&high, &low, "backed claims %"), Verdict::Worse);
+fn outcome(a: &[f64], b: &[f64], named: usize) -> Outcome {
+    decide("claims", &runs("claims", a), &runs("claims", b), named).outcome
 }
 
 #[test]
-fn a_gain_inside_the_spread_is_noise() {
-    let (a, b) = (backed([40.0, 60.0, 50.0], [10.0; 3]), backed([55.0, 75.0, 65.0], [10.0; 3]));
-    assert_eq!(verdict(&a, &b, "backed claims %"), Verdict::Noise);
-    assert!(summary(&compare(&a, &b)).starts_with("NO REAL DIFFERENCE"));
+fn a_large_steady_change_counts_in_both_directions() {
+    let (low, high) = ([40.0, 42.0, 44.0], [80.0, 82.0, 81.0]);
+    assert_eq!(outcome(&low, &high, 1), Outcome::Rose);
+    assert_eq!(outcome(&high, &low, 1), Outcome::Fell);
 }
 
 #[test]
-fn a_share_that_rises_because_claims_were_dropped_does_not_count() {
-    let (a, b) = (backed([40.0, 42.0, 44.0], [10.0, 11.0, 10.0]), backed([99.0, 100.0, 100.0], [3.0, 3.0, 4.0]));
-    assert_eq!(verdict(&a, &b, "backed claims %"), Verdict::Suspect);
-    assert!(summary(&compare(&a, &b)).starts_with("NOT PROVEN"));
+fn a_change_inside_the_spread_does_not_count() {
+    assert_eq!(outcome(&[40.0, 60.0, 50.0], &[55.0, 75.0, 65.0], 1), Outcome::InsideNoise);
 }
 
 #[test]
-fn one_run_against_one_run_cannot_say() {
-    let one = backed([40.0; 3], [10.0; 3]);
-    let two = backed([90.0; 3], [20.0; 3]);
-    assert!(summary(&compare(&one[..1], &two[..1])).starts_with("CANNOT SAY"));
+fn equal_repeats_do_not_make_a_change_of_one_item_count() {
+    assert_eq!(outcome(&[0.0; 3], &[1.0; 3], 1), Outcome::InsideNoise);
 }
 
 #[test]
-fn equal_repeats_do_not_make_a_change_of_one_item_real() {
-    assert_eq!(verdict(&runs(&[&[("leaked ids", 0.0)][..]; 3]), &runs(&[&[("leaked ids", 1.0)][..]; 3]), "leaked ids"), Verdict::Noise);
+fn one_run_against_one_run_gets_no_answer() {
+    assert_eq!(outcome(&[40.0], &[90.0], 1), Outcome::NoRepeat);
+}
+
+#[test]
+fn a_number_missing_from_one_run_gets_no_answer() {
+    let mut b = runs("claims", &[80.0, 81.0, 82.0]);
+    b[1].clear();
+    assert_eq!(decide("claims", &runs("claims", &[40.0, 41.0, 42.0]), &b, 1).outcome, Outcome::Missing);
 }
 
 /// Both groups come from the same source, so every finding is false. The
-/// promise is that at most 1 comparison in 20 reports one.
+/// promise is at most 1 comparison in 20, with one measure or with two.
 #[test]
 fn groups_from_one_source_rarely_look_different() {
     let mut rng = StdRng::seed_from_u64(16);
-    let mut group = || -> Vec<Readings> {
-        (0..3)
-            .map(|_| {
-                let draw = |rng: &mut StdRng| 50.0 + (0..12).map(|_| rng.gen_range(-5.0..5.0)).sum::<f64>();
-                MEASURES.iter().map(|m| (m.name, Reading { value: draw(&mut rng), step: 1.0 })).collect()
-            })
-            .collect()
-    };
-    let false_alarms = (0..1000)
-        .filter(|_| {
-            let s = summary(&compare(&group(), &group()));
-            !s.starts_with("NO REAL DIFFERENCE")
-        })
-        .count();
-    assert!(false_alarms <= 65, "{false_alarms} false alarms in 1000");
-    assert!(false_alarms >= 20, "{false_alarms} in 1000: the test is far stricter than it claims");
+    let mut group = || -> [f64; 3] { std::array::from_fn(|_| (0..12).map(|_| rng.gen_range(-5.0..5.0)).sum()) };
+    for named in [1, 2] {
+        let false_alarms = (0..2000)
+            .filter(|_| (0..named).any(|_| outcome(&group(), &group(), named) != Outcome::InsideNoise))
+            .count();
+        assert!((60..=130).contains(&false_alarms), "{named} named: {false_alarms} false alarms in 2000");
+    }
 }
 
 const LOG: &str = r#"2026-01-01T10:00:00Z  INFO espigue::pipeline: synthesize: starting three-lane fusion + TTD run run_id=aaaa1111-22 question_preview=shared memory in teams top_k=10 profile=V3
@@ -187,7 +155,7 @@ fn the_command_refuses_copies_and_mixed_questions() {
     let c = folder(root.path(), "aaaa0003", "q two");
 
     let (ok, text) = cli(&[&a, "--vs", &b]);
-    assert!(ok && text.contains("CANNOT SAY"), "{text}");
+    assert!(ok && text.contains("nothing was tested"), "{text}");
     let (ok, text) = cli(&[&a, &a, "--vs", &b]);
     assert!(!ok && text.contains("appears twice"), "{text}");
     let (ok, text) = cli(&[&a, "--vs", &c]);
@@ -202,4 +170,78 @@ fn a_log_from_another_run_does_not_lend_its_cost() {
     std::fs::write(root.path().join("aaaa0001/plain.log"), LOG).unwrap();
     let (_, text) = cli(&[&a]);
     assert!(text.contains("belongs to another run") && !text.contains("list cost"), "{text}");
+}
+
+/// Three runs of the known review, each altered in the same way.
+fn altered(root: &std::path::Path, tag: &str, from: &str, to: &str) -> Vec<String> {
+    assert!(REVIEW.contains(from), "the alteration must hit");
+    (1..=3)
+        .map(|i| {
+            let dir = root.join(format!("{tag}{i}"));
+            std::fs::create_dir(&dir).unwrap();
+            let yaml = REVIEW.replace("aaaa1111", &format!("{tag}{i}")).replace(from, to);
+            std::fs::write(dir.join("synthesis.yaml"), yaml).unwrap();
+            dir.to_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+fn compared(a: &[String], b: &[String], decide: &str) -> String {
+    let mut args: Vec<&str> = a.iter().map(String::as_str).collect();
+    args.push("--vs");
+    args.extend(b.iter().map(String::as_str));
+    args.extend(["--decide", decide]);
+    let (ok, text) = cli(&args);
+    assert!(ok, "{text}");
+    // The tool never judges the review as a whole.
+    for word in ["BETTER", "WORSE", "better", "worse", "NO REAL", "no difference", "No difference"] {
+        assert!(!text.contains(word), "{word} in: {text}");
+    }
+    text
+}
+
+const UNQUOTED_CLAIM: &str = "- text: Validators stop conflicting writes.\n  sources: [paper:one]\n";
+
+#[test]
+fn deleting_an_unquoted_claim_shows_the_falling_count() {
+    let root = tempfile::tempdir().unwrap();
+    let a = altered(root.path(), "aaaa000", UNQUOTED_CLAIM, UNQUOTED_CLAIM);
+    let b = altered(root.path(), "bbbb000", UNQUOTED_CLAIM, "");
+    let text = compared(&a, &b, "pairs with verified quote %");
+    assert!(text.contains("claims fell from 3 to 2; claim-paper pairs fell from 4 to 3"), "{text}");
+}
+
+#[test]
+fn random_quotes_show_the_rising_off_topic_count() {
+    let root = tempfile::tempdir().unwrap();
+    let a = altered(root.path(), "aaaa000", UNQUOTED_CLAIM, UNQUOTED_CLAIM);
+    let random = "\n  quotes:\n  - {source: paper:one, status: verified, text: We ran every trial twice}\n";
+    let b = altered(root.path(), "bbbb000", UNQUOTED_CLAIM, &format!("{}{random}", UNQUOTED_CLAIM.trim_end()));
+    let text = compared(&a, &b, "pairs with verified quote %");
+    assert!(text.contains("off-topic quotes rose from 2 to 3"), "{text}");
+}
+
+#[test]
+fn a_result_inside_the_noise_reads_as_cannot_tell() {
+    let root = tempfile::tempdir().unwrap();
+    let a = altered(root.path(), "aaaa000", "study_id", "study_id");
+    let b = altered(root.path(), "bbbb000", "study_id", "study_id");
+    let text = compared(&a, &b, "verified quotes");
+    assert!(text.contains("verified quotes: cannot tell."), "{text}");
+    assert!(!text.contains("differ in size"), "{text}");
+    assert!(compared(&a, &b[..2], "verified quotes").contains("The groups differ in size: 3 and 2 runs"));
+}
+
+#[test]
+fn at_most_two_known_measures_can_decide() {
+    let root = tempfile::tempdir().unwrap();
+    let a = altered(root.path(), "aaaa000", "study_id", "study_id");
+    let ask = |names: &[&str]| {
+        let mut args = vec![a[0].as_str(), "--vs", &a[1]];
+        names.iter().for_each(|n| args.extend(["--decide", n]));
+        cli(&args)
+    };
+    assert!(ask(&["claims", "minutes"]).0);
+    assert!(ask(&["claims", "minutes", "failed calls"]).1.contains("one or two"));
+    assert!(ask(&["quality"]).1.contains("not a measure"));
 }

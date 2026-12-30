@@ -1,15 +1,16 @@
-//! `score RUN...` prints the free checks. `score A... --vs B...` compares two
-//! groups of runs.
+//! `score RUN...` prints the counts. `score A... --vs B... --decide MEASURE`
+//! compares two groups of runs on a measure named in advance.
 
-use score::compare::{Row, Verdict, compare, mean, summary};
+use score::compare::{Outcome, decide, mean};
 use score::review::Review;
-use score::{Family, MEASURES, Readings, log};
+use score::{BESIDE, MEASURES, Readings, log};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: score RUN... [--vs RUN...]
-RUN is a synthesis.yaml file, or a run folder that holds one next to its plain.log or run.log.";
+const USAGE: &str = "usage: score RUN... [--vs RUN... [--decide MEASURE]...]
+RUN is a synthesis.yaml file, or a run folder that holds one next to its plain.log or run.log.
+MEASURE is a name from the first column. Choose one or two before you make the runs.";
 
 struct Run {
     name: String,
@@ -54,12 +55,12 @@ fn table(runs: &[Run]) {
     println!("| measure |{}", runs.iter().map(|r| format!(" {} |", r.name)).collect::<String>());
     println!("| --- |{}", " ---: |".repeat(runs.len()));
     for m in MEASURES {
-        if runs.iter().all(|r| !r.readings.contains_key(m.name)) {
+        if runs.iter().all(|r| !r.readings.contains_key(m)) {
             continue;
         }
         let cells: String =
-            runs.iter().map(|r| r.readings.get(m.name).map_or(" ? |".into(), |v| format!(" {} |", show(v.value)))).collect();
-        println!("| {} |{cells}", m.name);
+            runs.iter().map(|r| r.readings.get(m).map_or(" ? |".into(), |v| format!(" {} |", show(v.value)))).collect();
+        println!("| {m} |{cells}");
     }
 }
 
@@ -76,22 +77,44 @@ fn group(xs: &[f64]) -> String {
     format!("{} ({} to {})", show(mean(xs)), show(low), show(high))
 }
 
-fn comparison(rows: &[Row]) {
-    println!("| measure | A mean (range) | B mean (range) | change | needs | reading |");
-    println!("| --- | ---: | ---: | ---: | ---: | --- |");
-    for r in rows.iter().filter(|r| !(r.a.is_empty() && r.b.is_empty())) {
-        let change = if r.a.is_empty() || r.b.is_empty() { "?".into() } else { show(mean(&r.b) - mean(&r.a)) };
-        let reading = match r.verdict {
-            Verdict::Better => "better".into(),
-            Verdict::Worse => "worse".into(),
-            Verdict::Changed => "changed".into(),
-            Verdict::Noise => "inside the noise".into(),
-            Verdict::Unknown => "cannot compare".into(),
-            Verdict::Suspect => format!("not proven: {} fell", r.measure.guard.unwrap_or("its guard")),
-        };
-        let needs = r.needs.map_or("?".into(), show);
-        println!("| {} | {} | {} | {change} | {needs} | {reading} |", r.measure.name, group(&r.a), group(&r.b));
+fn values(measure: &str, runs: &[Readings]) -> Vec<f64> {
+    runs.iter().filter_map(|r| r.get(measure)).map(|r| r.value).collect()
+}
+
+fn description(a: &[Readings], b: &[Readings]) {
+    println!("| measure | A mean (range) | B mean (range) |");
+    println!("| --- | ---: | ---: |");
+    for m in MEASURES {
+        let (a, b) = (values(m, a), values(m, b));
+        if !(a.is_empty() && b.is_empty()) {
+            println!("| {m} | {} | {} |", group(&a), group(&b));
+        }
     }
+}
+
+fn decision(measure: &str, a: &[Readings], b: &[Readings], named: usize) {
+    let d = decide(measure, a, b, named);
+    let change = d.change.map_or("?".into(), |c| format!("{}{}", if c > 0.0 { "+" } else { "" }, show(c)));
+    let needs = d.needs.map_or("?".into(), show);
+    let text = match d.outcome {
+        Outcome::Rose => format!("rose by more than the noise ({change}, needed {needs})."),
+        Outcome::Fell => format!("fell by more than the noise ({change}, needed {needs})."),
+        Outcome::InsideNoise => {
+            format!("cannot tell. It moved {change}, and only {needs} or more would count with these runs.")
+        }
+        Outcome::Missing => "cannot tell. At least one run lacks this number.".into(),
+        Outcome::NoRepeat => format!("cannot tell. It moved {change}, but no group has a repeat run."),
+    };
+    println!("\n{measure}: {text}");
+    let beside: Vec<String> = BESIDE
+        .iter()
+        .map(|m| {
+            let (a, b) = (mean(&values(m, a)), mean(&values(m, b)));
+            let word = if b > a { "rose" } else if b < a { "fell" } else { "stayed" };
+            format!("{m} {word} from {} to {}", show(a), show(b))
+        })
+        .collect();
+    println!("Read it with: {}.", beside.join("; "));
 }
 
 /// Reasons to doubt a comparison that the numbers cannot show.
@@ -122,22 +145,44 @@ fn warnings(a: &[Run], b: &[Run]) -> Vec<String> {
     if a.iter().chain(b).any(|r| r.question.is_none()) {
         out.push("The question is not recorded for every run. Check that both groups answer the same one.".into());
     }
-    if a.len().min(b.len()) < 3 {
-        out.push("A group has fewer than 3 runs. Only a very large change can pass.".into());
+    if a.len() != b.len() {
+        out.push(format!("The groups differ in size: {} and {} runs. The test is less safe that way.", a.len(), b.len()));
     }
     out
 }
 
-fn run(args: &[String]) -> Result<(), String> {
-    let split = args.iter().position(|a| a == "--vs");
-    let (left, right) = args.split_at(split.unwrap_or(args.len()));
-    let right = right.get(1..).unwrap_or(&[]);
-    if left.is_empty() || (split.is_some() && right.is_empty()) || args.iter().any(|a| a != "--vs" && a.starts_with('-')) {
-        return Err(USAGE.into());
+struct Args {
+    a: Vec<String>,
+    b: Vec<String>,
+    decide: Vec<String>,
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> Option<Args> {
+    let mut out = Args { a: vec![], b: vec![], decide: vec![] };
+    let (mut in_b, mut args) = (false, args);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--vs" if !in_b => in_b = true,
+            "--decide" => out.decide.push(args.next()?),
+            flag if flag.starts_with('-') => return None,
+            _ if in_b => out.b.push(arg),
+            _ => out.a.push(arg),
+        }
+    }
+    let valid = !out.a.is_empty() && in_b != out.b.is_empty() && (in_b || out.decide.is_empty());
+    valid.then_some(out)
+}
+
+fn run(args: Args) -> Result<(), String> {
+    if let Some(unknown) = args.decide.iter().find(|d| !MEASURES.contains(&d.as_str())) {
+        return Err(format!("'{unknown}' is not a measure. Choose from: {}.", MEASURES.join(", ")));
+    }
+    if args.decide.len() > 2 {
+        return Err("Name one or two measures. With more, chance alone will move one of them.".into());
     }
     let load_all = |args: &[String]| args.iter().map(|a| load(a)).collect::<Result<Vec<_>, _>>();
-    let (a, b) = (load_all(left)?, load_all(right)?);
-    if split.is_none() {
+    let (a, b) = (load_all(&args.a)?, load_all(&args.b)?);
+    if b.is_empty() {
         table(&a);
         return Ok(());
     }
@@ -153,22 +198,25 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 
     let readings = |runs: &[Run]| runs.iter().map(|r| r.readings.clone()).collect::<Vec<_>>();
-    let rows = compare(&readings(&a), &readings(&b));
-    println!("A: {} runs. B: {} runs. `needs` is the smallest change that counts.\n", a.len(), b.len());
-    comparison(&rows);
-    println!("\n{}", summary(&rows));
+    let (in_a, in_b) = (readings(&a), readings(&b));
+    println!("A: {} runs. B: {} runs. This table describes. It tests nothing.\n", a.len(), b.len());
+    description(&in_a, &in_b);
+    for measure in &args.decide {
+        decision(measure, &in_a, &in_b, args.decide.len());
+    }
+    if args.decide.is_empty() {
+        println!("\nNo measure was named with --decide, so nothing was tested.");
+    }
+    println!();
     for w in warnings(&a, &b) {
         println!("- {w}");
-    }
-    if rows.iter().all(|r| r.measure.family != Family::Cost || r.verdict == Verdict::Unknown) {
-        println!("- Cost was not compared: a run has no matching log, or there is no repeat.");
     }
     Ok(())
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    let result = parse_args(std::env::args().skip(1)).ok_or_else(|| USAGE.to_owned()).and_then(run);
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
