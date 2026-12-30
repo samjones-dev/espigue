@@ -2299,6 +2299,7 @@ time-stamped edges."
             ("cut off", format!("<revision>{good}"), true),
             ("a stray <", fix(&format!("<method>p < 0.05</method>{q3}")), true),
             ("no closing tag", revision(&good.replace("</claim>", "")), true),
+            ("a bare & in a correction", revision(&change("C1", WORDS, "in R&D pulses", &q3)), true),
             ("empty claim", new("", &q3), true),
             ("new words without evidence", fix(""), true),
             ("evidence it already has", fix(&quote("arxiv:1", "Abrupt thaw released methane at twice")), true),
@@ -2450,6 +2451,7 @@ time-stamped edges."
     async fn unreadable_parts_do_not_hide_a_good_claim() {
         let good = change("C1", WORDS, RIGHT, &quote("arxiv:3", PAPER_3));
         for (why, reply) in [
+            ("bare &", revision(&format!("{}{good}", edit("new", "R&D.", "")))),
             ("stray <", revision(&format!("{}{good}", edit("new", "p < 0.05", "")))),
             ("no closing tag", revision(&format!("<claim id=\"new\"><text>Cut.</text>{good}"))),
             ("empty block first", format!("I will not return <revision></revision>. {}", revision(&good))),

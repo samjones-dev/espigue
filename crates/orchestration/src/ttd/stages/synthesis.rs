@@ -1303,6 +1303,9 @@ pub(crate) fn parse_revision_xml(
     for claim in block.split("<claim").skip(1).filter(|c| !c.starts_with("s>")) {
         let parsed = claim.rfind("</claim>").and_then(|end| {
             let xml = format!("<claim{}</claim>", &claim[..end]);
+            // The parser empties a text that holds a bare `&`. An empty text means
+            // "back this claim", so a correction would turn into support.
+            quick_xml::escape::unescape(&xml).ok()?;
             let (one, marks) =
                 parse_synthesis_block(&xml, model, prompt_version, PromptProfile::V2LitReview);
             one.claims.into_iter().next().zip(marks.into_iter().next())
