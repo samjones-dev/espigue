@@ -1721,6 +1721,13 @@ fn fold_note(degraded: bool, notice: String, note: Option<String>) -> (bool, Str
     }
 }
 
+/// Note for internal ids left in running prose, or `None` when there are none.
+fn leftover_ids_note(ids: &[String]) -> Option<String> {
+    (!ids.is_empty()).then(|| {
+        format!("the prose still holds internal labels with no meaning to a reader: {}", ids.join(", "))
+    })
+}
+
 fn fold_engine_degradations(
     degraded: bool,
     notice: String,
@@ -1912,6 +1919,8 @@ async fn run_engine_and_finish(
     // C3: engine-internal degradations (bib-write failures, guard truncations)
     // arrive on the success path — captured here, folded into the notice below.
     let mut engine_degradations: Vec<String> = Vec::new();
+    // Internal ids the writer left in running prose: a note for the reader.
+    let mut leftover_ids: Vec<String> = Vec::new();
     let (synthesis_yaml, graph_markdown, narrative, run_degraded, run_notice) = match engine_result {
         Ok(mut result) => {
             engine_degradations = std::mem::take(&mut result.degradations);
@@ -1928,7 +1937,7 @@ async fn run_engine_and_finish(
                         }
                     }
                     let meta = fetch_paper_meta(ctx.lit_pool.as_ref(), &cited).await;
-                    apply_author_year_citations(&mut result.synthesis, &meta);
+                    leftover_ids = apply_author_year_citations(&mut result.synthesis, &meta);
                     match result.synthesis.to_yaml() {
                         Ok(y) => y,
                         Err(e) => {
@@ -2001,6 +2010,7 @@ async fn run_engine_and_finish(
     };
     let (degraded, notice) = fold_note(degraded, notice, topicality_notice);
     let (degraded, notice) = fold_note(degraded, notice, seed_notice);
+    let (degraded, notice) = fold_note(degraded, notice, leftover_ids_note(&leftover_ids));
 
     tracing::info!(
         run_id = %run_id,

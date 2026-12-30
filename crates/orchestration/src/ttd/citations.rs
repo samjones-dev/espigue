@@ -27,7 +27,7 @@
 //! the caller's responsibility — `apply_author_year_citations` must only run for
 //! `V2LitReview`/`V3LitReviewLong`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ttd::artifact::SynthesisArtifact;
 
@@ -159,67 +159,132 @@ fn cite_group(source_ids: &[String], labels: &BTreeMap<String, String>) -> Optio
     Some(format!("({})", parts.join("; ")))
 }
 
-/// Resolve one `[Cx]` / `[C1, C3]` bracket to a citation group, or `None` when
-/// the bracket is not a pure list of valid claim ids (then it is left untouched).
-///
-/// Claim ids are `C{n}` (1-based) referencing `claim_sources[n-1]`.
-fn render_marker(
-    bracket: &str,
-    claim_sources: &[Vec<String>],
-    labels: &BTreeMap<String, String>,
-) -> Option<String> {
-    let mut sources: Vec<String> = Vec::new();
-    for id in bracket.split(',') {
-        let id = id.trim();
-        let idx: usize = id.strip_prefix('C')?.parse().ok()?;
-        if idx == 0 || idx > claim_sources.len() {
-            return None;
-        }
-        for s in &claim_sources[idx - 1] {
-            if !sources.contains(s) {
-                sources.push(s.clone());
-            }
-        }
-    }
-    cite_group(&sources, labels)
+/// An id the pipeline uses inside itself and a reader never sees defined.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum InternalId {
+    /// `C7`: a claim, by its place in the list (from 1).
+    Claim(usize),
+    /// `T2` or `PT1`: a tension or a thread in the narrative plan.
+    Plan,
 }
 
-/// Replace every `[Cx]`/`[C1, C3]` marker in `text` with its author-year group.
+fn parse_internal_id(token: &str) -> Option<InternalId> {
+    let number = |digits: &str| {
+        let ascii = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+        ascii.then(|| digits.parse::<usize>().ok()).flatten()
+    };
+    if let Some(n) = token.strip_prefix('C').and_then(number) {
+        return Some(InternalId::Claim(n));
+    }
+    let digits = token.strip_prefix("PT").or_else(|| token.strip_prefix('T'))?;
+    number(digits).map(|_| InternalId::Plan)
+}
+
+/// The words of `text`, in order, for finding ids.
+fn tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+}
+
+/// Tokens that look like internal ids but come from the papers: "T1" is also a
+/// kind of MRI scan and "C3" a protein. They are read from the claims, their
+/// quotes and the titles.
+fn source_terms(
+    synthesis: &SynthesisArtifact,
+    meta: &BTreeMap<String, PaperMeta>,
+) -> BTreeSet<String> {
+    let claims = synthesis.claims.iter().map(|c| c.text.as_str());
+    let quotes = synthesis.claims.iter().flat_map(|c| &c.quotes).map(|q| q.text.as_str());
+    let titles = meta.values().filter_map(|m| m.title.as_deref());
+    claims
+        .chain(quotes)
+        .chain(titles)
+        .flat_map(tokens)
+        .filter(|t| parse_internal_id(t).is_some())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Resolve the inside of one bracket when it is purely a list of internal ids.
 ///
-/// Brackets that are not pure claim-id lists (e.g. `[note]`), or that resolve to
-/// no sources, are left verbatim — the transform never drops non-citation text.
+/// Claim ids become a citation group and plan ids are dropped, so the result is
+/// empty when only plan ids were there. `None` means "leave the bracket as it
+/// is": it holds other text, or a claim id that does not exist.
+///
+/// `[C1]` is the marker the writer is told to use. Round brackets are not, so
+/// there a source term (see [`source_terms`]) also leaves the text alone.
+fn render_marker(
+    bracket: &str,
+    round: bool,
+    claim_sources: &[Vec<String>],
+    labels: &BTreeMap<String, String>,
+    terms: &BTreeSet<String>,
+) -> Option<String> {
+    let mut sources: Vec<String> = Vec::new();
+    let mut plan_ids = false;
+    for id in bracket.split([',', ';']).flat_map(|part| part.split(" and ")) {
+        let id = id.trim();
+        if round && terms.contains(id) {
+            return None;
+        }
+        match parse_internal_id(id)? {
+            InternalId::Claim(n) => {
+                let cited = claim_sources.get(n.checked_sub(1)?)?;
+                sources.extend(cited.iter().cloned());
+            }
+            InternalId::Plan => plan_ids = true,
+        }
+    }
+    cite_group(&sources, labels).or_else(|| plan_ids.then(String::new))
+}
+
+/// Replace every bracket of internal ids in `text`: `[C1, C3]` with its
+/// author-year group, `[C7, T2]` with the group for C7, `(T1)` with nothing.
+///
+/// Any other bracket (e.g. `[note]`), and one that resolves to no sources, is
+/// left verbatim — the transform never drops non-citation text.
 fn replace_markers(
     text: &str,
     claim_sources: &[Vec<String>],
     labels: &BTreeMap<String, String>,
+    terms: &BTreeSet<String>,
 ) -> String {
-    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '[' {
-            // Find the matching ']' (no nested brackets in the marker grammar).
-            let mut j = i + 1;
-            while j < chars.len() && chars[j] != ']' {
-                j += 1;
-            }
-            if j < chars.len() {
-                let bracket: String = chars[i + 1..j].iter().collect();
-                if let Some(citation) = render_marker(&bracket, claim_sources, labels) {
-                    out.push_str(&citation);
-                    i = j + 1;
-                    continue;
+    let mut rest = text;
+    while let Some(open) = rest.find(['[', '(']) {
+        let round = rest[open..].starts_with('(');
+        let inner = &rest[open + 1..];
+        out.push_str(&rest[..open]);
+        let resolved = inner.find(if round { ')' } else { ']' }).and_then(|close| {
+            render_marker(&inner[..close], round, claim_sources, labels, terms)
+                .map(|citation| (citation, close))
+        });
+        match resolved {
+            Some((citation, close)) => {
+                if citation.is_empty() {
+                    out.truncate(out.trim_end_matches(' ').len());
                 }
+                out.push_str(&citation);
+                rest = &inner[close + 1..];
             }
-            // Not a resolvable marker — emit '[' literally and move on.
-            out.push('[');
-            i += 1;
-        } else {
-            out.push(chars[i]);
-            i += 1;
+            // Not a resolvable marker — emit the bracket literally and move on.
+            None => {
+                out.push(if round { '(' } else { '[' });
+                rest = inner;
+            }
         }
     }
+    out.push_str(rest);
     out
+}
+
+/// Internal ids still in the prose after the brackets are resolved, sorted and
+/// without repeats. They sit in running text ("this is T1"), where cutting them
+/// would break the sentence, so they are reported and not removed.
+fn leftover_ids(prose: &str, terms: &BTreeSet<String>) -> Vec<String> {
+    let found: BTreeSet<&str> = tokens(prose)
+        .filter(|t| parse_internal_id(t).is_some() && !terms.contains(*t))
+        .collect();
+    found.into_iter().map(str::to_string).collect()
 }
 
 /// Render the `## References` block body (one markdown bullet per cited source),
@@ -265,12 +330,15 @@ fn render_references(
 ///    with author-year groups (fork 1).
 /// 3. Appends a `## References` section to `narrative` (fork 2).
 ///
+/// Returns the internal ids still left in the prose (see [`leftover_ids`]), for
+/// the caller to report.
+///
 /// Caller MUST gate this on `V2LitReview`/`V3LitReviewLong` — running it on v1
 /// would mutate byte-identical output.
 pub fn apply_author_year_citations(
     synthesis: &mut SynthesisArtifact,
     meta: &BTreeMap<String, PaperMeta>,
-) {
+) -> Vec<String> {
     // One label per paper, shared by claims, prose and references.
     let cited = cited_sources(synthesis);
     let labels = assign_labels(&cited, meta);
@@ -286,11 +354,15 @@ pub fn apply_author_year_citations(
     let claim_sources: Vec<Vec<String>> =
         synthesis.claims.iter().map(|c| c.sources.clone()).collect();
 
+    let terms = source_terms(synthesis, meta);
+
     // 2. Replace inline markers in the narrative and its parsed statements (fork 1).
-    synthesis.narrative = replace_markers(&synthesis.narrative, &claim_sources, &labels);
+    synthesis.narrative = replace_markers(&synthesis.narrative, &claim_sources, &labels, &terms);
     for stmt in &mut synthesis.narrative_statements {
-        stmt.text = replace_markers(&stmt.text, &claim_sources, &labels);
+        stmt.text = replace_markers(&stmt.text, &claim_sources, &labels, &terms);
     }
+
+    let leftover = leftover_ids(&synthesis.narrative, &terms);
 
     // 3. Append a References section (fork 2).
     let references = render_references(&cited, &labels, meta);
@@ -301,6 +373,7 @@ pub fn apply_author_year_citations(
         synthesis.narrative.push_str("## References\n\n");
         synthesis.narrative.push_str(&references);
     }
+    leftover
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -396,6 +469,50 @@ mod tests {
         assert!(prose.contains("One (Wang et al., 2026b; Jones, 2020)."), "{prose}");
         assert_eq!(refs.matches("- Wang et al., 2026a.").count(), 1, "{refs}");
         assert_eq!(refs.matches("- Wang et al., 2026b.").count(), 1, "{refs}");
+    }
+
+    /// Smith is C1 and Jones is C2.
+    fn render_prose(narrative: &str, claim_1: &str) -> (String, Vec<String>) {
+        let mut m = BTreeMap::new();
+        m.insert("arxiv:s1".to_string(), meta(&["Alice Smith"], Some(2021)));
+        m.insert("arxiv:s2".to_string(), meta(&["Bob Jones"], Some(2020)));
+        let mut art = artifact_with(
+            vec![claim(claim_1, &["arxiv:s1"]), claim("two", &["arxiv:s2"])],
+            narrative,
+        );
+        let leftover = apply_author_year_citations(&mut art, &m);
+        let prose = art.narrative.split("\n\n## References").next().unwrap().to_string();
+        (prose, leftover)
+    }
+
+    /// A claim id keeps its citation when a plan id shares the bracket.
+    #[test]
+    fn mixed_brackets_keep_the_citation_and_lose_the_plan_id() {
+        for (raw, want) in [
+            ("It is open [C1, T2].", "It is open (Smith, 2021)."),
+            ("It is open (C1; PT1 and C2).", "It is open (Smith, 2021; Jones, 2020)."),
+            ("One tension (T1) runs on [T2].", "One tension runs on."),
+        ] {
+            assert_eq!(render_prose(raw, "one"), (want.to_string(), vec![]));
+        }
+    }
+
+    /// Ids in running text cannot be cut safely, so they are reported.
+    #[test]
+    fn bare_ids_are_reported_and_left() {
+        let raw = "This is T1. T1 and (C2 shows more) stay, as does [C9, T2].";
+        let (prose, leftover) = render_prose(raw, "one");
+        assert_eq!(prose, raw);
+        assert_eq!(leftover, ["C2", "C9", "T1", "T2"]);
+    }
+
+    /// The same letters can be a term in the papers.
+    #[test]
+    fn terms_from_the_papers_are_not_internal_ids() {
+        let raw = "Relaxation time (T1) is short, says T1 work [C1].";
+        let (prose, leftover) = render_prose(raw, "T1 is short");
+        assert_eq!(prose, "Relaxation time (T1) is short, says T1 work (Smith, 2021).");
+        assert!(leftover.is_empty(), "{leftover:?}");
     }
 
     #[test]
