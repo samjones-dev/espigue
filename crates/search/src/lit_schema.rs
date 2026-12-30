@@ -386,7 +386,8 @@ pub async fn migrate(pool: &SqlitePool, dimensions: usize) -> AlzinaResult<()> {
 
 /// Repair stores written when full text shared chunk numbers with the abstract
 /// and so replaced it. Puts the abstract back as chunk 0 and moves the body up
-/// by one. Then drops stored ar5iv error pages and marks their papers `failed`.
+/// by one. Then drops stored ar5iv error pages and marks their papers `failed`,
+/// and marks `unavailable` any `indexed` paper that holds only its abstract.
 ///
 /// A restored row has no vector, so it takes a negative rowid: `lit_vec0`
 /// hands out positive ones and the two tables share them. A later search that
@@ -445,13 +446,25 @@ async fn restore_lost_abstracts(pool: &SqlitePool) -> AlzinaResult<()> {
         .await
         .map_err(err)?
         .rows_affected();
+    let relabelled = sqlx::query(
+        "UPDATE papers SET fulltext_status = 'unavailable' \
+         WHERE fulltext_status = 'indexed' \
+           AND NOT EXISTS (SELECT 1 FROM lit_chunks c WHERE c.paper_id = papers.paper_id \
+                           AND NOT (c.chunk_index = 0 AND c.section = 'Abstract'))",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(err)?
+    .rows_affected();
     tx.commit().await.map_err(err)?;
 
-    if !lost.is_empty() || dropped > 0 {
+    if !lost.is_empty() || dropped > 0 || relabelled > 0 {
         tracing::info!(
             restored = lost.len(),
             error_pages = dropped,
-            "literature store repaired: abstracts restored, ar5iv error pages dropped"
+            relabelled,
+            "literature store repaired: abstracts restored, ar5iv error pages dropped, \
+             papers with no full text no longer marked as read in full"
         );
     }
     Ok(())
@@ -1094,6 +1107,44 @@ mod tests {
             papers_in_mem.is_none(),
             "mem_pool must NOT have papers"
         );
+    }
+
+    #[tokio::test]
+    async fn migrate_relabels_indexed_papers_that_hold_only_an_abstract() {
+        let pool = in_memory_lit_pool().await.unwrap();
+        for (id, sections) in [("arxiv:1", &["Abstract"][..]), ("arxiv:2", &["Abstract", "S1"][..])] {
+            sqlx::query(
+                "INSERT INTO papers (paper_id, source, title, abstract, url, authors, \
+                     fetched_at, fulltext_status) \
+                 VALUES (?, 'arxiv', 'T', 'The abstract.', '', '[]', '', 'indexed')",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            for (i, section) in sections.iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO lit_chunks (source_type, source_id, chunk_index, \
+                         content_preview, indexed_at, paper_id, section, content) \
+                     VALUES ('arxiv', ?1, ?2, '', '', ?1, ?3, 'text')",
+                )
+                .bind(id)
+                .bind(i as i64)
+                .bind(section)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+
+        migrate(&pool, 1024).await.unwrap();
+
+        let got: Vec<(String,)> =
+            sqlx::query_as("SELECT fulltext_status FROM papers ORDER BY paper_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(got, [("unavailable".to_string(),), ("indexed".to_string(),)]);
     }
 
     /// A store written before the fix: body at chunk 0, abstract gone.

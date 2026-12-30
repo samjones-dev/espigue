@@ -482,7 +482,8 @@ fn number_after_abstract(chunks: &mut [LitChunk]) {
 /// Defensive early-return `Ok(())` when the paper's `fulltext_status` is
 /// already `'indexed'` (no re-fetch). Otherwise: fetch ar5iv, chunk, embed,
 /// persist the full chunk set via `persist_arxiv`, then set status to
-/// `'indexed'`. On any error: set status to `'failed'`, log loud at `warn`,
+/// `'indexed'`. When ar5iv has no text beyond the abstract: set status to
+/// `'unavailable'`. On any error: set status to `'failed'`, log loud at `warn`,
 /// return `Ok(())` so background callers can log-and-continue.
 ///
 /// The `paper_id` is `"arxiv:{arxiv_id}"` — callers derive it from the
@@ -540,6 +541,16 @@ pub async fn promote_arxiv_fulltext(
             "promote_arxiv_fulltext: ar5iv served a conversion error page — setting status 'failed'"
         );
         let _ = set_fulltext_status(lit_pool, &paper_id, "failed").await;
+        return Ok(());
+    }
+    // On a 404 `body` is only the abstract, which is already stored.
+    if !full_text.had_ar5iv || chunks.is_empty() {
+        tracing::warn!(
+            arxiv_id = %meta.arxiv_id,
+            had_ar5iv = full_text.had_ar5iv,
+            "promote_arxiv_fulltext: no text beyond the abstract — setting status 'unavailable'"
+        );
+        let _ = set_fulltext_status(lit_pool, &paper_id, "unavailable").await;
         return Ok(());
     }
     number_after_abstract(&mut chunks);
@@ -1545,6 +1556,20 @@ mod promote_pdf {
         let (status, text) = promote_from_page("200 OK", page).await;
         assert_eq!(status, "failed");
         assert_eq!(text, ["The abstract says so."]);
+    }
+
+    /// Only text beyond the abstract makes a paper "indexed": the coverage
+    /// notice counts that status.
+    #[tokio::test]
+    async fn no_text_beyond_the_abstract_is_not_indexed() {
+        for (status_line, page) in [
+            ("404 Not Found", "no render"),
+            ("200 OK", "<html><body><p>No sections here.</p></body></html>"),
+        ] {
+            let (status, text) = promote_from_page(status_line, page).await;
+            assert_eq!(status, "unavailable", "{status_line}");
+            assert_eq!(text, ["The abstract says so."], "{status_line}");
+        }
     }
 
     #[cfg(unix)]

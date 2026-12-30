@@ -1708,6 +1708,14 @@ fn fold_note(degraded: bool, notice: String, note: Option<String>) -> (bool, Str
     }
 }
 
+/// Tell the reader how much of the panel was read in full, when only part was.
+/// A panel with no full text at all is a degradation and has its own notice.
+fn partial_coverage_note(n_fulltext: usize, n_experts: usize) -> Option<String> {
+    (n_fulltext > 0 && n_fulltext < n_experts).then(|| {
+        format!("{n_fulltext} of {n_experts} papers read in full, the rest from their abstracts")
+    })
+}
+
 fn fold_engine_degradations(
     degraded: bool,
     notice: String,
@@ -1809,6 +1817,7 @@ async fn run_engine_and_finish(
     } else {
         None
     };
+    let coverage_note = partial_coverage_note(n_fulltext, panel.len());
 
     // Two retrievers: stage-1 (graph) Live, stage-2 (synthesis) LocalOnly.
     let make_callback = |ctx_c: LitContext, top_k_c: usize, policy_c: RetrievalPolicy| {
@@ -1986,6 +1995,7 @@ async fn run_engine_and_finish(
         Some(c) => (degraded, format!("{notice}; {c}")),
         None => (degraded, notice),
     };
+    let (degraded, notice) = fold_note(degraded, notice, coverage_note);
     let (degraded, notice) = fold_note(degraded, notice, topicality_notice);
     let (degraded, notice) = fold_note(degraded, notice, seed_notice);
 
@@ -2625,6 +2635,14 @@ mod tests {
     }
 
     // ── Note-class notices: inform, never degrade ─────────────────────────────
+
+    #[test]
+    fn partial_coverage_is_reported_as_a_ratio() {
+        let note = partial_coverage_note(5, 8).unwrap();
+        assert!(note.starts_with("5 of 8 papers read in full"), "{note}");
+        assert_eq!(partial_coverage_note(8, 8), None);
+        assert_eq!(partial_coverage_note(0, 8), None);
+    }
 
     /// Regression: a note alone (topicality gate, seed resolution) must NOT
     /// flip `degraded` — note-only runs are clean and exit 0.
