@@ -216,14 +216,14 @@ fn cite_group(pairs: &[Pair], labels: &BTreeMap<String, String>) -> Option<Strin
 
 /// An id the pipeline uses inside itself and a reader never sees defined.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum InternalId {
+pub(crate) enum InternalId {
     /// `C7`: a claim, by its place in the list (from 1).
     Claim(usize),
     /// `T2` or `PT1`: a tension or a thread in the narrative plan.
     Plan,
 }
 
-fn parse_internal_id(token: &str) -> Option<InternalId> {
+pub(crate) fn parse_internal_id(token: &str) -> Option<InternalId> {
     let number = |digits: &str| {
         let ascii = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
         ascii.then(|| digits.parse::<usize>().ok()).flatten()

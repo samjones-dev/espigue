@@ -1191,7 +1191,7 @@ const SHORT_FORMS: [&str; 9] = ["al", "e.g", "i.e", "vs", "cf", "approx", "resp"
 /// an opening mark follow it, or the block ends. A stop inside a number
 /// ("41.5%") or after a short form ("et al.") does not. When in doubt the text
 /// stays joined: a long statement still traces, a cut one does not.
-fn split_sentences(block: &str) -> Vec<String> {
+pub(crate) fn split_sentences(block: &str) -> Vec<String> {
     let chars: Vec<char> = block.chars().collect();
     let mut sentences = Vec::new();
     let mut start = 0;

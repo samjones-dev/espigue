@@ -4,9 +4,12 @@
 //! first screen says what was asked, how the review was made, and how much of
 //! it rests on quotes that were found in the papers.
 
-use crate::ttd::artifact::SynthesisArtifact;
-use crate::ttd::citations::{CITED_ONLY_MARK, count_quoted, is_quoted};
+use crate::ttd::artifact::{Claim, SynthesisArtifact};
+use crate::ttd::citations::{
+    CITED_ONLY_MARK, InternalId, count_quoted, is_quoted, parse_internal_id,
+};
 use crate::ttd::emit::{Reference, ReviewHeader};
+use crate::ttd::engine::split_sentences;
 
 /// Render the whole review.
 ///
@@ -34,8 +37,162 @@ pub fn render_review(
         sections.push(format!("> {}", one_line(&header.run.notice)));
     }
     sections.push(trust_section(synthesis, header, references));
-    sections.push(synthesis.narrative.trim().to_string());
+    sections.push(findings_table(synthesis));
+    sections.extend(open_questions(synthesis, references));
+    // The narrative ends with the reference list. The quotes go before it.
+    let narrative = synthesis.narrative.trim();
+    let split = narrative.rfind("## References").unwrap_or(narrative.len());
+    let (prose, reference_list) = narrative.split_at(split);
+    sections.push(prose.trim().to_string());
+    sections.push(findings_in_full(synthesis, references));
+    sections.push(reference_list.to_string());
+    sections.retain(|s| !s.is_empty());
     sections.join("\n\n") + "\n"
+}
+
+/// One row per finding. The first sentence stands for the finding, with "…" when
+/// more follows. The number links to the full text and its quotes.
+fn findings_table(synthesis: &SynthesisArtifact) -> String {
+    if synthesis.claims.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![
+        "## Findings at a glance".to_string(),
+        String::new(),
+        "Each row gives the first sentence of a finding, with … when more follows. The number \
+         leads to the full text and its quotes. A model, not a person, rated the support and \
+         the evidence."
+            .to_string(),
+        String::new(),
+        "| | Finding | Support | Evidence | Papers with a checked quote |".to_string(),
+        "| --- | --- | --- | --- | --- |".to_string(),
+    ];
+    for (i, claim) in synthesis.claims.iter().enumerate() {
+        let text = one_line(&claim.text);
+        let mut sentences = split_sentences(&text).into_iter();
+        let first = sentences.next().unwrap_or_default();
+        let more = if sentences.next().is_some() { " …" } else { "" };
+        let quoted = claim.sources.iter().filter(|s| is_quoted(claim, s)).count();
+        let n = i + 1;
+        lines.push(format!(
+            "| [{n}](#finding-{n}) | {}{more} | {} | {} | {} of {} |",
+            first.replace('|', "\\|"),
+            claim.support_level.as_deref().unwrap_or("not rated"),
+            claim.evidence_grade.as_deref().unwrap_or("not rated"),
+            if quoted == 0 { "**none**".to_string() } else { quoted.to_string() },
+            claim.sources.len(),
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Disagreements, minority views, uncertainties and gaps, as the run listed them.
+fn open_questions(synthesis: &SynthesisArtifact, references: &[Reference]) -> Option<String> {
+    let label = |id: &String| {
+        references.iter().find(|r| r.id == *id).map_or(id.clone(), |r| r.label.clone())
+    };
+    let minority = synthesis.minority_reports.iter().map(|m| {
+        let holders: Vec<String> = m.source_ids.iter().map(label).collect();
+        format!("{} ({})", m.perspective, holders.join("; "))
+    });
+    let gaps = synthesis.gaps.iter().map(|g| g.description.clone());
+    let groups: [(&str, Vec<String>); 4] = [
+        ("Where the papers disagree", synthesis.areas_of_disagreement.clone()),
+        ("Minority views", minority.collect()),
+        ("What is uncertain", synthesis.uncertainties.clone()),
+        ("Gaps in the papers this run read", gaps.collect()),
+    ];
+    let blocks: Vec<String> = groups
+        .into_iter()
+        .filter(|(_, items)| !items.is_empty())
+        .map(|(heading, items)| {
+            let items: Vec<String> = items
+                .iter()
+                .map(|item| format!("- {}", link_findings(&one_line(item), synthesis)))
+                .collect();
+            format!("### {heading}\n\n{}", items.join("\n"))
+        })
+        .collect();
+    (!blocks.is_empty()).then(|| format!("## Disagreements and gaps\n\n{}", blocks.join("\n\n")))
+}
+
+/// Turn each claim id into a link to that finding: `(C5, C7)` becomes
+/// "(finding 5, finding 7)". An id that is also a word in the findings or their
+/// quotes, or that matches no finding, stays as it is.
+fn link_findings(text: &str, synthesis: &SynthesisArtifact) -> String {
+    let is_id_char = |c: char| c.is_alphanumeric() || c == '_';
+    let in_papers = |token: &str| {
+        let texts = synthesis
+            .claims
+            .iter()
+            .flat_map(|c| std::iter::once(&c.text).chain(c.quotes.iter().map(|q| &q.text)));
+        texts.into_iter().any(|t| t.split(|c| !is_id_char(c)).any(|word| word == token))
+    };
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(is_id_char) {
+        let (before, from) = rest.split_at(start);
+        let end = from.find(|c| !is_id_char(c)).unwrap_or(from.len());
+        let (token, after) = from.split_at(end);
+        out.push_str(before);
+        match parse_internal_id(token) {
+            Some(InternalId::Claim(n))
+                if (1..=synthesis.claims.len()).contains(&n) && !in_papers(token) =>
+            {
+                out.push_str(&format!("[finding {n}](#finding-{n})"));
+            }
+            _ => out.push_str(token),
+        }
+        rest = after;
+    }
+    out + rest
+}
+
+/// Every finding in full, with its checked quotes and the papers that have none.
+fn findings_in_full(synthesis: &SynthesisArtifact, references: &[Reference]) -> String {
+    if synthesis.claims.is_empty() {
+        return String::new();
+    }
+    let findings = synthesis.claims.iter().enumerate();
+    let blocks: Vec<String> =
+        findings.map(|(i, claim)| finding_in_full(i + 1, claim, references)).collect();
+    format!(
+        "## Findings and their quotes\n\nFinding 1 is claim `C1` in `synthesis.yaml`, and so on.\n\n{}",
+        blocks.join("\n\n")
+    )
+}
+
+fn finding_in_full(n: usize, claim: &Claim, references: &[Reference]) -> String {
+    let paper = |id: &str| match references.iter().find(|r| r.id == id) {
+        Some(Reference { label, url: Some(url), .. }) => format!("[{label}]({url})"),
+        Some(r) => r.label.clone(),
+        None => id.to_string(),
+    };
+    let mut parts = vec![format!("### Finding {n}"), one_line(&claim.text)];
+    let checked = claim.quotes.iter().filter(|q| q.status.as_deref() == Some("verified"));
+    for quote in checked {
+        let note = if quote.snapped {
+            " The tool chose this sentence: the model's own wording was not in the paper."
+        } else {
+            ""
+        };
+        parts.push(format!("> “{}” — {}.{note}", one_line(&quote.text), paper(&quote.source)));
+    }
+    let cited_only: Vec<String> = claim
+        .sources
+        .iter()
+        .filter(|s| !is_quoted(claim, s))
+        .map(|s| paper(s))
+        .collect();
+    if !cited_only.is_empty() {
+        let lead = if cited_only.len() == claim.sources.len() {
+            "**This finding has no checked quote.** It cites"
+        } else {
+            "No checked quote from"
+        };
+        parts.push(format!("{lead}: {}.", cited_only.join("; ")));
+    }
+    parts.join("\n\n")
 }
 
 /// What the reader can and cannot rely on, in counts.
@@ -178,5 +335,62 @@ mod tests {
             assert!(top.contains(want), "missing {want:?} in {top}");
         }
         assert!(prose.contains("It helps (Lee, 2024; Roy, 2024†)."), "{prose}");
+    }
+
+    #[test]
+    fn table_has_one_row_per_finding_and_flags_the_unquoted() {
+        let review = render();
+        let rows: Vec<&str> = review.lines().filter(|l| l.starts_with("| [")).collect();
+        assert_eq!(
+            rows,
+            [
+                "| [1](#finding-1) | Sharing helps. … | contested | moderate | 1 of 2 |",
+                "| [2](#finding-2) | Locks are rare. | not rated | not rated | **none** of 1 |",
+            ]
+        );
+    }
+
+    #[test]
+    fn disagreements_and_gaps_point_to_findings() {
+        let review = render();
+        assert!(review.contains(
+            "### Where the papers disagree\n\n- Whether it scales \
+             ([finding 1](#finding-1), [finding 2](#finding-2)).\n"
+        ));
+        assert!(review.contains(
+            "### Gaps in the papers this run read\n\n- No test of latency ([finding 2](#finding-2)).\n"
+        ));
+    }
+
+    /// Only checked quotes are printed, each with a link to its paper.
+    #[test]
+    fn quotes_come_with_their_paper_and_the_rest_are_named() {
+        let review = render();
+        let (_, full) = review.split_once("### Finding 1\n").unwrap();
+        let (first, second) = full.split_once("### Finding 2\n").unwrap();
+        assert!(first.contains("It saves 6.5% | of tokens."), "{first}");
+        assert!(
+            first.contains(
+                "> “Sharing saves tokens.” — [Lee, 2024](https://example.org/p1). The tool chose"
+            ),
+            "{first}"
+        );
+        assert!(first.contains("No checked quote from: [Roy, 2024](https://example.org/p2)."));
+        assert!(!review.contains("Invented words"));
+        assert!(second.split("## References").next().unwrap().contains(
+            "**This finding has no checked quote.** It cites: [Roy, 2024]"
+        ));
+    }
+
+    /// "C1" can be a term in the papers, and "C9" matches no finding.
+    #[test]
+    fn only_real_finding_ids_become_links() {
+        let mut synthesis = SynthesisArtifact::new("s", "r", "q", "m", "v3");
+        synthesis.claims =
+            serde_yaml::from_str("[{text: The C1 receptor.}, {text: two}]").unwrap();
+        assert_eq!(
+            link_findings("C1 and C2, not C9 or T1", &synthesis),
+            "C1 and [finding 2](#finding-2), not C9 or T1"
+        );
     }
 }
