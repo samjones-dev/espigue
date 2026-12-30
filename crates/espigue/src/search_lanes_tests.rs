@@ -952,6 +952,14 @@ async fn a_stage_without_counts_is_told() {
     store_notices(&store, "run", &PreNotices::default(), &r.ctx.gateway).await;
     let nothing_done = ResumeState::default();
     assert_eq!(notices_to_resume(&store, "run", &nothing_done).await.resumed, None);
+
+    // A run that died between the counts of a stage and the stage itself: the
+    // stage is done again, so its counts are not used.
+    r.ctx.gateway.record_search(search::Endpoint::ArxivSearch, false);
+    store_notices_as(&notices_after("graph"), &store, "died", &PreNotices::default(), &r.ctx.gateway).await;
+    store_notices(&store, "died", &PreNotices::default(), &LitGateway::new(0, 0, 0, true)).await;
+    assert_eq!(notices_to_resume(&store, "died", &nothing_done).await.arxiv_searches.lost, 0);
+
     let graph = orchestration::ttd::artifact::ArgumentationGraph::new("s", "r", "q", "m", "v3");
     let graph_done = ResumeState { graph: Some(graph), ..ResumeState::default() };
     let told = notices_to_resume(&store, "run", &graph_done).await.resumed.unwrap();
@@ -1363,21 +1371,60 @@ async fn asked_for_full_text(r: &Rig) -> Vec<String> {
     requests.iter().filter_map(|q| q.url.path().strip_prefix("/abs/").map(String::from)).collect()
 }
 
-/// A full text that failed twice is not asked for again, and the slots it would
-/// have used go to another paper.
-#[tokio::test]
-async fn a_full_text_that_failed_twice_is_left_alone() {
-    let mut r = rig(0).await;
-    r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(0, 3, 0, 0, true));
+/// Every page answers with `status` from now on.
+async fn pages_answer(r: &Rig, status: u16) {
     Mock::given(wiremock::matchers::path_regex("^/abs/"))
-        .respond_with(ResponseTemplate::new(500))
+        .respond_with(ResponseTemplate::new(status))
         .mount(&r.arxiv)
         .await;
-    for _ in 0..5 {
+}
+
+async fn minutes_pass(n: u64) {
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(n * 60)).await;
+    tokio::time::resume();
+}
+
+/// Two failures close together tell of one outage, and the paper is tried
+/// again. One that fails again minutes later is left alone.
+#[tokio::test]
+async fn a_full_text_is_left_alone_after_two_failures_minutes_apart() {
+    let mut r = rig(0).await;
+    r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(0, 9, 0, 0, true));
+    let paper = ["arxiv:2401.00001"];
+    pages_answer(&r, 500).await;
+    fetch_full_texts(&r, &paper).await;
+    fetch_full_texts(&r, &paper).await;
+    minutes_pass(4).await;
+    fetch_full_texts(&r, &paper).await;
+    assert_eq!(asked_for_full_text(&r).await.len(), 3, "an outage does not rule a paper out");
+    minutes_pass(4).await;
+    fetch_full_texts(&r, &paper).await;
+    assert_eq!(asked_for_full_text(&r).await.len(), 3, "failed twice, minutes apart");
+}
+
+async fn seed_paper(ctx: &LitContext, id: &str) {
+    sqlx::query(
+        "INSERT INTO papers (paper_id, source, title, abstract, url, authors, fetched_at) \
+         VALUES (?, 'arxiv', 'T', 'text', '', '[]', '')",
+    )
+    .bind(id)
+    .execute(ctx.lit_pool.as_ref())
+    .await
+    .unwrap();
+}
+
+/// A page that is not there will not come, so it is asked for once.
+#[tokio::test]
+async fn a_missing_page_is_asked_for_once() {
+    let mut r = rig(0).await;
+    r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(0, 9, 0, 0, true));
+    seed_paper(&r.ctx, "arxiv:2401.00001").await;
+    pages_answer(&r, 404).await;
+    for _ in 0..3 {
         fetch_full_texts(&r, &["arxiv:2401.00001"]).await;
     }
-    fetch_full_texts(&r, &["arxiv:2401.00002"]).await;
-    assert_eq!(asked_for_full_text(&r).await, ["2401.00001", "2401.00001", "2401.00002"]);
+    assert_eq!(asked_for_full_text(&r).await.len(), 1);
 }
 
 /// The review tells why it had only the abstract of the paper it cites. A page
@@ -1408,4 +1455,22 @@ fn undownloaded_papers_are_a_loss_only_past_half() {
     assert_eq!(undownloaded_note(0, 4), None);
     assert!(!undownloaded_note(2, 4).unwrap().0);
     assert!(undownloaded_note(3, 4).unwrap().0);
+}
+
+/// A paper has no page. A later run finds it when its budget is gone. That is
+/// still no failed download.
+#[tokio::test]
+async fn a_refused_try_does_not_hide_that_a_paper_has_no_page() {
+    let mut r = rig(0).await;
+    seed_paper(&r.ctx, "arxiv:2401.00001").await;
+    seed_paper(&r.ctx, "arxiv:2401.00002").await;
+    pages_answer(&r, 404).await;
+    r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(0, 1, 0, 0, true));
+    fetch_full_texts(&r, &["arxiv:2401.00001"]).await;
+    r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(0, 0, 0, 0, true));
+    let both = ["arxiv:2401.00001", "arxiv:2401.00002"];
+    fetch_full_texts(&r, &both).await;
+    let cited = both.map(String::from);
+    assert_eq!(count_undownloaded(&r.ctx.lit_pool, &cited[..1]).await, 0);
+    assert_eq!(count_undownloaded(&r.ctx.lit_pool, &cited).await, 1, "the other was refused");
 }
