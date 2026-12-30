@@ -1087,6 +1087,7 @@ fn spawn_fulltext_promotion(
                         paper_id = %s2_paper_id,
                         "ttd_perf: PDF budget exhausted in background promotion"
                     );
+                    let _ = search::set_fulltext_status(pool_clone_pdf.as_ref(), &s2_paper_id, "failed").await;
                     return;
                 }
 
@@ -1180,6 +1181,7 @@ fn spawn_fulltext_promotion(
                     arxiv_id = %arxiv_id,
                     "ttd_perf: ar5iv budget exhausted in background promotion"
                 );
+                let _ = search::set_fulltext_status(pool_clone.as_ref(), &paper_id, "failed").await;
                 return;
             }
 
@@ -2362,6 +2364,41 @@ fn partial_coverage_note(n_fulltext: usize, n_experts: usize) -> Option<String> 
     })
 }
 
+/// How many of the `cited` papers have no full text because the download failed,
+/// was refused by the run's budget, or did not end in time. A paper that offers
+/// no full text is not one of them.
+async fn count_undownloaded(pool: &sqlx::SqlitePool, cited: &[String]) -> usize {
+    let mut n = 0;
+    for paper_id in cited {
+        let status = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT fulltext_status FROM papers WHERE paper_id = ?",
+        )
+        .bind(paper_id)
+        .fetch_optional(pool)
+        .await
+        .inspect_err(|e| tracing::warn!(%paper_id, error = %e, "full-text status not read"))
+        .ok()
+        .flatten()
+        .flatten();
+        let wanted = matches!(status.as_deref(), Some("failed" | "pending"));
+        // An earlier run may have the full text, and a later try have failed.
+        n += usize::from(wanted && !search::has_fulltext(pool, paper_id).await.unwrap_or(false));
+    }
+    n
+}
+
+/// Tell the reader why the review had only the abstract of some cited papers.
+/// The section on trust says how many abstracts; this says what went wrong.
+/// Also returns whether it was more than half, which is a loss and no note.
+fn undownloaded_note(n: usize, n_cited: usize) -> Option<(bool, String)> {
+    (n > 0).then(|| {
+        (
+            n * 2 > n_cited,
+            format!("the full text of {n} of the {n_cited} cited papers could not be downloaded or read"),
+        )
+    })
+}
+
 /// Tell the reader that the gap searches found more than the prompts could hold.
 fn passages_left_out_note(n: usize) -> Option<String> {
     (n > 0).then(|| {
@@ -2621,6 +2658,7 @@ async fn run_engine_and_finish(
     let mut unknown_papers: Vec<String> = Vec::new();
     // The finished review, serialised once the run's notice is known.
     let mut published = None;
+    let mut undownloaded = None;
     let (engine_yaml, graph_markdown, narrative, run_degraded, run_notice) = match engine_result {
         Ok(mut result) => {
             engine_degradations = std::mem::take(&mut result.degradations);
@@ -2647,6 +2685,8 @@ async fn run_engine_and_finish(
                     }
                 }
             }
+            let n_undownloaded = count_undownloaded(ctx.lit_pool.as_ref(), &cited).await;
+            undownloaded = undownloaded_note(n_undownloaded, cited.len());
             let mut meta = fetch_paper_meta(ctx.lit_pool.as_ref(), &cited).await;
             if !public_ids.is_empty() {
                 result.synthesis = with_public_ids(&result.synthesis, &public_ids)?;
@@ -2705,7 +2745,10 @@ async fn run_engine_and_finish(
     let engine_degradations: Vec<String> =
         gate_failure.into_iter().chain(engine_degradations).collect();
 
-    let searches_notes = add_lost_searches(&mut fusion_notice, lost_searches(&ctx.gateway));
+    let mut searches_notes = add_lost_searches(&mut fusion_notice, lost_searches(&ctx.gateway));
+    if let Some((mostly, text)) = undownloaded {
+        if mostly { fusion_notice.push(text) } else { searches_notes.push(text) }
+    }
 
     // Every loss, for the YAML. The notice names only the first few.
     let losses = all_losses(&fusion_notice, &engine_degradations, &coverage_notice);

@@ -1261,3 +1261,33 @@ async fn a_full_text_that_failed_twice_is_left_alone() {
     fetch_full_texts(&r, &["arxiv:2401.00002"]).await;
     assert_eq!(asked_for_full_text(&r).await, ["2401.00001", "2401.00001", "2401.00002"]);
 }
+
+/// The review tells why it had only the abstract of the paper it cites. A page
+/// that is not there is no failure, and is not told.
+#[tokio::test]
+async fn a_review_tells_which_full_texts_it_could_not_download() {
+    for (slots, reply, told_as_loss) in [(9, 500, true), (0, 500, true), (9, 404, false)] {
+        let mut r = rig(20).await;
+        r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(20, slots, 20, 0, true));
+        r.ctx.executor = Arc::new(WholeRun { gate: "0, 1, 2, 3, 4, 5", down: None });
+        Mock::given(wiremock::matchers::path_regex("^/abs/"))
+            .respond_with(ResponseTemplate::new(reply))
+            .mount(&r.arxiv)
+            .await;
+        mount_arxiv(&r.arxiv, feed(FIVE_PAPERS)).await;
+        mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
+        let review = run_review("How do bees dance?", &ReviewOptions::default(), &r.ctx).await.unwrap();
+        let text = "the full text of 1 of the 1 cited papers could not be downloaded";
+        let (losses, notes) = told(&review, text);
+        assert_eq!((losses.len(), notes.len()), (usize::from(told_as_loss), 0), "{}", review.notice);
+        assert_eq!(review.review_markdown.matches(text).count(), losses.len());
+    }
+}
+
+/// Half of the cited papers is still a note. One more makes it a loss.
+#[test]
+fn undownloaded_papers_are_a_loss_only_past_half() {
+    assert_eq!(undownloaded_note(0, 4), None);
+    assert!(!undownloaded_note(2, 4).unwrap().0);
+    assert!(undownloaded_note(3, 4).unwrap().0);
+}
