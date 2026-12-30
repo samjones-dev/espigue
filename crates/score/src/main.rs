@@ -3,7 +3,7 @@
 
 use score::compare::{Outcome, decide, mean};
 use score::review::Review;
-use score::{BESIDE, MEASURES, Readings, log};
+use score::{BESIDE, MEASURES, Readings, log, store};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -43,6 +43,23 @@ fn load(arg: &str) -> Result<Run, String> {
             log.add_revision(&mut readings);
             (question, resumed, degraded) = (log.question, Some(log.resumed), log.degraded);
             readings.extend(log.readings);
+        }
+    }
+
+    if file.ends_with("synthesis.yaml") {
+        let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let databases: Vec<PathBuf> = std::fs::read_dir(folder)
+            .map_err(|e| format!("{}: {e}", folder.display()))?
+            .filter_map(|f| f.ok().map(|f| f.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "db"))
+            .collect();
+        match databases.as_slice() {
+            [] => {}
+            [db] => match store::full_text_papers(db, &review.study_id) {
+                Ok(full_text) => readings.extend(review.split_by_text(&full_text)),
+                Err(reason) => eprintln!("note: {} is ignored: {reason}", db.display()),
+            },
+            _ => eprintln!("note: {} holds more than one database, so none was read", folder.display()),
         }
     }
 

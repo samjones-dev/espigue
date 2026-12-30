@@ -67,8 +67,12 @@ impl Claim {
             && long_words(&self.text).intersection(&long_words(&quote.text)).count() >= SHARED_WORDS
     }
 
+    fn has_verified(&self, source: &str) -> bool {
+        self.verified().any(|q| q.source == source)
+    }
+
     fn pairs_verified(&self) -> usize {
-        self.sources.iter().filter(|s| self.verified().any(|q| q.source == **s)).count()
+        self.sources.iter().filter(|s| self.has_verified(s)).count()
     }
 }
 
@@ -96,6 +100,29 @@ impl Review {
         Ok(review)
     }
 
+    fn cited_papers(&self) -> BTreeSet<&String> {
+        self.claims.iter().flat_map(|c| &c.sources).collect()
+    }
+
+    /// Papers and pairs, split by whether the run held the full text.
+    pub fn split_by_text(&self, full_text: &BTreeSet<String>) -> Readings {
+        let papers = |full: bool| self.cited_papers().iter().filter(|s| full_text.contains(**s) == full).count();
+        let pairs = |full: bool, verified: bool| {
+            let of_claim = |c: &Claim| {
+                c.sources.iter().filter(|s| full_text.contains(*s) == full && c.has_verified(s) == verified).count()
+            };
+            self.claims.iter().map(of_claim).sum()
+        };
+        Readings::from([
+            ("cited papers, abstract only", count(papers(false))),
+            ("cited papers, full text", count(papers(true))),
+            ("abstract-only pairs, verified quote", count(pairs(false, true))),
+            ("abstract-only pairs, no verified quote", count(pairs(false, false))),
+            ("full-text pairs, verified quote", count(pairs(true, true))),
+            ("full-text pairs, no verified quote", count(pairs(true, false))),
+        ])
+    }
+
     pub fn readings(&self) -> Readings {
         let claims = &self.claims;
         let quotes = || claims.iter().flat_map(|c| c.verified().map(move |q| (c, q)));
@@ -106,6 +133,7 @@ impl Review {
         let mut readings = Readings::from([
             ("claims", count(claims.len())),
             ("claim-paper pairs", count(pairs)),
+            ("cited papers", count(self.cited_papers().len())),
             ("verified quotes", count(quotes().count())),
             ("verified pairs", count(pairs_verified)),
             ("off-topic quotes", count(quotes().filter(|(c, q)| !c.on_topic(q)).count())),

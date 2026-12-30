@@ -6,11 +6,19 @@
 pub mod compare;
 pub mod log;
 pub mod review;
+pub mod store;
 
 /// Every number the tool can print, in print order.
 pub const MEASURES: &[&str] = &[
     "claims",
     "claim-paper pairs",
+    "cited papers",
+    "cited papers, abstract only",
+    "cited papers, full text",
+    "abstract-only pairs, verified quote",
+    "abstract-only pairs, no verified quote",
+    "full-text pairs, verified quote",
+    "full-text pairs, no verified quote",
     "verified quotes",
     "off-topic quotes",
     "claims with on-topic quote %",
@@ -31,7 +39,7 @@ pub const MEASURES: &[&str] = &[
 /// Sizes to read next to any result, because each way of gaming the shares
 /// moves one of them: dropping or merging claims, dropping citations, or
 /// adding quotes that have nothing to do with the claim.
-pub const BESIDE: &[&str] = &["claims", "claim-paper pairs", "off-topic quotes"];
+pub const BESIDE: &[&str] = &["claims", "claim-paper pairs", "cited papers", "off-topic quotes"];
 
 /// One value, and how far it moves when a single item changes. `step` stops
 /// three equal runs from looking like a measurement with no noise at all.
