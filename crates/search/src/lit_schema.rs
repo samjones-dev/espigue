@@ -643,6 +643,25 @@ pub async fn paper_is_ingested(pool: &SqlitePool, paper_id: &str) -> AlzinaResul
     Ok(row.is_some())
 }
 
+/// Count the papers that have an abstract vector search cannot find, because
+/// chunk 0 does not hold it. [`paper_is_ingested`] is false for the same papers.
+pub async fn count_unsearchable_abstracts(pool: &SqlitePool) -> AlzinaResult<usize> {
+    let (n,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM papers p WHERE trim(coalesce(abstract, '')) != '' \
+           AND NOT EXISTS (SELECT 1 FROM lit_chunks c WHERE c.paper_id = p.paper_id \
+                           AND c.chunk_index = 0 AND c.section = 'Abstract')",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| {
+        search_err(
+            format!("count_unsearchable_abstracts: {e}"),
+            format!("abstract count: {e}"),
+        )
+    })?;
+    Ok(n as usize)
+}
+
 /// Test helper: build an in-memory pool with the literature schema applied.
 /// Available for the whole crate's `#[cfg(test)]` modules.
 #[cfg(test)]

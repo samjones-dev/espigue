@@ -1734,6 +1734,23 @@ fn partial_coverage_note(n_fulltext: usize, n_experts: usize) -> Option<String> 
     })
 }
 
+/// Tell the reader that the gap searches found more than the prompts could hold.
+fn passages_left_out_note(n: usize) -> Option<String> {
+    (n > 0).then(|| {
+        format!("{n} passage(s) found by gap searches did not fit in a prompt and were not read")
+    })
+}
+
+/// Tell the reader about papers that a local search cannot find by abstract.
+fn unsearchable_abstracts_note(n: usize) -> Option<String> {
+    (n > 0).then(|| {
+        format!(
+            "{n} paper(s) in this store cannot be found by their abstract until they are \
+             fetched again, for example with --seed-papers"
+        )
+    })
+}
+
 fn fold_engine_degradations(
     degraded: bool,
     notice: String,
@@ -1831,11 +1848,27 @@ async fn run_engine_and_finish(
         None
     };
     let coverage_note = partial_coverage_note(n_fulltext, panel.len());
+    // Runs with web search mend such papers as they find them. This one cannot.
+    let abstracts_note = if opts.scope == Scope::CorpusOnly {
+        match search::count_unsearchable_abstracts(ctx.lit_pool.as_ref()).await {
+            Ok(n) => unsearchable_abstracts_note(n),
+            Err(e) => {
+                tracing::warn!(run_id = %run_id, error = %e, "synthesize: abstract count failed");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // Passages that gap searches found and no prompt had room for.
+    let n_left_out_total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     // Two retrievers: stage-1 (graph) Live, stage-2 (synthesis) LocalOnly.
     let make_callback = |ctx_c: LitContext, top_k_c: usize, policy_c: RetrievalPolicy| {
+        let n_left_out_total = Arc::clone(&n_left_out_total);
         CallbackLitSearch::new(move |query: String, _top_k_inner: usize| {
             let ctx_inner = ctx_c.clone();
+            let n_left_out_total = Arc::clone(&n_left_out_total);
             async move {
                 let fused = tokio::time::timeout(
                     std::time::Duration::from_secs(180),
@@ -1855,6 +1888,7 @@ async fn run_engine_and_finish(
                 };
                 let (contexts, n_left_out) = gap_contexts(hits);
                 if n_left_out > 0 {
+                    n_left_out_total.fetch_add(n_left_out, std::sync::atomic::Ordering::Relaxed);
                     tracing::warn!(
                         query = %query,
                         n_sent = contexts.len(),
@@ -2010,7 +2044,11 @@ async fn run_engine_and_finish(
         Some(c) => (degraded, format!("{notice}; {c}")),
         None => (degraded, notice),
     };
+    let left_out_note =
+        passages_left_out_note(n_left_out_total.load(std::sync::atomic::Ordering::Relaxed));
     let (degraded, notice) = fold_note(degraded, notice, coverage_note);
+    let (degraded, notice) = fold_note(degraded, notice, left_out_note);
+    let (degraded, notice) = fold_note(degraded, notice, abstracts_note);
     let (degraded, notice) = fold_note(degraded, notice, topicality_notice);
     let (degraded, notice) = fold_note(degraded, notice, seed_notice);
 
