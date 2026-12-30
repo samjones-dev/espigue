@@ -3005,7 +3005,7 @@ mod tests {
                 .await,
             resolver.resolve(&old, &fitness, &[], &[], &exec, &config).await,
             resolver.resolve(&old, &fitness, &[], &[], &second, &config).await,
-            SynthesisMerger::new("a", "m", "v").merge(&[old.clone()], &exec, &config).await,
+            SynthesisMerger::new("a", "m", "v").merge(std::slice::from_ref(&old), &exec, &config).await,
         ];
         for reply in kept {
             assert_eq!(reply.unwrap().claims.len(), 1);
