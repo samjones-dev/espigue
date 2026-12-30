@@ -254,7 +254,9 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
         // runner.py:391-410 confirmed this is a separate post-loop gather.
         //
         // A failed re-score loses only the ranking, not the draft: report it and
-        // use an empty FitnessEval, which sorts last (#11).
+        // use an empty FitnessEval, which sorts last (#11). The stage evaluators
+        // turn failed judge calls into missing scores, so an evaluation without
+        // any score is reported in the same way.
         //
         // A5 rung 4: also concurrent via try_join_all, which preserves INPUT ORDER
         // so final_evals[i] still corresponds to states[i] for
@@ -292,7 +294,18 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
                             )
                             .await
                         {
-                            Ok(eval) => eval,
+                            Ok(eval) => {
+                                if eval.all_none() {
+                                    let reason = format!(
+                                        "stage {stage} trajectory {trajectory} got no score in \
+                                         the final re-score; draft kept but ranked last",
+                                        stage = self.stage_label,
+                                    );
+                                    tracing::warn!("{reason}");
+                                    self.config.degradation_sink.push(reason);
+                                }
+                                eval
+                            }
                             Err(e) if e.is_account_rejected() => return Err(e),
                             Err(e) => {
                                 let reason = format!(
@@ -324,6 +337,17 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
         // the winner. `final_evals` is in trajectory-index order (folded above).
         for (traj_idx, ev) in final_evals.iter().enumerate() {
             log_dimension_scores(&self.stage_label, traj_idx, 0, "final", ev);
+        }
+
+        if self.eval_fitness.is_some()
+            && self.merger.needs_ranking()
+            && final_evals.iter().all(FitnessEval::all_none)
+        {
+            return Err(TtdError::SpawnFailed(format!(
+                "stage {stage}: the judges scored no draft in the final re-score, so the best \
+                 one cannot be chosen",
+                stage = self.stage_label,
+            )));
         }
 
         // ── Step 4: sort_candidates_best_first ────────────────────────────────
@@ -2569,7 +2593,10 @@ mod tests {
                     _e: &Arc<dyn AgentExecutor>,
                     _c: &TtdConfig,
                 ) -> Result<FitnessEval, TtdError> {
-                    if draft == "d2++" { Err(boom()) } else { Ok(FitnessEval::new(vec![])) }
+                    if draft == "d2++" {
+                        return Err(boom());
+                    }
+                    Ok(FitnessEval::new(vec![("groundedness".into(), Some(4))]))
                 }
                 fn weights(&self) -> &'static [(&'static str, f32)] {
                     GRAPH_WEIGHTS
