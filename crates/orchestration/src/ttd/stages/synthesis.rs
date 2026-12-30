@@ -596,10 +596,8 @@ pub struct SynthesisMerger {
     /// into the verified-quote evidence the merger copies from. `None` keeps the
     /// pre-F14 behaviour (merger folds candidates with no node evidence).
     pub graph: Option<crate::ttd::artifact::ArgumentationGraph>,
-    /// Depth-probe B: stage-2 panel prose as `(expert_id, prose)`. Lets the
-    /// merger widen each node's one-sentence quote to its enclosing `## section`
-    /// (mechanism context). Empty keeps the pre-B node-quote-only evidence.
-    pub panel_prose: Vec<(String, String)>,
+    /// The stage-2 panel: the text round each quote, and the source list.
+    pub panel: Vec<crate::adapter::ExpertResponse>,
     /// Stage-2 credibility soft-filter: `source_id -> tier`, derived once from the
     /// panel provenance. Tags each source header in the merger evidence so Opus
     /// down-weights weak sources on its own. Empty keeps the untagged baseline.
@@ -620,7 +618,7 @@ impl SynthesisMerger {
             prompt_version: prompt_version.into(),
             profile: PromptProfile::V1Delphi,
             graph: None,
-            panel_prose: Vec::new(),
+            panel: Vec::new(),
             tier_map: std::collections::BTreeMap::new(),
             refresher: None,
         }
@@ -634,34 +632,37 @@ impl SynthesisMerger {
         self
     }
 
-    /// The stored text of every paper that the candidates quote.
-    async fn quoted_texts(
+    /// Every paper that the candidates cite or quote, as the store has it, by id.
+    /// `None` when neither the panel nor the store has the paper.
+    async fn cited_papers(
         &self,
         candidates: &[SynthesisArtifact],
-    ) -> std::collections::BTreeMap<String, String> {
-        let mut texts: std::collections::BTreeMap<String, String> =
-            self.panel_prose.iter().cloned().collect();
-        let others: std::collections::BTreeSet<&String> = candidates
+    ) -> std::collections::BTreeMap<String, Option<crate::adapter::ExpertResponse>> {
+        let panel_ids = self.tier_map.keys().cloned().collect();
+        let mut papers: std::collections::BTreeMap<String, Option<_>> = candidates
             .iter()
             .flat_map(|c| &c.claims)
-            .flat_map(|c| &c.quotes)
-            .map(|q| &q.source)
-            .filter(|src| !texts.contains_key(*src))
+            .flat_map(|c| c.sources.iter().chain(c.quotes.iter().map(|q| &q.source)))
+            .filter(|id| crate::ttd::term_sheet::is_valid_source_id(id, &panel_ids))
+            .map(|id| (id.clone(), self.panel.iter().find(|p| p.expert_id.as_str() == id).cloned()))
             .collect();
-        let others: Vec<String> = others.into_iter().cloned().collect();
+        let others: Vec<String> =
+            papers.iter().filter(|(_, p)| p.is_none()).map(|(id, _)| id.clone()).collect();
         if let Some(refresher) = self.refresher.as_ref().filter(|_| !others.is_empty()) {
             match refresher.refresh(&others).await {
-                Ok(papers) => {
-                    texts.extend(papers.into_iter().map(|p| (p.expert_id.as_str().to_string(), p.prose)));
+                Ok(found) => {
+                    for p in found {
+                        papers.insert(p.expert_id.as_str().to_string(), Some(p));
+                    }
                 }
                 Err(e) => tracing::warn!(
                     error = %e,
                     n_papers = others.len(),
-                    "merger: the stored text could not be read; quotes are shown without context"
+                    "merger: cited papers could not be read; they are shown without title and context"
                 ),
             }
         }
-        texts
+        papers
     }
 
     pub fn with_profile(mut self, profile: PromptProfile) -> Self {
@@ -676,15 +677,9 @@ impl SynthesisMerger {
         self
     }
 
-    /// Depth-probe B: inject the stage-2 panel so the merger can widen each
-    /// node's one-sentence quote to its enclosing `## section` (mechanism
-    /// context). Stores only `(expert_id, prose)`; an empty panel keeps the
-    /// pre-B node-quote-only evidence.
+    /// Inject the stage-2 panel, whose papers need no reading from the store.
     pub fn with_panel(mut self, panel: &[crate::adapter::ExpertResponse]) -> Self {
-        self.panel_prose = panel
-            .iter()
-            .map(|r| (r.expert_id.as_str().to_string(), r.prose.clone()))
-            .collect();
+        self.panel = panel.to_vec();
         // Stage-2 soft-filter: derive the tier per source once from provenance.
         // The renderer skips `Unknown`, so carrying every entry here is harmless.
         self.tier_map = panel
@@ -981,7 +976,11 @@ impl Merger<SynthesisArtifact> for SynthesisMerger {
                 let candidate_refs: Vec<&SynthesisArtifact> = candidates.iter().collect();
                 // The merger can only cite well what it can read: all verified
                 // graph quotes, and each draft quote with the text round it.
-                let texts = self.quoted_texts(candidates).await;
+                let papers = self.cited_papers(candidates).await;
+                let texts = papers
+                    .iter()
+                    .filter_map(|(id, p)| Some((id.clone(), p.as_ref()?.prose.clone())))
+                    .collect();
                 let node_evidence =
                     build_merger_evidence(candidates, self.graph.as_ref(), &texts, &self.tier_map);
                 // Diagnostic: how much verified-quote evidence reached the merger,
@@ -1073,6 +1072,7 @@ impl Merger<SynthesisArtifact> for SynthesisMerger {
                         config.question.trim()
                     },
                     "500-800",
+                    &crate::ttd::prompts::lit_review::render_source_list(&papers),
                     &node_evidence,
                     &self.tier_map,
                 );
@@ -2923,6 +2923,9 @@ mod tests {
                     let mut paper = make_expert_response();
                     paper.expert_id = SourceId::new("arxiv:2");
                     paper.prose = "## Method\nAll else. Moss dries. And more.".into();
+                    paper.provenance.title = "Moss Study".into();
+                    paper.provenance.year = Some(2020);
+                    paper.provenance.authors = vec!["Ann Lee".into(), "Bo Ray".into()];
                     if self.0 { Ok(vec![paper]) } else { Err("locked".into()) }
                 }
             }
@@ -2938,7 +2941,8 @@ mod tests {
                 let store = Arc::new(Store(works, Default::default()));
                 let seen = Arc::new(Seen(Default::default()));
                 let exec: Arc<dyn AgentExecutor> = seen.clone();
-                let cand = artifact_with_quotes(vec![("arxiv:2", "Moss dries."), ("arxiv:2105.14103", "thaw accelerates")]);
+                let mut cand = artifact_with_quotes(vec![("arxiv:2", "Moss dries."), ("arxiv:2105.14103", "thaw accelerates")]);
+                cand.claims[0].sources = ["arxiv:4", "Candidate1"].map(String::from).to_vec();
                 SynthesisMerger::new("a", "m", "v")
                     .with_profile(PromptProfile::V2LitReview)
                     .with_panel(&[make_expert_response()])
@@ -2946,11 +2950,17 @@ mod tests {
                     .merge(&[cand], &exec, &make_config())
                     .await
                     .unwrap();
-                assert_eq!(*store.1.lock().unwrap(), ["arxiv:2"], "the panel paper is at hand");
+                assert_eq!(*store.1.lock().unwrap(), ["arxiv:2", "arxiv:4"], "the panel paper is at hand");
                 let prompt = seen.0.lock().unwrap().clone();
                 assert!(prompt.contains("- retrieved quote: \"Moss dries.\""));
                 assert_eq!(prompt.contains("All else. Moss dries. And more."), works);
                 assert!(prompt.contains("Permafrost thaw accelerates under warming."), "panel text");
+                // The list names every cited paper, also one that could not be read.
+                assert!(prompt.contains("- arxiv:2105.14103: Permafrost Thaw Study (2021) — "), "{prompt}");
+                let title = if works { "Moss Study (2020) — Ann Lee et al." } else { "title unknown" };
+                assert!(prompt.contains(&format!("- arxiv:2: {title}\n")), "{prompt}");
+                assert!(prompt.contains("- arxiv:4: title unknown\n"), "{prompt}");
+                assert!(!prompt.contains("- Candidate1"), "no paper id");
             }
         }
     }

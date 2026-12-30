@@ -445,6 +445,31 @@ pub fn render_paper_headers_section(inputs: &[ExpertResponse]) -> String {
     out
 }
 
+/// One line for each paper that the merger may cite: id, tier, title, year and
+/// first author. A paper that could not be read keeps its line, because the
+/// merger may cite listed ids only.
+pub fn render_source_list(
+    papers: &std::collections::BTreeMap<String, Option<ExpertResponse>>,
+) -> String {
+    let line = |(id, paper): (&String, &Option<ExpertResponse>)| {
+        let Some(p) = paper.as_ref().map(|p| &p.provenance) else {
+            return format!("- {id}: title unknown\n");
+        };
+        let tier = match p.credibility_tier {
+            search::CredibilityTier::Unknown => String::new(),
+            t => format!(" [{}]", t.label()),
+        };
+        let year = p.year.map_or("year unknown".to_string(), |y| y.to_string());
+        let author = match p.authors.as_slice() {
+            [] => "authors unknown".to_string(),
+            [one] => one.clone(),
+            [first, ..] => format!("{first} et al."),
+        };
+        format!("- {id}{tier}: {} ({year}) — {author}\n", p.title)
+    };
+    papers.iter().map(line).collect()
+}
+
 // ── Stage 1: extraction + resolution + gap prompts ────────────────────────────
 
 /// Input for the v2 per-paper extraction prompt.
@@ -979,6 +1004,7 @@ pub fn render_synthesis_merger_v2_split(
     candidates: &[&SynthesisArtifact],
     question: &str,
     target_length: &str,
+    sources: &str,
     node_evidence: &str,
     tier_map: &std::collections::BTreeMap<String, search::CredibilityTier>,
 ) -> (String, String) {
@@ -1073,7 +1099,7 @@ for a retrieved quote.
 - Do not manufacture new claims not present in any candidate.
 - Source ID rule: the "Candidate N" section headings are presentation labels for working
   drafts. They are never valid source ids. Every `<source id>` in your output MUST be a
-  paper id from the provenance headers (arxiv:/s2:/doi namespaces) — never "Candidate1",
+  paper id from the '## Sources' list — never "Candidate1",
   "Candidate2", or any other candidate label.
 "#,
         depth = MECHANISM_DEPTH_BLOCK,
@@ -1092,6 +1118,9 @@ for a retrieved quote.
 
 {candidates}
 
+## Sources (each paper that a candidate cites)
+
+{sources}
 ## Quote evidence (verbatim passages: graph nodes, plus sources marked retrieved)
 
 {node_evidence}
@@ -1123,7 +1152,7 @@ pub fn render_synthesis_merger_v2(
     tier_map: &std::collections::BTreeMap<String, search::CredibilityTier>,
 ) -> String {
     let (system, user) =
-        render_synthesis_merger_v2_split(candidates, question, target_length, node_evidence, tier_map);
+        render_synthesis_merger_v2_split(candidates, question, target_length, "", node_evidence, tier_map);
     format!("{system}\n\n{user}")
 }
 
