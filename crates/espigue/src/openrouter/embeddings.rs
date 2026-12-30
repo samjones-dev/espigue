@@ -64,7 +64,8 @@ impl OpenRouterEmbeddingService {
         Self::build(api_key.into(), model.into(), dimensions, DEFAULT_BASE_URL.to_string())
     }
 
-    /// Test-only constructor accepting a custom base URL.
+    /// Point the client at another OpenAI-compatible server, such as a local
+    /// Ollama (or a mock, in tests).
     pub fn with_base_url(
         api_key: impl Into<String>,
         model: impl Into<String>,

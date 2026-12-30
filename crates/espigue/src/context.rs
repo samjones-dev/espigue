@@ -15,9 +15,20 @@ use base::EmbeddingService;
 use orchestration::AgentExecutor;
 use search::{JinaRerankService, LitGateway, S2Client, SqliteVecStore};
 
+use crate::claude_code::ClaudeCodeExecutor;
 use crate::openrouter::embeddings::{OpenRouterEmbeddingService, DEFAULT_DIMENSIONS, DEFAULT_MODEL};
 use crate::openrouter::executor::OpenRouterExecutor;
 use crate::openrouter::rerank::{openrouter_reranker_with_model, DEFAULT_RERANK_MODEL};
+
+/// Where generation calls go.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Backend {
+    /// OpenRouter chat completions.
+    #[default]
+    OpenRouter,
+    /// The local `claude` CLI, on its own login. For development runs.
+    ClaudeCode,
+}
 
 /// A reranker paired with its cross-encoder drop floor (mirrors the daemon's
 /// `LitReranker`). Hits scoring below `min_score` are dropped as off-topic.
@@ -55,8 +66,16 @@ pub struct LitContext {
 pub struct ContextConfig<'a> {
     /// Path to the literature DB (created if missing).
     pub db_path: &'a Path,
-    /// The single `OPENROUTER_API_KEY`.
+    /// The `OPENROUTER_API_KEY`. May be empty when nothing in this config
+    /// calls OpenRouter.
     pub api_key: String,
+    /// Where generation calls go.
+    pub backend: Backend,
+    /// OpenAI-compatible base URL for embeddings, such as a local Ollama
+    /// server. `None` uses OpenRouter.
+    pub embedding_base_url: Option<String>,
+    /// Key for `embedding_base_url`. The OpenRouter key is never sent there.
+    pub embedding_api_key: Option<String>,
     /// Embedding model slug (default [`DEFAULT_MODEL`]).
     pub embedding_model: String,
     /// Embedding dimension (default [`DEFAULT_DIMENSIONS`]). Threaded to the
@@ -75,6 +94,9 @@ impl<'a> ContextConfig<'a> {
         Self {
             db_path,
             api_key,
+            backend: Backend::default(),
+            embedding_base_url: None,
+            embedding_api_key: None,
             embedding_model: DEFAULT_MODEL.to_string(),
             embedding_dim: DEFAULT_DIMENSIONS,
             rerank_model: Some(DEFAULT_RERANK_MODEL.to_string()),
@@ -131,14 +153,25 @@ impl LitContext {
             .map_err(|e| anyhow::anyhow!("lit vec store init: {e}"))?,
         );
 
-        let embedder: Arc<dyn EmbeddingService> = Arc::new(OpenRouterEmbeddingService::new(
-            cfg.api_key.clone(),
-            cfg.embedding_model,
-            cfg.embedding_dim,
-        )?);
+        let embedder: Arc<dyn EmbeddingService> = Arc::new(match cfg.embedding_base_url {
+            Some(url) => OpenRouterEmbeddingService::with_base_url(
+                // Local servers ignore the key, but the client needs a value.
+                cfg.embedding_api_key.unwrap_or_else(|| "none".to_string()),
+                cfg.embedding_model,
+                cfg.embedding_dim,
+                url.trim_end_matches('/'),
+            )?,
+            None => OpenRouterEmbeddingService::new(
+                cfg.api_key.clone(),
+                cfg.embedding_model,
+                cfg.embedding_dim,
+            )?,
+        });
 
-        let executor: Arc<dyn AgentExecutor> =
-            Arc::new(OpenRouterExecutor::new(cfg.api_key.clone())?);
+        let executor: Arc<dyn AgentExecutor> = match cfg.backend {
+            Backend::OpenRouter => Arc::new(OpenRouterExecutor::new(cfg.api_key.clone())?),
+            Backend::ClaudeCode => Arc::new(ClaudeCodeExecutor::new()),
+        };
 
         // S2 client honours S2_API_KEY: keyed → live, unkeyed → disabled.
         let s2_client = Arc::new(

@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use anyhow::Context as _;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use espigue::context::{ContextConfig, LitContext};
+use espigue::context::{Backend, ContextConfig, LitContext};
 use espigue::ingest::ingest_dir;
 use espigue::openrouter::embeddings::{DEFAULT_DIMENSIONS, DEFAULT_MODEL};
 use espigue::openrouter::rerank::DEFAULT_RERANK_MODEL;
@@ -51,6 +51,18 @@ struct Cli {
     /// Embedding dimension.
     #[arg(long, default_value_t = DEFAULT_DIMENSIONS, global = true)]
     embedding_dim: usize,
+
+    /// OpenAI-compatible base URL for embeddings, e.g. a local Ollama server
+    /// at http://localhost:11434/v1. Default: OpenRouter. Use a separate --db
+    /// for each embedding model. Reads ESPIGUE_EMBEDDING_API_KEY if the server
+    /// needs a key.
+    #[arg(long, global = true)]
+    embedding_base_url: Option<String>,
+
+    /// Where generation calls go. `claude-code` runs them through the local
+    /// `claude` CLI on its own login (Claude models only; for development).
+    #[arg(long, value_enum, default_value_t = BackendArg::Openrouter, global = true)]
+    backend: BackendArg,
 
     // ── Review-only ────────────────────────────────────────────────────────
     /// Sources retrieved per lane (clamped to 50).
@@ -112,6 +124,39 @@ enum Command {
     Runs,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, ValueEnum)]
+enum BackendArg {
+    Openrouter,
+    ClaudeCode,
+}
+
+impl From<BackendArg> for Backend {
+    fn from(b: BackendArg) -> Self {
+        match b {
+            BackendArg::Openrouter => Backend::OpenRouter,
+            BackendArg::ClaudeCode => Backend::ClaudeCode,
+        }
+    }
+}
+
+impl Cli {
+    /// Which parts of this command call OpenRouter, for the missing-key error.
+    fn openrouter_uses(&self) -> Vec<&'static str> {
+        let ingest = matches!(self.command, Some(Command::Ingest { .. }));
+        let mut uses = Vec::new();
+        if self.backend == BackendArg::Openrouter && !ingest {
+            uses.push("generation");
+        }
+        if self.embedding_base_url.is_none() {
+            uses.push("embeddings");
+        }
+        if !self.no_rerank && !ingest {
+            uses.push("reranking (turn off with --no-rerank)");
+        }
+        uses
+    }
+}
+
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum ScopeArg {
     #[value(name = "corpus-only")]
@@ -166,9 +211,11 @@ async fn run() -> anyhow::Result<u8> {
         return run_runs_cmd(&cli.db).await;
     }
 
-    let api_key = std::env::var("OPENROUTER_API_KEY").map_err(|_| {
-        anyhow::anyhow!("OPENROUTER_API_KEY is not set — required for embeddings (and generation)")
-    })?;
+    let api_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
+    let needs_key = cli.openrouter_uses();
+    if api_key.is_empty() && !needs_key.is_empty() {
+        anyhow::bail!("OPENROUTER_API_KEY is not set — required for {}", needs_key.join(", "));
+    }
 
     // Resume must use the embedding settings the run was RECORDED with:
     // `LitContext::open` migrates the vec store with `embedding_dim`, so
@@ -196,6 +243,9 @@ async fn run() -> anyhow::Result<u8> {
     let mut cfg = ContextConfig::new(&cli.db, api_key);
     cfg.embedding_model = embedding_model;
     cfg.embedding_dim = embedding_dim;
+    cfg.backend = cli.backend.into();
+    cfg.embedding_base_url = cli.embedding_base_url.clone();
+    cfg.embedding_api_key = std::env::var("ESPIGUE_EMBEDDING_API_KEY").ok();
     cfg.rerank_model = if cli.no_rerank {
         None
     } else {
@@ -561,6 +611,15 @@ mod tests {
         let cli = Cli::try_parse_from(["espigue", "q"]).unwrap();
         assert_eq!(cli.model, "anthropic/claude-haiku-5.5");
         assert_eq!(cli.model, ReviewOptions::default().model);
+    }
+
+    #[test]
+    fn a_fully_local_setup_needs_no_openrouter_key() {
+        let uses = |args: &[&str]| Cli::try_parse_from(args).unwrap().openrouter_uses().len();
+        assert_eq!(uses(&["espigue", "q"]), 3);
+        assert_eq!(uses(&["espigue", "--backend", "claude-code", "q"]), 2);
+        let local = ["espigue", "--backend", "claude-code", "--embedding-base-url", "http://localhost:1/v1", "--no-rerank", "q"];
+        assert_eq!(uses(&local), 0);
     }
 
     #[test]

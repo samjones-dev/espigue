@@ -271,6 +271,28 @@ All models are OpenRouter slugs. Embeddings default to
 `openai/text-embedding-3-small` (1536 dims); reranking to a Cohere model. Override
 with `--embedding-model` / `--rerank-model`.
 
+## Development runs without OpenRouter
+
+To work on espigue without paying for each test run, send generation through the
+local [Claude Code](https://code.claude.com) CLI and embeddings to a local
+server:
+
+```bash
+ollama pull qwen3-embedding:0.6b
+espigue --backend claude-code --merger-model anthropic/claude-haiku-5.5 \
+  --embedding-base-url http://localhost:11434/v1 \
+  --embedding-model qwen3-embedding:0.6b --embedding-dim 1024 \
+  --db dev.db --no-rerank --out dev-run "my question"
+```
+
+This needs no `OPENROUTER_API_KEY`. Calls count against the plan that `claude` is
+logged in to. Keep three limits in mind:
+
+- Use a separate `--db`. Vectors from different embedding models do not mix.
+- There is no reranker, so panels differ from a normal run. Compare dev runs with
+  other dev runs only.
+- Pass the same `--backend` and `--embedding-base-url` to `espigue resume`.
+
 ## A note on privacy
 
 `--scope corpus-only` keeps your question and documents away from arXiv and
