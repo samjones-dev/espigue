@@ -1801,6 +1801,7 @@ pub async fn run_review(
         topicality: topicality_notice,
         seed: seed_notice,
         resumed: None,
+        version: None,
     };
     store_notices(&checkpoint_store, &run_id, &pre_notices).await;
 
@@ -1837,6 +1838,8 @@ struct PreNotices {
     seed: Option<String>,
     /// What a resumed run must say about its restart.
     resumed: Option<String>,
+    /// The checkpoints came from another version of the code.
+    version: Option<String>,
 }
 
 /// Where the notices from before the engine are kept for a resume: beside the
@@ -1918,6 +1921,7 @@ fn review_header(
             degraded,
             notice: notice.to_string(),
             losses: Vec::new(),
+            notes: Vec::new(),
             espigue_version: env!("CARGO_PKG_VERSION").to_string(),
             papers_collected,
             settings: RunSettings {
@@ -2046,7 +2050,11 @@ fn gap_contexts(hits: Vec<FusedHit>) -> (Vec<orchestration::ttd::stages::Retriev
 /// A panel with no full text at all is a degradation and has its own notice.
 fn partial_coverage_note(n_fulltext: usize, n_experts: usize) -> Option<String> {
     (n_fulltext > 0 && n_fulltext < n_experts).then(|| {
-        format!("{n_fulltext} of {n_experts} papers read in full, the rest from their abstracts")
+        format!(
+            "the first search chose {n_experts} papers, and the run had the full text of {n_fulltext} \
+             and only the abstract of {}",
+            n_experts - n_fulltext
+        )
     })
 }
 
@@ -2070,7 +2078,14 @@ fn unsearchable_abstracts_note(n: usize) -> Option<String> {
 /// Note for internal ids left in running prose, or `None` when there are none.
 fn leftover_ids_note(ids: &[String]) -> Option<String> {
     (!ids.is_empty()).then(|| {
-        format!("the prose still holds internal labels with no meaning to a reader: {}", ids.join(", "))
+        match ids {
+            [one] => format!("the label {one} in the text is internal and means nothing to a reader"),
+            [rest @ .., last] => format!(
+                "the labels {} and {last} in the text are internal and mean nothing to a reader",
+                rest.join(", ")
+            ),
+            [] => String::new(),
+        }
     })
 }
 
@@ -2136,6 +2151,7 @@ async fn run_engine_and_finish(
         topicality: topicality_notice,
         seed: seed_notice,
         resumed: resumed_notice,
+        version: version_note,
     } = pre_notices;
 
     match search::text_held_in_store(ctx.lit_pool.as_ref()).await {
@@ -2401,20 +2417,31 @@ async fn run_engine_and_finish(
     };
     let left_out_note =
         passages_left_out_note(n_left_out_total.load(std::sync::atomic::Ordering::Relaxed));
-    let (degraded, notice) = fold_note(degraded, notice, coverage_note);
-    let (degraded, notice) = fold_note(degraded, notice, left_out_note);
-    let (degraded, notice) = fold_note(degraded, notice, abstracts_note);
-    let (degraded, notice) = fold_note(degraded, notice, topicality_notice);
-    let (degraded, notice) = fold_note(degraded, notice, seed_notice);
-    let (degraded, notice) = fold_note(degraded, notice, resumed_notice);
-    let (degraded, notice) = fold_note(degraded, notice, leftover_ids_note(&leftover_ids));
-    let (degraded, notice) = fold_note(degraded, notice, unknown_papers_note(&unknown_papers));
+    let notes: Vec<String> = [
+        coverage_note,
+        left_out_note,
+        abstracts_note,
+        topicality_notice,
+        seed_notice,
+        resumed_notice,
+        leftover_ids_note(&leftover_ids),
+        unknown_papers_note(&unknown_papers),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let (degraded, notice) = notes
+        .iter()
+        .fold((degraded, notice), |(d, n), note| fold_note(d, n, Some(note.clone())));
+    // For whoever debugs the run: the YAML has it, the first screen does not.
+    let (degraded, notice) = fold_note(degraded, notice, version_note);
 
     let (synthesis_yaml, review_markdown) = match &published {
         None => (engine_yaml, String::new()),
         Some((synthesis, references)) => {
             let mut header = review_header(question, opts, &run_id, top_k, papers_collected, degraded, &notice);
             header.run.losses = losses;
+            header.run.notes = notes;
             let yaml = match profile {
                 PromptProfile::V1Delphi => engine_yaml,
                 _ => emit_review(synthesis, &header, references).unwrap_or_else(|e| {
@@ -2645,7 +2672,7 @@ pub async fn resume_review(run_id: &str, ctx: &LitContext) -> anyhow::Result<Rev
     );
 
     let mut pre_notices = stored_notices(&store, run_id).await;
-    pre_notices.resumed = fold_reason(pre_notices.resumed, version_note);
+    pre_notices.version = version_note;
 
     run_engine_and_finish(
         ctx,
@@ -2894,7 +2921,7 @@ mod tests {
         let typo = ONE_CLAIM.replace("'arxiv:p2'", "'arxiv:p'");
         let r = publish(PreNotices::default(), &typo).await;
         assert!(r.notice.contains("match no paper in the store") && r.notice.ends_with(": arxiv:p"));
-        assert!(r.review_markdown.contains(&r.notice), "{}", r.review_markdown);
+        assert!(r.review_markdown.contains("match no paper in the store"), "{}", r.review_markdown);
     }
 
     /// A file added from disk is published by its name, never by its folders.
@@ -3012,7 +3039,16 @@ mod tests {
         assert_eq!(yaml["run"]["losses"][1], "gate down");
         // The third is the test's own: its one chosen paper is an abstract.
         assert_eq!(yaml["run"]["losses"].as_sequence().unwrap().len(), 3);
-        assert!(r.review_markdown.contains("This run reported 3 losses."), "{}", r.review_markdown);
+        assert!(r.review_markdown.contains("**Lost in this run (3):** S2 failed; gate down; "), "{}", r.review_markdown);
+    }
+
+    /// A note for whoever debugs the run stays off the first screen.
+    #[tokio::test]
+    async fn the_code_version_note_is_only_in_the_yaml() {
+        let lost = PreNotices { version: Some("written at v1".into()), ..PreNotices::default() };
+        let r = publish(lost, ONE_CLAIM).await;
+        assert!(r.synthesis_yaml.contains("written at v1"), "{}", r.synthesis_yaml);
+        assert!(!r.review_markdown.contains("written at v1"), "{}", r.review_markdown);
     }
 
     /// Each failed search is its own loss, and nothing a provider wrote gets out.
@@ -3606,7 +3642,7 @@ mod tests {
             assert!(prompt.contains("The finding is here."), "a preview reached the prompt");
         }
         for note in [
-            "1 of 2 papers read in full",
+            "the first search chose 2 papers, and the run had the full text of 1",
             "found by gap searches did not fit in a prompt",
             "9 paper(s) in this store cannot be found by their abstract",
         ] {
@@ -3644,7 +3680,7 @@ mod tests {
     #[test]
     fn partial_coverage_is_reported_as_a_ratio() {
         let note = partial_coverage_note(5, 8).unwrap();
-        assert!(note.starts_with("5 of 8 papers read in full"), "{note}");
+        assert!(note.starts_with("the first search chose 8 papers, and the run had the full text of 5"), "{note}");
         assert_eq!(partial_coverage_note(8, 8), None);
         assert_eq!(partial_coverage_note(0, 8), None);
     }

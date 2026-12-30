@@ -228,6 +228,8 @@ pub struct RunInfo {
     pub notice: String,
     /// Every loss behind `degraded`, one entry each. `notice` names only a few.
     pub losses: Vec<String>,
+    /// What a reader should know that is not a loss, one entry each.
+    pub notes: Vec<String>,
     /// Release of espigue that wrote the review.
     pub espigue_version: String,
     /// Papers found in all of the run's searches. The review cites only some.
@@ -783,6 +785,7 @@ mod tests {
                 degraded: true,
                 notice: "one source failed".into(),
                 losses: vec!["one source failed".into()],
+                notes: vec![],
                 espigue_version: "0.0.0".into(),
                 papers_collected: Some(40),
                 settings: RunSettings {
