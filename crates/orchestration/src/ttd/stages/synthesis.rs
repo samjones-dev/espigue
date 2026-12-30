@@ -1272,9 +1272,6 @@ pub(crate) struct ClaimMark {
     pub id: String,
     /// `<words>`: the words of the named claim that the reply bears on.
     pub words: String,
-    /// `(point id, new wording)` of each `<settles>`; an empty wording drops
-    /// the point.
-    pub settles: Vec<(String, String)>,
 }
 
 /// Parse the `<revision>` block that `V2_REVISION_SCHEMA` asks for.
@@ -1362,7 +1359,6 @@ fn parse_synthesis_block(
     let mut claim_mark = ClaimMark::default();
     let mut claim_marks: Vec<ClaimMark> = vec![];
     let mut in_words = false;
-    let mut in_settles = false;
     // V1: pre-initialised to "divided" (existing mechanism preserved).
     // V2: None initially; set only on explicit child/attribute.
     let mut claim_agreement: Option<String> = None;
@@ -1441,10 +1437,6 @@ fn parse_synthesis_block(
                     }
                     "text" if in_claim => { in_claim_text = true; claim_text.clear(); }
                     "words" if in_claim => { in_words = true; }
-                    "settles" if in_claim => {
-                        in_settles = true;
-                        claim_mark.settles.push((id_attribute(&e), String::new()));
-                    }
                     "agreement_level" if in_claim => { in_claim_agreement = true; }
                     "source" if in_claim => {
                         // Two source dialects exist in the prompt set:
@@ -1553,7 +1545,6 @@ fn parse_synthesis_block(
                             }
                         }
                     }
-                    "settles" if in_claim => claim_mark.settles.push((id_attribute(&e), String::new())),
                     // Self-closing `<gap type="..."/>` — no body text.
                     "gap" if in_gaps => {
                         let mut gt: Option<String> = None;
@@ -1577,10 +1568,6 @@ fn parse_synthesis_block(
                     current_text.push_str(&text);
                 } else if in_words {
                     claim_mark.words.push_str(text.trim());
-                } else if in_settles {
-                    if let Some((_, wording)) = claim_mark.settles.last_mut() {
-                        wording.push_str(text.trim());
-                    }
                 } else if in_gap_text && in_gap {
                     gap_text.push_str(&text);
                 } else if in_claim_text {
@@ -1693,7 +1680,6 @@ fn parse_synthesis_block(
                     }
                     "text" if in_claim => { in_claim_text = false; }
                     "words" => { in_words = false; }
-                    "settles" => { in_settles = false; }
                     "agreement_level" if in_claim => { in_claim_agreement = false; }
                     "ref" if in_claim => {
                         let r = claim_ref_text.trim().to_string();
@@ -1790,15 +1776,6 @@ fn parse_synthesis_block(
     }
 
     (artifact, claim_marks)
-}
-
-/// The `id` attribute of a tag, trimmed; empty when absent.
-fn id_attribute(tag: &quick_xml::events::BytesStart<'_>) -> String {
-    tag.attributes()
-        .flatten()
-        .find(|a| a.key.as_ref() == b"id")
-        .map(|a| String::from_utf8_lossy(&a.value).trim().to_string())
-        .unwrap_or_default()
 }
 
 /// Extract the first occurrence of `<tag>...</tag>` from noisy LLM output.
