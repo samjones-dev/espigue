@@ -193,6 +193,10 @@ pub struct TtdConfig {
     /// `EngineResult.degradations`. Clones share one buffer, so the per-stage
     /// config clones in the engine builders all report into the same sink.
     pub degradation_sink: DegradationSink,
+
+    /// The stored papers that the merger's drafts cite. The engine names those
+    /// that the finished synthesis does not cite. Clones share one set.
+    pub draft_papers: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
 }
 
 impl Default for TtdConfig {
@@ -219,6 +223,7 @@ impl Default for TtdConfig {
             resolve_without_retrieval: false, // Phase P opt-in only — default byte-stable
             question: String::new(), // empty → placeholder fallbacks, byte-stable
             degradation_sink: DegradationSink::new(), // C3: fresh empty sink per config
+            draft_papers: Default::default(),
         }
     }
 }

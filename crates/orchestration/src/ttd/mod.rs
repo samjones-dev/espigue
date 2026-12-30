@@ -45,6 +45,7 @@ pub mod engine;
 mod evidence;
 pub mod fitness;
 pub mod guards;
+mod merge;
 mod mod_types;
 pub mod plan;
 pub mod post_process;

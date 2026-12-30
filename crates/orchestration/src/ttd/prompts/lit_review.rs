@@ -208,6 +208,9 @@ Output ONLY the XML block below. No preamble, no commentary, no markdown code fe
 
 ```xml
 <synthesis>
+  <left_out>
+    <paper id="arxiv:2310.01234">why no claim needs this paper, in a few words</paper>
+  </left_out>
   <narrative>Flowing review prose, {target_length} words. Established findings stated plainly; contested ones presented with both sides. Inline [Cx] citations where claims appear.</narrative>
   <claims>
     <claim id="C1">
@@ -236,6 +239,10 @@ Output ONLY the XML block below. No preamble, no commentary, no markdown code fe
 ```
 
 CRITICAL CONSTRAINTS:
+- Account for EVERY paper on the '## Sources' list: a claim cites it, or it stands in \
+`<left_out>` with the reason. Go through the list one by one before you write the claims. A \
+finding that no other claim states needs a claim of its own, also when only one paper shows it. \
+Leave a paper out only if nothing that the candidates take from it bears on the question.
 - Every claim MUST have at least one `<source id="..."/>` and preserve its `<node_refs>` \
 (a claim whose quotes all come from `retrieved (no graph node)` sources omits `<node_refs>`).
 - Give a paper in `<sources>` a `<quote>` where a passage of it shows what the claim uses it for, \
@@ -938,6 +945,130 @@ pub fn render_synthesis_gap_resolve_full_v2(
     render_synthesis_gap_resolve_patch_v2(synthesis_xml, gap_description, retrieved_papers, target_length)
 }
 
+/// The claims with their ids and all that they hold, for a reply that names them.
+/// With `checked_only`, a quote that did not pass the check is left out.
+fn render_claims_by_id(
+    synthesis: &SynthesisArtifact,
+    tier_map: &std::collections::BTreeMap<String, search::CredibilityTier>,
+    checked_only: bool,
+    id: impl Fn(usize) -> String,
+) -> String {
+    synthesis
+        .claims
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let support = c.support_level.as_deref().unwrap_or("unknown");
+            // The papers stand on their own line: shown beside the text, the
+            // model copied the list into its new wording.
+            let mut block = format!("{id}: ({support}) {text}", id = id(i), text = c.text);
+            if !c.sources.is_empty() {
+                let papers = render_sources_with_tier(&c.sources, tier_map);
+                block.push_str(&format!("\n  cited papers: {papers}"));
+            }
+            for (name, value) in [
+                ("evidence_grade", &c.evidence_grade),
+                ("method", &c.method),
+                ("year", &c.year),
+                ("lineage", &c.lineage),
+            ] {
+                if let Some(value) = value {
+                    block.push_str(&format!("\n  {name}: {value}"));
+                }
+            }
+            for q in c.quotes.iter().filter(|q| !checked_only || q.is_verified()) {
+                block.push_str(&format!("\n  quote from {}: \"{}\"", q.source, q.text));
+            }
+            for counter in &c.counterarguments {
+                block.push_str(&format!("\n  counterargument: {counter}"));
+            }
+            block
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Render the v2 merge prompt (#32) as a (system, user) pair: which draft claims
+/// say the same. `fold_merge` in `merge.rs` applies the reply. The quotes of the
+/// drafts must be checked before.
+///
+/// The reply has no narrative: Stage 3 writes its own and reads none before it.
+pub fn render_claim_merge_v2(
+    drafts: &[SynthesisArtifact],
+    question: &str,
+    sources: &str,
+    tier_map: &std::collections::BTreeMap<String, search::CredibilityTier>,
+) -> (String, String) {
+    let system = format!(
+        r#"You are merging {n} drafts of one literature review. Each draft lists claims with their \
+evidence. Different drafts often state the same thing, and sometimes they disagree.
+
+You do not write the claims again. You say which claims belong together, and code builds the \
+merged claims with all their papers and quotes. A claim that you do not name stays as it is.
+
+## What to do
+
+1. **Group claims that make the same statement.** Two claims make the same statement when a reader \
+could swap one for the other without learning anything new. The same topic is not enough. A claim \
+about one paper and a claim about the field are not the same. Claims with different numbers, \
+conditions or strength are not the same. When in doubt, leave them apart: a wrong group puts quotes \
+under a text that they do not show.
+2. **Name conflicts.** Two claims are in conflict when both cannot be true as written. Both stay.
+3. **Drop a claim** only when it has no bearing on the research question, or is empty of content. \
+Give the reason. A claim that another one repeats is grouped, not dropped.
+
+{vocab}
+
+{schema}
+"#,
+        n = drafts.len(),
+        vocab = render_vocabulary_block(),
+        schema = V2_CLAIM_MERGE_SCHEMA,
+    );
+    let claims: String = drafts
+        .iter()
+        .enumerate()
+        .map(|(d, draft)| {
+            let list = render_claims_by_id(draft, tier_map, true, |c| crate::ttd::merge::draft_claim_id(d, c));
+            format!("### Draft {}\n\n{list}\n\n", d + 1)
+        })
+        .collect();
+    let user = format!(
+        "## Research question\n\n{question}\n\n## Papers that the drafts cite\n\n{sources}\n\
+         ## Claims of the drafts\n\n{claims}Return the `<merge>` block."
+    );
+    (system, user)
+}
+
+/// The reply format of the claim merge. `merge.rs` reads it.
+pub const V2_CLAIM_MERGE_SCHEMA: &str = r#"## Required output structure
+
+Output the XML block below and nothing else: no preamble, no commentary, no markdown code fences.
+
+```xml
+<merge>
+  <claim from="D1.3 D2.1 D4.6"><support_level>converging</support_level></claim>
+  <claim from="D3.2 D5.4"><text>One statement, in one sentence, that all of them make</text><support_level>single-source</support_level></claim>
+  <conflict between="D1.7 D4.2">what they disagree on</conflict>
+  <drop id="D2.8">why it has no bearing on the question</drop>
+  <areas_of_agreement><area>convergent findings across independent lines of work</area></areas_of_agreement>
+  <areas_of_disagreement><area>active disputes with named opposing positions</area></areas_of_disagreement>
+  <uncertainties><uncertainty>open questions the field has not resolved</uncertainty></uncertainties>
+  <gaps><gap type="epistemic">what the field cannot currently know, and why</gap></gaps>
+</merge>
+```
+
+CRITICAL CONSTRAINTS:
+- Copy the claim ids exactly. Each claim stands in one group at most.
+- The first id of a group gives the text: put the claim with the clearest and most exact wording first.
+- Give a `<text>` only when no member says it well. It makes one statement that EVERY member shows, \
+and it holds no number that is in none of them.
+- Do not list a claim that stands alone, unless you give it a better `<text>` or `<support_level>`.
+- support_level must fit all the papers of the group together. It MUST be exactly one of: \
+established, converging, contested, emerging, single-source.
+- gap type MUST be exactly one of: epistemic, empirical, methodological, theoretical.
+- Go through the drafts one by one, so that no pair is missed."#;
+
 /// Render v2 Stage-2 synthesis merger prompt.
 ///
 /// Merge preserves v2 fields (support_level, lineage, etc.) and the UNION of
@@ -1208,39 +1339,7 @@ pub fn render_revision_v2(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let original_claims: String = synthesis
-        .claims
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let support = c.support_level.as_deref().unwrap_or("unknown");
-            // The papers stand on their own line: shown beside the text, the
-            // model copied the list into its new wording.
-            let mut block = format!("C{n}: ({support}) {text}", n = i + 1, text = c.text);
-            if !c.sources.is_empty() {
-                let papers = render_sources_with_tier(&c.sources, &tier_map);
-                block.push_str(&format!("\n  cited papers: {papers}"));
-            }
-            for (name, value) in [
-                ("evidence_grade", &c.evidence_grade),
-                ("method", &c.method),
-                ("year", &c.year),
-                ("lineage", &c.lineage),
-            ] {
-                if let Some(value) = value {
-                    block.push_str(&format!("\n  {name}: {value}"));
-                }
-            }
-            for q in c.quotes.iter().filter(|q| q.is_verified()) {
-                block.push_str(&format!("\n  quote from {}: \"{}\"", q.source, q.text));
-            }
-            for counter in &c.counterarguments {
-                block.push_str(&format!("\n  counterargument: {counter}"));
-            }
-            block
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let original_claims = render_claims_by_id(synthesis, &tier_map, true, |i| format!("C{}", i + 1));
 
     // Prong 1 (Fix B): source-vocabulary prohibition.
     // "Candidate N" labels are the engine's internal presentation labels for
@@ -2286,6 +2385,30 @@ mod tests {
         assert!(!result.gaps[0].description.is_empty(), "gap description must be non-empty");
     }
 
+    /// The merge prompt names every draft claim once, with its checked quotes only.
+    #[test]
+    fn claim_merge_prompt_lists_each_draft_claim_with_its_evidence() {
+        let mut draft = crate::ttd::stages::synthesis::parse_synthesis_xml(
+            r#"<synthesis><narrative>Unread prose</narrative><claims><claim id="C1"><text>Thaw is fast.</text><sources><source id="arxiv:1"/></sources>
+                <quotes><quote source="arxiv:1">thaw was fast</quote><quote source="arxiv:1">made up</quote></quotes></claim>
+                <claim id="C2"><text>Moss dries.</text></claim></claims></synthesis>"#,
+            "m", "v", crate::ttd::term_sheet::PromptProfile::V2LitReview,
+        )
+        .unwrap();
+        draft.claims[0].quotes[0].status = Some("verified".into());
+        draft.claims[0].quotes[1].status = Some("absent".into());
+        let (system, user) =
+            render_claim_merge_v2(&[draft.clone(), draft], "Does it thaw?", "- arxiv:1: T\n", &Default::default());
+        for id in ["D1.1", "D1.2", "D2.1", "D2.2"] {
+            assert_eq!(user.matches(&format!("{id}: (unknown) ")).count(), 1, "{id}: {user}");
+        }
+        assert!(user.contains("Does it thaw?") && user.contains("- arxiv:1: T\n"));
+        assert_eq!(user.matches("quote from arxiv:1: \"thaw was fast\"").count(), 2);
+        assert!(!user.contains("made up") && !user.contains("Unread prose"), "{user}");
+        assert!(system.contains("without learning anything new") && system.contains("When in doubt, leave them apart"));
+        assert!(!system.contains("<narrative>") && !system.contains("<quote"));
+    }
+
     // Test: every v2 generation/refinement prompt contains the five guard names
     // and zero occurrences of "expert_response", "Delphi", consensus vocab,
     // and "agreement_level".
@@ -2556,6 +2679,9 @@ mod tests {
             render_synthesis_merger_v2(&[&synthesis], "q", "400", "", &std::collections::BTreeMap::new());
         assert!(prompt.contains("EACH paper that the claim cites"));
         assert!(!prompt.contains("ONE verbatim quote"), "one quote for a whole claim is the old rule");
+        // Which papers it leaves out is decided before the claims are written.
+        assert!(prompt.contains("Account for EVERY paper on the '## Sources' list"));
+        assert!(prompt.find("why no claim needs this paper").unwrap() < prompt.find("<text>One atomic claim").unwrap());
         // A quote that shows nothing of the claim hides that the paper is unchecked.
         assert!(prompt.contains("cite the paper \\\nwithout a quote"), "a quote must not fill a slot");
         assert!(prompt.contains("and none where no passage does"), "nor in the schema");

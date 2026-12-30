@@ -844,110 +844,80 @@ fn render_graph_evidence(
     out
 }
 
-/// The merger's evidence: every verified graph quote, and every quote of the
-/// drafts with the stored text round it, grouped by paper.
-///
-/// The drafts quote what gap searches found, also in graph papers, so a quote of
-/// theirs is often no node quote. The merger can only use what it sees here.
-/// Papers without a verified node are marked `retrieved (no graph node)`.
-///
-/// `texts` holds the stored text of each quoted paper. A paper without one keeps
-/// its quotes and gets no context. Draft quotes are model-authored: the
-/// post-process check decides on each merged quote. Made-up ids stay out.
-pub(crate) fn build_merger_evidence(
-    candidates: &[SynthesisArtifact],
-    graph: Option<&ArgumentationGraph>,
-    texts: &std::collections::BTreeMap<String, String>,
-    tier_map: &std::collections::BTreeMap<String, search::CredibilityTier>,
-) -> String {
-    use crate::ttd::stages::graph::collapse_whitespace;
-    use std::collections::BTreeMap;
+impl SynthesisMerger {
+    /// The v2 merge (#32): the model groups the draft claims, code joins them.
+    ///
+    /// A reply that cannot be read costs the grouping, never a claim: all draft
+    /// claims are then kept, and the loss is reported.
+    async fn merge_claims(
+        &self,
+        candidates: &[SynthesisArtifact],
+        executor: &Arc<dyn AgentExecutor>,
+        config: &TtdConfig,
+    ) -> Result<SynthesisArtifact, TtdError> {
+        use crate::ttd::merge::{fold_merge, parse_merge_reply, MergeReply};
+        use crate::ttd::post_process::{normalise_source_ids, verify_synthesis_quotes};
+        use crate::ttd::prompts::lit_review::{render_claim_merge_v2, render_source_list};
 
-    let panel_ids = tier_map.keys().cloned().collect();
-    let mut by_source: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for quote in candidates.iter().flat_map(|c| &c.claims).flat_map(|c| &c.quotes) {
-        let (src, text) = (quote.source.trim(), collapse_whitespace(&quote.text));
-        if text.is_empty() || !crate::ttd::term_sheet::is_valid_source_id(src, &panel_ids) {
-            continue;
+        let mut drafts: Vec<SynthesisArtifact> =
+            candidates.iter().map(|c| normalise_source_ids(c.clone(), &self.panel)).collect();
+        let papers = self.cited_papers(&drafts).await;
+        let stored: Vec<_> = papers.values().flatten().cloned().collect();
+        if let Ok(mut cited) = config.draft_papers.lock() {
+            cited.extend(stored.iter().map(|p| p.expert_id.as_str().to_string()));
         }
-        let quotes = by_source.entry(src).or_default();
-        if !quotes.contains(&text) {
-            quotes.push(text);
+        // Checked before the merge, so that a made-up quote backs no group.
+        for draft in &mut drafts {
+            *draft = verify_synthesis_quotes(std::mem::replace(draft, empty_synthesis(self)), &stored, None).await;
         }
-    }
 
-    // What the drafts add under a paper, below its node quotes.
-    let from_drafts = |src: &str, node_quotes: &[String]| {
-        let Some(quotes) = by_source.get(src) else {
-            return String::new();
+        let question = match config.question.trim() {
+            "" => "Merge the drafts",
+            question => question,
         };
-        let mut out = String::new();
-        for q in quotes.iter().filter(|q| !node_quotes.iter().any(|n| n.contains(*q))) {
-            out.push_str(&format!("- retrieved quote: \"{q}\"\n"));
-        }
-        out + &texts.get(src).map(|text| context_round(text, quotes)).unwrap_or_default()
-    };
+        let (system, user) =
+            render_claim_merge_v2(&drafts, question, &render_source_list(&papers), &self.tier_map);
+        let agent_id = base::identity::AgentId::new(self.agent_id.as_str());
+        let output = executor
+            .execute_with_system(&agent_id, &system, &user, &self.model, "synthesis_merger")
+            .await
+            .map_err(TtdError::Executor)?;
 
-    let mut out = String::new();
-    let mut in_graph = std::collections::BTreeSet::new();
-    if let Some(graph) = graph {
-        out = render_graph_evidence(graph, tier_map, |src, nodes| {
-            in_graph.insert(src.to_string());
-            let quotes: Vec<String> =
-                nodes.iter().filter_map(|n| n.quote.as_deref()).map(collapse_whitespace).collect();
-            from_drafts(src, &quotes)
-        });
+        let lost = |what: &str| {
+            config.degradation_sink.push(format!("stage synthesis merge: {what}"), "");
+        };
+        let reply = match parse_merge_reply(&output) {
+            Some((reply, true)) => reply,
+            Some((reply, false)) => {
+                lost("the reply was cut off, claims after the cut are not merged");
+                reply
+            }
+            None => {
+                lost("the reply could not be read, all draft claims kept without merging");
+                MergeReply::default()
+            }
+        };
+        let (merged, n) = fold_merge(&drafts, reply, empty_synthesis(self));
+        tracing::info!(
+            target: "ttd_perf",
+            n_drafts = drafts.len(),
+            n_draft_claims = n.draft_claims,
+            n_merged_claims = merged.claims.len(),
+            n_grouped = n.grouped,
+            n_kept_alone = n.kept_alone,
+            n_dropped = n.dropped,
+            n_reworded = n.reworded,
+            n_conflicts = n.conflicts,
+            n_refused = n.refused,
+            prompt_chars = system.len() + user.len(),
+            "ttd_perf: draft claims merged"
+        );
+        Ok(merged)
     }
-    for src in by_source.keys().filter(|src| !in_graph.contains(**src)) {
-        out.push_str(&format!("### {src} — retrieved (no graph node)\n{}", from_drafts(src, &[])));
-    }
-    out
 }
 
-/// The stored text round each quote, by section, with overlapping parts joined.
-/// `quotes` have single spaces. One that is not in the text is passed over.
-fn context_round(text: &str, quotes: &[String]) -> String {
-    /// Text on each side of a quote: enough for the method or the result that
-    /// the quote is about.
-    const CONTEXT_CHARS: usize = 1000;
-
-    let mut sections = crate::ttd::plan::split_sections(text);
-    if sections.is_empty() {
-        sections.push(("text".into(), text.into()));
-    }
-    let mut left: Vec<&String> = quotes.iter().collect();
-    let mut out = String::new();
-    for (heading, body) in sections {
-        let body = crate::ttd::stages::graph::collapse_whitespace(&body);
-        let mut parts: Vec<(usize, usize)> = Vec::new();
-        left.retain(|q| {
-            let Some(at) = body.find(q.as_str()) else {
-                return true;
-            };
-            let (before, after) = (&body[..at], &body[at + q.len()..]);
-            // Cut at a space, so that no half word can be copied.
-            let start = before.char_indices().rev().nth(CONTEXT_CHARS).map_or(0, |(i, _)| {
-                before[i..].find(' ').map_or(at, |space| i + space + 1)
-            });
-            let end = after.char_indices().nth(CONTEXT_CHARS).map_or(after.len(), |(i, _)| {
-                after[..i].rfind(' ').unwrap_or(0)
-            });
-            parts.push((start, at + q.len() + end));
-            false
-        });
-        parts.sort_unstable();
-        let mut joined: Vec<(usize, usize)> = Vec::new();
-        for (start, end) in parts {
-            match joined.last_mut() {
-                Some(last) if start <= last.1 => last.1 = last.1.max(end),
-                _ => joined.push((start, end)),
-            }
-        }
-        for (start, end) in joined {
-            out.push_str(&format!("\n  context section \"{heading}\":\n  {}\n", &body[start..end]));
-        }
-    }
-    out
+fn empty_synthesis(merger: &SynthesisMerger) -> SynthesisArtifact {
+    SynthesisArtifact::new("", "", "", merger.model.as_str(), merger.prompt_version.as_str())
 }
 
 #[async_trait]
@@ -965,135 +935,16 @@ impl Merger<SynthesisArtifact> for SynthesisMerger {
             return Err(TtdError::NoCandidates);
         }
 
-        // B2: fork prompt on profile — v2 uses lit_review::render_synthesis_merger_v2.
-        // Decision 0: v3 = v2 (Stage-2 merger; the 500-800 target is the synthesis
-        // narrative length, NOT the Stage-3 constraint — untouched by Phase 0).
-        // v2/v3 renders as a (system, user) pair: stable instructions ride the
-        // system channel where chat APIs weight them highest; executors without
-        // a system channel concatenate via the trait default.
-        let (system, prompt) = match self.profile {
-            PromptProfile::V2LitReview | PromptProfile::V3LitReviewLong => {
-                let candidate_refs: Vec<&SynthesisArtifact> = candidates.iter().collect();
-                // The merger can only cite well what it can read: all verified
-                // graph quotes, and each draft quote with the text round it.
-                let papers = self.cited_papers(candidates).await;
-                let texts = papers
-                    .iter()
-                    .filter_map(|(id, p)| Some((id.clone(), p.as_ref()?.prose.clone())))
-                    .collect();
-                let node_evidence =
-                    build_merger_evidence(candidates, self.graph.as_ref(), &texts, &self.tier_map);
-                // Diagnostic: how much verified-quote evidence reached the merger,
-                // and how many draft node_refs survived (now informational only —
-                // the merger no longer depends on them).
-                {
-                    let cited_node_refs: usize = candidates
-                        .iter()
-                        .flat_map(|c| c.claims.iter())
-                        .map(|cl| cl.node_refs.len())
-                        .sum();
-                    let (graph_nodes, verified_quote_nodes) = match self.graph.as_ref() {
-                        Some(g) => (
-                            g.nodes.len(),
-                            g.nodes
-                                .iter()
-                                .filter(|n| {
-                                    n.verification_status.as_deref() == Some("verified")
-                                        && n.quote.as_deref().map_or(false, |q| !q.trim().is_empty())
-                                })
-                                .count(),
-                        ),
-                        None => (0, 0),
-                    };
-                    tracing::info!(
-                        target: "ttd_perf",
-                        n_candidates = candidates.len(),
-                        graph_nodes,
-                        verified_quote_nodes,
-                        node_evidence_chars = node_evidence.len(),
-                        draft_cited_node_refs = cited_node_refs,
-                        "ttd_perf: F14 merger graph-evidence (option B — full graph to Opus)"
-                    );
-                    // Source-breadth at merger entry (bench 2026-07: run 3 merged
-                    // down to 6 distinct sources / 0 multi-source claims). These
-                    // counters say whether breadth was already gone in the drafts
-                    // or was lost in the merge — compare against the same counts
-                    // on the merged output.
-                    let distinct_sources = |c: &SynthesisArtifact| -> usize {
-                        c.claims
-                            .iter()
-                            .flat_map(|cl| cl.sources.iter())
-                            .collect::<std::collections::HashSet<_>>()
-                            .len()
-                    };
-                    let multi_source_claims = |c: &SynthesisArtifact| -> usize {
-                        c.claims.iter().filter(|cl| cl.sources.len() >= 2).count()
-                    };
-                    let per_candidate_distinct: Vec<usize> =
-                        candidates.iter().map(distinct_sources).collect();
-                    let per_candidate_multi: Vec<usize> =
-                        candidates.iter().map(multi_source_claims).collect();
-                    let union_distinct = candidates
-                        .iter()
-                        .flat_map(|c| c.claims.iter())
-                        .flat_map(|cl| cl.sources.iter())
-                        .collect::<std::collections::HashSet<_>>()
-                        .len();
-                    let graph_quote_sources = match self.graph.as_ref() {
-                        Some(g) => g
-                            .nodes
-                            .iter()
-                            .filter(|n| {
-                                n.verification_status.as_deref() == Some("verified")
-                                    && n.quote.as_deref().map_or(false, |q| !q.trim().is_empty())
-                            })
-                            .map(|n| n.expert_id.as_str())
-                            .collect::<std::collections::HashSet<_>>()
-                            .len(),
-                        None => 0,
-                    };
-                    tracing::info!(
-                        target: "ttd_perf",
-                        per_candidate_distinct_sources = ?per_candidate_distinct,
-                        per_candidate_multi_source_claims = ?per_candidate_multi,
-                        union_distinct_sources = union_distinct,
-                        graph_quote_sources,
-                        retrieved_evidence_sources =
-                            node_evidence.matches("— retrieved (no graph node)").count(),
-                        draft_quotes_no_node = node_evidence.matches("- retrieved quote: ").count(),
-                        "ttd_perf: merger-entry source breadth"
-                    );
-                }
-                let (system, user) = crate::ttd::prompts::lit_review::render_synthesis_merger_v2_split(
-                    &candidate_refs,
-                    if config.question.trim().is_empty() {
-                        "Merge synthesis candidates"
-                    } else {
-                        config.question.trim()
-                    },
-                    "500-800",
-                    &crate::ttd::prompts::lit_review::render_source_list(&papers),
-                    &node_evidence,
-                    &self.tier_map,
-                );
-                (Some(system), user)
-            }
-            PromptProfile::V1Delphi => {
-                (None, render_synthesis_merger(&SynthesisMergerInput { candidates }))
-            }
-        };
-        let agent_id = AgentId::new(self.agent_id.as_str());
-
-        let output = match system {
-            Some(sys) => {
-                executor
-                    .execute_with_system(&agent_id, &sys, &prompt, &self.model, "synthesis_merger")
-                    .await
-            }
-            None => executor.execute(&agent_id, &prompt, &self.model, "synthesis_merger").await,
+        // Decision 0: v3 = v2.
+        if self.profile != PromptProfile::V1Delphi {
+            return self.merge_claims(candidates, executor, config).await;
         }
-        .map_err(TtdError::Executor)?;
-
+        let prompt = render_synthesis_merger(&SynthesisMergerInput { candidates });
+        let agent_id = AgentId::new(self.agent_id.as_str());
+        let output = executor
+            .execute(&agent_id, &prompt, &self.model, "synthesis_merger")
+            .await
+            .map_err(TtdError::Executor)?;
         parse_synthesis_reply(&output, &self.model, &self.prompt_version, self.profile)
             .map(|reply| keep_and_report(reply, "merge", config))
     }
@@ -2854,61 +2705,34 @@ mod tests {
             }
         }
 
-        fn build(cands: &[SynthesisArtifact], graph: Option<&ArgumentationGraph>, texts: &[(&str, &str)]) -> String {
-            let texts = texts.iter().map(|(id, t)| (id.to_string(), t.to_string())).collect();
-            super::super::build_merger_evidence(cands, graph, &texts, &Default::default())
+        /// Replies in turn; the last reply repeats. Keeps the last prompt.
+        struct Seen(&'static str, std::sync::Mutex<String>);
+        #[async_trait]
+        impl AgentExecutor for Seen {
+            async fn execute(&self, _a: &base::identity::AgentId, prompt: &str, _m: &str, _t: &str) -> base::AlzinaResult<String> {
+                *self.1.lock().unwrap() = prompt.to_string();
+                Ok(self.0.into())
+            }
         }
 
-        /// Every draft quote is shown once with the text round it, whether the
-        /// paper is in the graph or not. A node quote is not listed twice.
-        #[test]
-        fn each_draft_quote_comes_with_the_text_round_it() {
-            let mut graph = ArgumentationGraph::new("s", "r", "q", "m", "v");
-            graph.nodes.push(GraphNode {
-                id: "arxiv:1_n1".into(),
-                claim: "a claim".into(),
-                expert_id: "arxiv:1".into(),
-                quote: Some("Thaw is fast here.".into()),
-                verification_status: Some("verified".into()),
-            });
-            let cands = [
-                artifact_with_quotes(vec![("arxiv:1", "Thaw is fast"), ("arxiv:1", "Lakes  drain late."), ("arxiv:2", "Moss dries.")]),
-                artifact_with_quotes(vec![("arxiv:1", "Lakes drain late."), ("arxiv:3", "Not stored.")]),
-            ];
-            let far = "Filler words. ".repeat(300);
-            let one = format!("## Start\n\nTold first. {far}\n## Results\n\n{far}Before it.\nThaw is fast here. After it. Lakes drain\nlate. {far}The end.");
-            let out = build(&cands, Some(&graph), &[("arxiv:1", &one), ("arxiv:2", "All else. Moss dries. And more.")]);
-
-            let (first, rest) = out.split_once("### arxiv:2 — retrieved (no graph node)\n").unwrap();
-            assert!(first.contains("### arxiv:1\n- node `arxiv:1_n1`"), "{first}");
-            assert_eq!(first.matches("- retrieved quote: ").count(), 1, "one is a node quote, one a repeat: {first}");
-            assert!(first.contains("- retrieved quote: \"Lakes drain late.\"\n"));
-            assert_eq!(first.matches("context section \"Results\"").count(), 1, "the two parts are joined: {first}");
-            assert!(first.contains("Before it. Thaw is fast here. After it. Lakes drain late. Filler"), "{first}");
-            assert!(!first.contains("Told first") && !first.contains("The end"), "only the text near a quote: {first}");
-            assert!(first.contains("\n  words. Filler") || first.contains("\n  Filler"), "cut at a space: {first}");
-
-            assert!(rest.contains("- retrieved quote: \"Moss dries.\"\n"));
-            assert!(rest.contains("All else. Moss dries. And more."), "{rest}");
-            assert!(rest.contains("### arxiv:3 — retrieved (no graph node)\n- retrieved quote: \"Not stored.\"\n"));
-        }
-
-        /// The window counts characters, not bytes, and never ends in a word.
-        #[test]
-        fn context_is_cut_between_words() {
-            let side = "déjà ".repeat(400);
-            let text = format!("## R\n{side}QUOTE, {side}");
-            let out = super::super::context_round(&text, &["QUOTE".to_string()]);
-            let body = out.trim().lines().last().unwrap().trim();
-            assert!(body.split(' ').all(|w| w == "déjà" || w == "QUOTE,"), "{body}");
-            assert!((1900..=2010).contains(&body.chars().count()), "{}", body.chars().count());
-        }
-
-        /// Fabricated ids (run 4: `C14_synthesis_reference`) never become evidence.
-        #[test]
-        fn junk_ids_and_empty_quotes_stay_out() {
-            let cand = artifact_with_quotes(vec![("C14_synthesis_reference", "fabricated id quote"), ("arxiv:1", " ")]);
-            assert_eq!(build(&[cand], None, &[]), "");
+        /// A reply that cannot be read, or is cut off, costs no claim. The run says so.
+        #[tokio::test]
+        async fn a_bad_merge_reply_loses_no_claim() {
+            let drafts = [1, 2].map(|_| parse_synthesis_xml(OLD_SYNTHESIS, "m", "v", PromptProfile::V2LitReview).unwrap());
+            for (reply, claims, loss) in [
+                (NEW_SYNTHESIS, 2, Some("could not be read")),
+                (r#"<merge><claim from="D1.1 D2.1"/>"#, 1, Some("was cut off")),
+                (r#"<merge><claim from="D1.1 D2.1"/></merge>"#, 1, None),
+            ] {
+                let exec: Arc<dyn AgentExecutor> = Arc::new(Seen(reply, Default::default()));
+                let config = make_config();
+                let merger = SynthesisMerger::new("a", "m", "v").with_profile(PromptProfile::V3LitReviewLong);
+                let merged = merger.merge(&drafts, &exec, &config).await.unwrap();
+                assert_eq!(merged.claims.len(), claims, "{reply}");
+                let losses = config.degradation_sink.drain();
+                assert_eq!(losses.len(), usize::from(loss.is_some()), "{losses:?}");
+                assert!(loss.is_none_or(|loss| losses[0].contains(loss)), "{losses:?}");
+            }
         }
 
         /// The merger reads papers outside the panel through the refresher. When
@@ -2929,32 +2753,30 @@ mod tests {
                     if self.0 { Ok(vec![paper]) } else { Err("locked".into()) }
                 }
             }
-            struct Seen(std::sync::Mutex<String>);
-            #[async_trait]
-            impl AgentExecutor for Seen {
-                async fn execute(&self, _a: &base::identity::AgentId, prompt: &str, _m: &str, _t: &str) -> base::AlzinaResult<String> {
-                    *self.0.lock().unwrap() = prompt.to_string();
-                    Ok(NEW_SYNTHESIS.into())
-                }
-            }
             for works in [true, false] {
                 let store = Arc::new(Store(works, Default::default()));
-                let seen = Arc::new(Seen(Default::default()));
+                let seen = Arc::new(Seen("<merge></merge>", Default::default()));
                 let exec: Arc<dyn AgentExecutor> = seen.clone();
                 let mut cand = artifact_with_quotes(vec![("arxiv:2", "Moss dries."), ("arxiv:2105.14103", "thaw accelerates")]);
                 cand.claims[0].sources = ["arxiv:4", "Candidate1"].map(String::from).to_vec();
-                SynthesisMerger::new("a", "m", "v")
+                let config = make_config();
+                let n_quotes = |s: &SynthesisArtifact| s.claims.iter().map(|c| c.quotes.len()).sum::<usize>();
+                let merged = SynthesisMerger::new("a", "m", "v")
                     .with_profile(PromptProfile::V2LitReview)
                     .with_panel(&[make_expert_response()])
                     .with_refresher(Some(store.clone()))
-                    .merge(&[cand], &exec, &make_config())
+                    .merge(std::slice::from_ref(&cand), &exec, &config)
                     .await
                     .unwrap();
                 assert_eq!(*store.1.lock().unwrap(), ["arxiv:2", "arxiv:4"], "the panel paper is at hand");
-                let prompt = seen.0.lock().unwrap().clone();
-                assert!(prompt.contains("- retrieved quote: \"Moss dries.\""));
-                assert_eq!(prompt.contains("All else. Moss dries. And more."), works);
-                assert!(prompt.contains("Permafrost thaw accelerates under warming."), "panel text");
+                // Only a paper that the store has counts as read.
+                let read: Vec<String> = config.draft_papers.lock().unwrap().iter().cloned().collect();
+                let expected: &[&str] = if works { &["arxiv:2", "arxiv:2105.14103"] } else { &["arxiv:2105.14103"] };
+                assert_eq!(read, expected);
+                assert_eq!(n_quotes(&merged), n_quotes(&cand), "an unchecked quote is not lost");
+                let prompt = seen.1.lock().unwrap().clone();
+                // Only a quote that was found in the stored text is shown.
+                assert_eq!(prompt.contains("quote from arxiv:2: \"Moss dries.\""), works, "{prompt}");
                 // The list names every cited paper, also one that could not be read.
                 assert!(prompt.contains("- arxiv:2105.14103: Permafrost Thaw Study (2021) — "), "{prompt}");
                 let title = if works { "Moss Study (2020) — Ann Lee et al." } else { "title unknown" };

@@ -3831,7 +3831,9 @@ mod tests {
                     "<graph><node id=\"C1\" type=\"claim\"><text>A claim</text>\
                      <quote>The finding is here.</quote></node></graph>"
                 }
-                "synthesis_draft" | "synthesis_merger" => {
+                // Five drafts with one claim each, all the same.
+                "synthesis_merger" => "<merge><claim from=\"D1.1 D2.1 D3.1 D4.1 D5.1\"/></merge>".into(),
+                "synthesis_draft" => {
                     "<synthesis><claims><claim id=\"C1\"><text>A claim</text>\
                      <agreement_level>consensus</agreement_level>\
                      <sources><source id=\"arxiv:2501.00000\"/><source id=\"arxiv:2501.00001\"/></sources>\
@@ -4175,6 +4177,8 @@ mod tests {
                         "<graph><node id=\"n1\"><text>Permafrost thaw releases methane under warming.</text><quote>{QUOTE}</quote></node></graph>"
                     ),
                     "gap_identify" | "synthesis_gap_identify" => "<gaps></gaps>".into(),
+                    // Five drafts with one claim each, all the same.
+                    "synthesis_merger" => "<merge><claim from=\"D1.1 D2.1 D3.1 D4.1 D5.1\"/></merge>".into(),
                     t if t.starts_with("synthesis") => "<synthesis><narrative>N [C1].</narrative><claims>\
                         <claim id=\"C1\"><text>Permafrost thaw releases methane under warming.</text>\
                         <sources><source id=\"local:thaw.md\"/></sources>\

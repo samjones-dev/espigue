@@ -299,7 +299,7 @@ pub async fn post_process_synthesis_with_graph(
 /// that resolve to the same base expert collapse to one. Splitting on a literal
 /// `_c` substring (the previous implementation) corrupted IDs like
 /// `pmc_case_study_c001` and missed `:`/`new_` variants — see CR-04.
-fn normalise_source_ids(mut synthesis: SynthesisArtifact, panel: &[ExpertResponse]) -> SynthesisArtifact {
+pub(crate) fn normalise_source_ids(mut synthesis: SynthesisArtifact, panel: &[ExpertResponse]) -> SynthesisArtifact {
     // Build the valid-expert-id set from the panel.
     let valid_ids: Vec<String> = panel
         .iter()
@@ -549,7 +549,7 @@ async fn resolve_quotes(
 /// verification. It does not enforce the T-23-09 trust boundary on its own — see
 /// the downgraded module-level T-23-09 note. Kept as an explicit, named step so
 /// the 7-step chain stays legible and the Phase 25 wiring point is obvious.
-async fn verify_synthesis_quotes(
+pub(crate) async fn verify_synthesis_quotes(
     mut synthesis: SynthesisArtifact,
     panel: &[ExpertResponse],
     resolver: Option<&Arc<dyn crate::ttd::engine::PanelRefresher>>,
@@ -1165,7 +1165,7 @@ fn fold_revision(
 
 /// "single-source" is false once a second paper backs the claim. Code cannot
 /// tell which other level is right, so it leaves none.
-fn clear_stale_single_source(claim: &mut Claim) {
+pub(crate) fn clear_stale_single_source(claim: &mut Claim) {
     if claim.sources.len() > 1 && claim.support_level.as_deref() == Some("single-source") {
         claim.support_level = None;
     }
@@ -1209,7 +1209,7 @@ fn find_words(text: &str, words: &str) -> Vec<usize> {
 ///
 /// With `skip_names`, digits that belong to a name are left out: the 8 in
 /// "GSM8K" and the 2 in "Llama-2" say nothing that a quote must show.
-fn numbers(text: &str, skip_names: bool) -> HashSet<String> {
+pub(crate) fn numbers(text: &str, skip_names: bool) -> HashSet<String> {
     let chars: Vec<char> = text.chars().collect();
     let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
     let mut found = HashSet::new();
@@ -1235,7 +1235,7 @@ fn numbers(text: &str, skip_names: bool) -> HashSet<String> {
     found
 }
 
-fn extend_unique(into: &mut Vec<String>, from: Vec<String>) {
+pub(crate) fn extend_unique(into: &mut Vec<String>, from: Vec<String>) {
     for item in from {
         if !into.contains(&item) {
             into.push(item);

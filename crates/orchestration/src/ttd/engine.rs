@@ -730,7 +730,14 @@ pub async fn run_engine_with_bib(
         synthesis
     };
 
-    let uncovered_papers = uncovered_papers(&synthesis, panel, &graph);
+    // Empty after a resume, which restores the merged synthesis without its drafts.
+    let draft_papers = config
+        .ttd_config
+        .draft_papers
+        .lock()
+        .map(|mut papers| std::mem::take(&mut *papers))
+        .unwrap_or_default();
+    let uncovered_papers = uncovered_papers(&synthesis, panel, &graph, &draft_papers);
     tracing::info!(
         target: "ttd_perf",
         run_id = %config.run_id,
@@ -1191,6 +1198,7 @@ fn uncovered_papers(
     synthesis: &SynthesisArtifact,
     panel: &[ExpertResponse],
     graph: &ArgumentationGraph,
+    draft_papers: &std::collections::BTreeSet<String>,
 ) -> Vec<String> {
     let panel_ids: std::collections::HashSet<String> =
         panel.iter().map(|p| p.expert_id.as_str().to_string()).collect();
@@ -1200,6 +1208,7 @@ fn uncovered_papers(
         .iter()
         .map(|p| p.expert_id.as_str())
         .chain(graph.nodes.iter().map(|n| n.expert_id.as_str()))
+        .chain(draft_papers.iter().map(String::as_str))
         .filter(|id| is_valid_source_id(id, &panel_ids) && seen.insert(id))
         .map(str::to_string)
         .collect()
@@ -1662,7 +1671,9 @@ mod tests {
   <areas_of_agreement><area>Warming accelerates permafrost thaw</area></areas_of_agreement>
   <areas_of_disagreement/>
   <uncertainties><uncertainty>Long-term feedback rates unclear</uncertainty></uncertainties>
-</synthesis>"#.to_string());
+</synthesis>
+<!-- V1 reads the synthesis, V2 and V3 read a merge that changes nothing. -->
+<merge></merge>"#.to_string());
             }
             if task == "synthesis_quote_resolve" {
                 return Ok("<resolved/>".to_string());
@@ -2288,7 +2299,8 @@ mod tests {
     #[tokio::test]
     async fn evidence_is_logged_at_each_stage_2_step() {
         let mut config = EngineConfig::new("a", "m", "s", "r", "q")
-            .with_profile(PromptProfile::V2LitReview)
+            // Only the V1 merger passes on an id that is not cleaned.
+            .with_profile(PromptProfile::V1Delphi)
             .with_retriever(Arc::new(OneSourceRetriever));
         config.ttd_config.n_initial_drafts = 1;
         config.ttd_config.n_denoise_steps = 1;
@@ -3144,10 +3156,10 @@ mod tests {
         );
     }
 
-    /// The merger reads a paper that a draft quotes and the panel lacks. The
-    /// merged reply quotes nothing, so no later step asks for that paper's text.
+    /// The merger checks a quote of a paper that the panel lacks, so it can show
+    /// it. A paper whose only claim it drops is named as not cited.
     #[tokio::test]
-    async fn the_merger_gets_the_text_of_quoted_papers_outside_the_panel() {
+    async fn the_merger_checks_quotes_of_papers_outside_the_panel() {
         struct Store;
         #[async_trait]
         impl PanelRefresher for Store {
@@ -3172,7 +3184,7 @@ mod tests {
                 let quotes = match task {
                     "synthesis_merger" => {
                         self.0.lock().unwrap().push(instruction.to_string());
-                        ""
+                        return Ok(r#"<merge><drop id="D1.2">off topic</drop></merge>"#.into());
                     }
                     t if t.starts_with("synthesis") && !t.contains("identify") && !t.contains("fitness") => {
                         r#"<quotes><quote source="arxiv:2501.09999">Moss dries.</quote></quotes>"#
@@ -3180,7 +3192,7 @@ mod tests {
                     _ => return QuotingExecutor.execute(agent_id, instruction, model, task).await,
                 };
                 Ok(format!(
-                    r#"<synthesis><claims><claim id="C1"><text>Moss dries.</text><sources><source id="arxiv:2501.09999"/></sources>{quotes}</claim></claims></synthesis>"#
+                    r#"<synthesis><claims><claim id="C1"><text>It rains.</text><sources><source id="arxiv:2501.08888"/></sources></claim><claim id="C2"><text>Moss dries.</text><sources><source id="arxiv:2501.09999"/></sources>{quotes}</claim></claims></synthesis>"#
                 ))
             }
         }
@@ -3190,9 +3202,9 @@ mod tests {
         config.ttd_config.n_initial_drafts = 1;
         config.ttd_config.n_denoise_steps = 1;
         let model = Arc::new(Drafts::default());
-        // Later stages need other replies than this stub has.
-        let _ = run_engine(&stub_panel(), &config, model.clone()).await;
+        let result = run_engine(&stub_panel(), &config, model.clone()).await.unwrap();
+        assert!(result.uncovered_papers.contains(&"arxiv:2501.09999".to_string()), "{:?}", result.uncovered_papers);
         let prompts = model.0.lock().unwrap();
-        assert!(prompts[0].contains("We drained lakes. Moss dries. Then it rained."), "{}", prompts[0]);
+        assert!(prompts[0].contains("quote from arxiv:2501.09999: \"Moss dries.\""), "{}", prompts[0]);
     }
 }
