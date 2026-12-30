@@ -466,6 +466,17 @@ pub async fn persist_s2_abstract(
     Ok(())
 }
 
+/// Text ar5iv puts on the page, under status 200, when it could not convert a paper.
+pub(crate) const AR5IV_FATAL_ERROR: &str = "Conversion to HTML had a Fatal error";
+
+/// Number body chunks from 1. Chunk 0 is the abstract, and the store replaces
+/// any chunk that shares a paper and an index.
+fn number_after_abstract(chunks: &mut [LitChunk]) {
+    for chunk in chunks {
+        chunk.chunk_index += 1;
+    }
+}
+
 /// Promote an already-abstract-indexed arxiv paper to full text.
 ///
 /// Defensive early-return `Ok(())` when the paper's `fulltext_status` is
@@ -517,7 +528,21 @@ pub async fn promote_arxiv_fulltext(
         }
     };
 
-    let chunks = chunk_ar5iv_html(&full_text.body, chunk_cfg);
+    let mut chunks = chunk_ar5iv_html(&full_text.body, chunk_cfg);
+
+    // ar5iv serves its conversion failures with status 200. Look in the
+    // extracted text too, where no tag can split the message.
+    if full_text.body.contains(AR5IV_FATAL_ERROR)
+        || chunks.iter().any(|c| c.content.contains(AR5IV_FATAL_ERROR))
+    {
+        tracing::warn!(
+            arxiv_id = %meta.arxiv_id,
+            "promote_arxiv_fulltext: ar5iv served a conversion error page — setting status 'failed'"
+        );
+        let _ = set_fulltext_status(lit_pool, &paper_id, "failed").await;
+        return Ok(());
+    }
+    number_after_abstract(&mut chunks);
 
     if let Err(e) = persist_arxiv(lit_pool, lit_store, embedder, meta, &chunks).await {
         tracing::warn!(
@@ -612,7 +637,8 @@ pub async fn promote_pdf_fulltext(
     };
 
     // 4. Chunk. Empty result = extraction produced nothing usable.
-    let chunks = chunk_plain_text(&text, chunk_cfg);
+    let mut chunks = chunk_plain_text(&text, chunk_cfg);
+    number_after_abstract(&mut chunks);
     if chunks.is_empty() {
         tracing::warn!(
             paper_id = %paper_id,
@@ -1433,6 +1459,127 @@ mod promote_pdf {
                 .await
                 .unwrap();
         assert_eq!(count, 1, "papers row must still exist after failed promotion");
+    }
+
+    /// Serve one HTTP response on a local port and return its base URL.
+    fn serve_once(status: &'static str, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.read(&mut [0u8; 4096]);
+            let _ = write!(
+                conn,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        url
+    }
+
+    /// Like `make_pool_and_store_or_skip`, but a missing extension fails the
+    /// test. sqlite-vec only attaches to connections opened after it registers.
+    async fn make_pool_and_store() -> (sqlx::sqlite::SqlitePool, SqliteVecStore) {
+        assert!(crate::schema::register_sqlite_vec_extension());
+        make_pool_and_store_or_skip("").await.expect("sqlite-vec must load")
+    }
+
+    /// Store an arXiv abstract, promote the paper from a page served locally,
+    /// and return its status and its stored text in panel order.
+    async fn promote_from_page(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, Vec<String>) {
+        let (pool, store) = make_pool_and_store().await;
+        let meta = crate::arxiv::ArxivResult {
+            arxiv_id: "2501.00077".into(),
+            title: "T".into(),
+            abstract_text: "The abstract says so.".into(),
+            authors: vec![],
+            published: "2025-01-01T00:00:00Z".into(),
+        };
+        super::persist_arxiv_abstract(&pool, &store, &StubEmbedder, &meta).await.unwrap();
+        let client = crate::arxiv::ArxivClient::new(crate::arxiv::ArxivConfig {
+            ar5iv_base_url: serve_once(status, body),
+            ..Default::default()
+        })
+        .unwrap();
+        super::promote_arxiv_fulltext(
+            &pool, &store, &StubEmbedder, &client, &meta, &Default::default(),
+        )
+        .await
+        .unwrap();
+        (status_of(&pool, "arxiv:2501.00077").await, text_of(&pool, "arxiv:2501.00077").await)
+    }
+
+    async fn status_of(pool: &sqlx::SqlitePool, paper_id: &str) -> String {
+        sqlx::query_scalar("SELECT fulltext_status FROM papers WHERE paper_id = ?")
+            .bind(paper_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn text_of(pool: &sqlx::SqlitePool, paper_id: &str) -> Vec<String> {
+        sqlx::query_scalar("SELECT content FROM lit_chunks WHERE paper_id = ? ORDER BY chunk_index")
+            .bind(paper_id)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn arxiv_promotion_keeps_the_abstract() {
+        let page = r#"<section id="S1" class="ltx_section"><div class="ltx_para">Body one.</div></section>
+            <section id="S2" class="ltx_section"><div class="ltx_para">Body two.</div></section>"#;
+        let (status, text) = promote_from_page("200 OK", page).await;
+        assert_eq!(status, "indexed");
+        assert_eq!(text, ["The abstract says so.", "Body one.", "Body two."]);
+    }
+
+    #[tokio::test]
+    async fn ar5iv_error_page_is_a_failed_fetch() {
+        let page = r#"<div class="ltx_para">{internallinenumbers*}</div>
+            <div class="ltx_para">Conversion to HTML had a Fatal error and exited abruptly.</div>"#;
+        let (status, text) = promote_from_page("200 OK", page).await;
+        assert_eq!(status, "failed");
+        assert_eq!(text, ["The abstract says so."]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pdf_promotion_keeps_the_abstract() {
+        use std::os::unix::fs::PermissionsExt;
+        let (pool, store) = make_pool_and_store().await;
+        let meta = crate::arxiv::ArxivResult {
+            arxiv_id: "2501.00078".into(),
+            title: "T".into(),
+            abstract_text: "The abstract says so.".into(),
+            authors: vec![],
+            published: "2025-01-01T00:00:00Z".into(),
+        };
+        super::persist_arxiv_abstract(&pool, &store, &StubEmbedder, &meta).await.unwrap();
+        // The PDF lane writes "s2" rows, so give the abstract the same type.
+        sqlx::query("UPDATE lit_chunks SET source_type = 's2'").execute(&pool).await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("pdftotext");
+        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\necho 'Body one.'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pdf_cfg = crate::pdf_fetch::PdfFetchConfig {
+            pdftotext_path: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        super::promote_pdf_fulltext(
+            &pool, &store, &StubEmbedder, &pdf_cfg, "arxiv:2501.00078",
+            &serve_once("200 OK", "%PDF-1.4 x"), "T", &Default::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(status_of(&pool, "arxiv:2501.00078").await, "indexed");
+        assert_eq!(text_of(&pool, "arxiv:2501.00078").await, ["The abstract says so.", "Body one."]);
     }
 
     /// Missing binary: pdftotext_extract with a non-existent binary names the path.

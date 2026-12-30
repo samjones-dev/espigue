@@ -381,6 +381,79 @@ pub async fn migrate(pool: &SqlitePool, dimensions: usize) -> AlzinaResult<()> {
         )
     })?;
 
+    restore_lost_abstracts(pool).await
+}
+
+/// Repair stores written when full text shared chunk numbers with the abstract
+/// and so replaced it. Puts the abstract back as chunk 0 and moves the body up
+/// by one. Then drops stored ar5iv error pages and marks their papers `failed`.
+///
+/// A restored row has no vector, so it takes a negative rowid: `lit_vec0`
+/// hands out positive ones and the two tables share them. A later search that
+/// finds the paper again replaces the row with an embedded one.
+///
+/// Safe to run on every open: a repaired paper no longer matches.
+async fn restore_lost_abstracts(pool: &SqlitePool) -> AlzinaResult<()> {
+    let err = |e: sqlx::Error| {
+        search_err(
+            format!("restore abstracts: {e}"),
+            format!("abstract repair failed: {e}"),
+        )
+    };
+    let mut tx = pool.begin().await.map_err(err)?;
+    let lost: Vec<(String,)> = sqlx::query_as(
+        "SELECT paper_id FROM papers p \
+         WHERE trim(coalesce(abstract, '')) != '' \
+           AND EXISTS (SELECT 1 FROM lit_chunks c WHERE c.paper_id = p.paper_id) \
+           AND NOT EXISTS (SELECT 1 FROM lit_chunks c WHERE c.paper_id = p.paper_id \
+                           AND c.chunk_index = 0 AND c.section = 'Abstract')",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(err)?;
+    for (paper_id,) in &lost {
+        sqlx::query("UPDATE lit_chunks SET chunk_index = chunk_index + 1 WHERE paper_id = ?")
+            .bind(paper_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
+        sqlx::query(
+            "INSERT INTO lit_chunks (rowid, source_type, source_id, chunk_index, \
+                 content_preview, indexed_at, paper_id, section, content) \
+             SELECT -rowid, source, paper_id, 0, substr(abstract, 1, 200), fetched_at, \
+                 paper_id, 'Abstract', abstract \
+             FROM papers WHERE paper_id = ?",
+        )
+        .bind(paper_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(err)?;
+    }
+
+    let error_page = format!("{}%", crate::lit_intake::AR5IV_FATAL_ERROR);
+    sqlx::query(
+        "UPDATE papers SET fulltext_status = 'failed' \
+         WHERE paper_id IN (SELECT paper_id FROM lit_chunks WHERE content LIKE ?)",
+    )
+    .bind(&error_page)
+    .execute(&mut *tx)
+    .await
+    .map_err(err)?;
+    let dropped = sqlx::query("DELETE FROM lit_chunks WHERE content LIKE ?")
+        .bind(&error_page)
+        .execute(&mut *tx)
+        .await
+        .map_err(err)?
+        .rows_affected();
+    tx.commit().await.map_err(err)?;
+
+    if !lost.is_empty() || dropped > 0 {
+        tracing::info!(
+            restored = lost.len(),
+            error_pages = dropped,
+            "literature store repaired: abstracts restored, ar5iv error pages dropped"
+        );
+    }
     Ok(())
 }
 
@@ -1021,5 +1094,67 @@ mod tests {
             papers_in_mem.is_none(),
             "mem_pool must NOT have papers"
         );
+    }
+
+    /// A store written before the fix: body at chunk 0, abstract gone.
+    #[tokio::test]
+    async fn migrate_restores_abstracts_once_and_drops_error_pages() {
+        let pool = in_memory_lit_pool().await.unwrap();
+        for (id, chunks) in [
+            ("arxiv:1", &["Body one.", "Body two."][..]),
+            ("arxiv:2", &["Conversion to HTML had a Fatal error and exited abruptly."][..]),
+        ] {
+            sqlx::query(
+                "INSERT INTO papers (paper_id, source, title, abstract, url, authors, \
+                     fetched_at, fulltext_status) \
+                 VALUES (?, 'arxiv', 'T', 'The abstract.', '', '[]', '', 'indexed')",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            for (i, text) in chunks.iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO lit_chunks (source_type, source_id, chunk_index, \
+                         content_preview, indexed_at, paper_id, section, content) \
+                     VALUES ('arxiv', ?1, ?2, '', '', ?1, 'S', ?3)",
+                )
+                .bind(id)
+                .bind(i as i64)
+                .bind(text)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+
+        for _ in 0..2 {
+            migrate(&pool, 1024).await.unwrap();
+            let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
+                "SELECT paper_id, chunk_index, content, fulltext_status \
+                 FROM lit_chunks JOIN papers USING (paper_id) ORDER BY paper_id, chunk_index",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let rows: Vec<_> =
+                rows.iter().map(|(p, i, c, s)| (p.as_str(), *i, c.as_str(), s.as_str())).collect();
+            assert_eq!(
+                rows,
+                [
+                    ("arxiv:1", 0, "The abstract.", "indexed"),
+                    ("arxiv:1", 1, "Body one.", "indexed"),
+                    ("arxiv:1", 2, "Body two.", "indexed"),
+                    ("arxiv:2", 0, "The abstract.", "failed"),
+                ]
+            );
+        }
+        // Restored rows must stay clear of the rowids lit_vec0 will hand out.
+        let (clash,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM lit_chunks WHERE chunk_index = 0 AND rowid >= 0")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(clash, 0);
     }
 }
