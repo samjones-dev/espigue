@@ -141,7 +141,7 @@ pub use lit_chunking::{LitChunk, LitChunkConfig, chunk_ar5iv_html, chunk_plain_t
 // degradation, exponential backoff, single-flight coalescing. One
 // Arc<LitGateway> per synthesize run, shared across lanes/gaps/trajectories.
 pub mod lit_gateway;
-pub use lit_gateway::{Acquire, Endpoint, GatewaySnapshot, LitGateway, RetryAdvice, SearchMemo, SearchTally};
+pub use lit_gateway::{Acquire, Endpoint, GatewaySnapshot, LitGateway, RetryAdvice, SearchMemo, SearchTally, in_time};
 
 // ── Stage 0 lit exploration (2026-06-11) ─────────────────────────────────────
 // `lit_explore` provides `explore_from_query` — the port of clawd's

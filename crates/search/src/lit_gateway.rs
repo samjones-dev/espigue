@@ -250,6 +250,20 @@ pub struct SearchTally {
 
 // ── Search memo ──────────────────────────────────────────────────────────────
 
+/// The answer of `search`, unless `deadline` comes first.
+pub async fn in_time<T>(
+    deadline: Instant,
+    search: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    // A poll after the deadline could still spend a budget slot.
+    if Instant::now() < deadline
+        && let Ok(answer) = tokio::time::timeout_at(deadline, search).await
+    {
+        return answer;
+    }
+    Err("no answer within the time limit".to_string())
+}
+
 /// One shared answer, filled by the first caller to get one.
 type SharedAnswer<T> = Arc<OnceCell<Vec<T>>>;
 
@@ -469,6 +483,11 @@ impl LitGateway {
     /// Go on counting for `endpoint` from `tally`, for a run that starts again.
     pub fn restore_search_tally(&self, endpoint: Endpoint, tally: SearchTally) {
         self.tallies.lock().unwrap().insert(endpoint, tally);
+    }
+
+    /// Whether the run has made every call it may make to `endpoint`.
+    pub async fn budget_spent(&self, endpoint: Endpoint) -> bool {
+        self.lane(endpoint).calls_made().await >= self.lane(endpoint).max_calls
     }
 
     /// One outside call, retried with [`with_backoff`](Self::with_backoff).

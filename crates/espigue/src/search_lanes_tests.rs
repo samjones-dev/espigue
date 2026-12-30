@@ -318,7 +318,7 @@ async fn first_search_sends_the_short_queries_never_the_question() {
 
     assert_eq!(
         sent(&r.arxiv, "search_query").await,
-        ["(all:bee AND all:waggle AND all:dance) OR (all:honeybee AND all:foraging)"]
+        ["all:bee AND all:waggle AND all:dance", "all:honeybee AND all:foraging"]
     );
     // Stage 0 asked first, and the first search reused its answers.
     assert_eq!(sent(&r.s2, "query").await, ["bee waggle dance", "honeybee foraging"]);
@@ -933,4 +933,162 @@ async fn a_resumed_review_counts_the_searches_of_the_first_start() {
     let review = resume_review(&died.run_id, &r.ctx).await.unwrap();
     let count = format!("{} of {} arXiv look-ups got no answer", first.lost, first.asked);
     assert_eq!(told(&review, &count).0.len(), 1, "{count}: {}", review.notice);
+}
+
+// ── Stage 0 obeys the same limits as the lanes ─────────────────────────────
+
+/// Explore from three queries and return how long it took.
+async fn explore(r: &Rig, limit_secs: u64) -> (search::ExploreStats, std::time::Duration) {
+    let started = std::time::Instant::now();
+    let stats = search::explore_from_queries(
+        "bee dance",
+        &["bee dance", "bee hive", "bee food"].map(String::from),
+        &search::ExploreConfig {
+            time_limit: std::time::Duration::from_secs(limit_secs),
+            ..Default::default()
+        },
+        &r.ctx.s2_client,
+        &r.ctx.gateway,
+        &r.ctx.lit_pool,
+        &r.ctx.lit_store,
+        r.ctx.embedder.as_ref(),
+    )
+    .await;
+    (stats, started.elapsed())
+}
+
+#[tokio::test]
+async fn stage_0_ends_on_time_when_the_service_hangs() {
+    let r = rig(20).await;
+    let slow = s2_reply(&[]).set_delay(std::time::Duration::from_secs(30));
+    mount_s2(&r.s2, slow).await;
+    let (stats, took) = explore(&r, 2).await;
+    assert!(took.as_secs() < 5, "{took:?}");
+    assert!(stats.notes[0].contains("'bee dance' failed: no answer"), "{:?}", stats.notes);
+    // All three were wanted and none was answered. Only one was sent.
+    assert_eq!(
+        r.ctx.gateway.search_tally(search::Endpoint::S2),
+        search::SearchTally { asked: 3, lost: 3 }
+    );
+    assert_eq!(stats.s2_calls, 1);
+}
+
+/// A service that asks for an hour is asked once, by Stage 0 and by the lane
+/// after it.
+#[tokio::test]
+async fn stage_0_leaves_a_service_alone_when_told_to() {
+    let r = rig(20).await;
+    mount_s2(&r.s2, ResponseTemplate::new(429).insert_header("retry-after", "3600")).await;
+    explore(&r, 60).await;
+    run_three_lane_fusion(&r.ctx, "bee flight", 10, RetrievalPolicy::Live).await;
+    assert_eq!(r.s2.received_requests().await.unwrap().len(), 1);
+}
+
+/// Stage 0 draws on the run's retries: here three, for a budget of two calls.
+#[tokio::test]
+async fn stage_0_shares_the_limit_on_retries() {
+    let r = rig(2).await;
+    mount_s2(&r.s2, ResponseTemplate::new(429).insert_header("retry-after", "0")).await;
+    let (stats, _) = explore(&r, 60).await;
+    assert_eq!(r.s2.received_requests().await.unwrap().len(), 2 + 3);
+    assert!(stats.budget_exhausted);
+}
+
+// ── Saving: best first, once each, within a limit ──────────────────────────
+
+/// Takes a while over each passage and keeps what it was asked to embed.
+#[derive(Default)]
+struct SlowEmbedder(std::sync::Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl base::EmbeddingService for SlowEmbedder {
+    async fn embed(&self, text: &str, task: EmbeddingTask) -> AlzinaResult<Vec<f32>> {
+        self.0.lock().unwrap().push(text.to_string());
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        WordEmbedder.embed(text, task).await
+    }
+    async fn embed_batch(
+        &self,
+        texts: &[String],
+        task: EmbeddingTask,
+    ) -> AlzinaResult<Vec<Vec<f32>>> {
+        WordEmbedder.embed_batch(texts, task).await
+    }
+    fn dimensions(&self) -> usize {
+        DIM
+    }
+}
+
+/// Two services with ten papers each, the first paper the same. Time allows
+/// one batch of eight: the best of both lists, and the shared paper once.
+#[tokio::test]
+async fn saves_go_best_first_and_stop_at_the_limit() {
+    let mut r = rig(0).await;
+    let embedder = Arc::new(SlowEmbedder::default());
+    r.ctx.embedder = embedder.clone();
+    let paper = |id: String, title: String| ArxivResult {
+        arxiv_id: id,
+        abstract_text: "text".into(),
+        title,
+        authors: vec![],
+        published: "2024-01-01T00:00:00Z".into(),
+    };
+    let list = |service: &str| -> Vec<Fetched> {
+        (0..10)
+            .map(|i| match i {
+                0 => paper("2401.00000".into(), "shared".into()),
+                _ => paper(format!("2401.{service}{i}"), format!("{service} rank{i}")),
+            })
+            .map(Fetched::Arxiv)
+            .collect()
+    };
+    let limit = std::time::Duration::from_secs(1);
+    save_fetched(&r.ctx, list("1000"), list("2000"), 10, limit).await;
+
+    let mut saved: Vec<String> = sqlx::query_scalar("SELECT title FROM papers")
+        .fetch_all(r.ctx.lit_pool.as_ref())
+        .await
+        .unwrap();
+    saved.sort();
+    assert_eq!(
+        saved,
+        [
+            "1000 rank1", "1000 rank2", "1000 rank3", "1000 rank4", "2000 rank1", "2000 rank2",
+            "2000 rank3", "shared"
+        ]
+    );
+    assert_eq!(embedder.0.lock().unwrap().len(), 8, "no paper embedded twice");
+}
+
+/// A reranker that fails gave no order, so similarity decides, as it does with
+/// no reranker. The votes put the off-topic paper first.
+#[tokio::test]
+async fn similarity_orders_hits_when_the_reranker_fails() {
+    let mut r = rig(20).await;
+    mount_arxiv(&r.arxiv, feed(&[("2401.00001", "tax law"), ("2401.00002", "bee dance")])).await;
+    mount_s2(&r.s2, s2_reply(&[("abc", Some("2401.00001"), "tax law")])).await;
+    for id in ["1001.00001", "1001.00002"] {
+        store_paper(&r.ctx, id, "bee foraging", "bee foraging").await;
+    }
+    let server = use_reranker(&mut r.ctx, json!([])).await;
+    server.reset().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
+
+    let (hits, notice, _) =
+        run_three_lane_fusion(&r.ctx, "bee dance", 10, RetrievalPolicy::Live).await;
+    assert!(notice.iter().any(|n| n.contains("reranker")), "{notice:?}");
+    assert_eq!(ids(&hits)[0], "arxiv:2401.00002");
+    assert_eq!(ids(&hits)[3], "arxiv:2401.00001");
+}
+
+/// Half lost is still a note. One more makes the review degraded.
+#[test]
+fn a_review_is_degraded_only_past_half() {
+    let gateway = LitGateway::new(1, 1, 1, true);
+    for answered in [true, true, false, false] {
+        gateway.record_search(search::Endpoint::S2, answered);
+    }
+    assert!(!lost_searches(&gateway)[0].mostly);
+    gateway.record_search(search::Endpoint::S2, false);
+    assert!(lost_searches(&gateway)[0].mostly);
 }

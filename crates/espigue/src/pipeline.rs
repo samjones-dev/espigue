@@ -859,7 +859,7 @@ async fn run_fusion_with_live_queries(
             }
         },
     );
-    save_fetched(ctx, arxiv_papers, s2_papers, top_k).await;
+    save_fetched(ctx, arxiv_papers, s2_papers, top_k, SAVE_LIMIT).await;
 
     // ── Lit-corpus kNN lane ─────────────────────────────────────────────────
     // Runs after the live lanes have saved their papers, so papers new today
@@ -1320,7 +1320,13 @@ const SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
 /// without an abstract, so that the panel can name them.
 ///
 /// Both lanes are saved here, best first, so one paper is not saved twice.
-async fn save_fetched(ctx: &LitContext, arxiv: Vec<Fetched>, s2: Vec<Fetched>, top_k: usize) {
+async fn save_fetched(
+    ctx: &LitContext,
+    arxiv: Vec<Fetched>,
+    s2: Vec<Fetched>,
+    top_k: usize,
+    limit: std::time::Duration,
+) {
     let started = std::time::Instant::now();
     let ranked = |papers: Vec<Fetched>| papers.into_iter().enumerate();
     let mut papers: Vec<(usize, Fetched)> = ranked(arxiv).chain(ranked(s2)).collect();
@@ -1353,14 +1359,14 @@ async fn save_fetched(ctx: &LitContext, arxiv: Vec<Fetched>, s2: Vec<Fetched>, t
                 "synthesize: paper_is_ingested probe failed (DB fault, NOT a confirmed miss); proceeding to re-ingest"
             ),
         }
-        if started.elapsed() > SAVE_LIMIT {
-            n_late += 1;
-            continue;
-        }
         if saves.len() >= SAVES_AT_ONCE
             && let Some(saved) = saves.join_next().await
         {
             count(saved);
+        }
+        if started.elapsed() > limit {
+            n_late += 1;
+            continue;
         }
         let ctx = ctx.clone();
         saves.spawn(async move {
@@ -1397,37 +1403,12 @@ async fn save_fetched(ctx: &LitContext, arxiv: Vec<Fetched>, s2: Vec<Fetched>, t
 /// local search.
 pub const LIVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
 
-/// `search`, unless `deadline` comes first.
-async fn in_time<T>(
-    deadline: tokio::time::Instant,
-    search: impl std::future::Future<Output = Result<T, String>>,
-) -> Result<T, String> {
-    // A poll after the deadline could still spend a budget slot.
-    if tokio::time::Instant::now() < deadline
-        && let Ok(answer) = tokio::time::timeout_at(deadline, search).await
-    {
-        return answer;
-    }
-    Err("no answer within the time limit".to_string())
-}
-
 /// Fewer distinct arXiv papers than this, and the lane searches again with
 /// looser queries.
 const ARXIV_ENOUGH: usize = 5;
 /// Papers to ask for in one live search. A call costs the same for 10 or 30,
 /// every paper fetched is saved, and Stage 0 asks for as many.
 const LIVE_RESULTS: usize = 30;
-/// Short queries that share one arXiv call. In six live pairs, 30 results held
-/// 93 of the 96 papers that the two halves had in their own top tens.
-const ARXIV_QUERIES_PER_CALL: usize = 2;
-
-/// One arXiv expression that matches what any of `parts` matches.
-fn any_of(parts: &[&str]) -> String {
-    match parts {
-        [one] => one.to_string(),
-        many => many.iter().map(|p| format!("({p})")).collect::<Vec<_>>().join(" OR "),
-    }
-}
 
 /// What a live lane lost.
 #[derive(Debug, PartialEq)]
@@ -1544,15 +1525,14 @@ async fn run_arxiv_lane_for_synthesize(
 
     let mut errors: Vec<String> = Vec::new();
     let mut strict = Vec::new();
-    for shared in forms.chunks(ARXIV_QUERIES_PER_CALL) {
-        let parts: Vec<&str> = shared.iter().map(|(_, f)| f.strict.as_str()).collect();
-        match in_time(deadline, ask(any_of(&parts))).await {
+    // One call for each query. Two in one call share its 30 places, and the
+    // service gives them to whichever has more to say.
+    for (query, form) in &forms {
+        match search::in_time(deadline, ask(form.strict.clone())).await {
             Ok(papers) => strict.push(papers),
             Err(e) => {
-                for (query, _) in shared {
-                    tracing::warn!(query = %query, error = %e, "arXiv search lost");
-                    errors.push(e.clone());
-                }
+                tracing::warn!(query = %query, error = %e, "arXiv search lost");
+                errors.push(e);
             }
         }
     }
@@ -1561,17 +1541,13 @@ async fn run_arxiv_lane_for_synthesize(
     // failure is not a lack of matches, so it does not set this off.
     if errors.is_empty() && arxiv_results.len() < ARXIV_ENOUGH.min(top_k) {
         let mut broad = Vec::new();
-        let forms: Vec<(&str, &str)> =
-            forms.iter().filter_map(|(q, f)| Some((*q, f.broad.as_deref()?))).collect();
-        for shared in forms.chunks(ARXIV_QUERIES_PER_CALL) {
-            let parts: Vec<&str> = shared.iter().map(|(_, broad)| *broad).collect();
-            match in_time(deadline, ask(any_of(&parts))).await {
+        for (query, form) in &forms {
+            let Some(any_term) = form.broad.clone() else { continue };
+            match search::in_time(deadline, ask(any_term)).await {
                 Ok(papers) => broad.push(papers),
                 Err(e) => {
-                    for (query, _) in shared {
-                        tracing::warn!(query = %query, error = %e, "arXiv any-term search lost");
-                        errors.push(e.clone());
-                    }
+                    tracing::warn!(query = %query, error = %e, "arXiv any-term search lost");
+                    errors.push(e);
                 }
             }
         }
@@ -1629,7 +1605,7 @@ async fn run_s2_lane_for_synthesize(
                 s2_client.search_papers(query, limit).await.map_err(|e| e.into_retry_advice())
             })
         });
-        let answer = in_time(deadline, answer).await;
+        let answer = search::in_time(deadline, answer).await;
         gateway.record_search(search::Endpoint::S2, answer.is_ok());
         match answer {
             Ok(papers) => answers.push(papers),
