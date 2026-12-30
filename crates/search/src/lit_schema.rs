@@ -223,6 +223,20 @@ pub async fn migrate(pool: &SqlitePool, dimensions: usize) -> AlzinaResult<()> {
     .await
     .map_err(|e| search_err(format!("lit_chunks: {e}"), format!("lit_chunks create: {e}")))?;
 
+    // Each insert first deletes the chunk it replaces, by these two columns.
+    // Without the index that reads the whole table. An older store gets the
+    // index here. If it cannot, because it is read-only or another run is
+    // writing, it still works and only saves more slowly.
+    if let Err(e) = sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_lit_chunks_source \
+         ON lit_chunks(source_id, chunk_index)",
+    )
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(error = %e, "lit_chunks has no index by source; saving will be slow");
+    }
+
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_lit_chunks_paper \
          ON lit_chunks(paper_id)",

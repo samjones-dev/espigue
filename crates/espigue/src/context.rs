@@ -278,4 +278,78 @@ mod tests {
 
         assert!(std::fs::read(&db).unwrap() == before, "opening changed the store");
     }
+
+    /// Every row of every plain table, and the text of the whole schema.
+    async fn contents(pool: &sqlx::SqlitePool) -> (Vec<String>, Vec<String>) {
+        let schema: Vec<(String, String)> = sqlx::query_as(
+            "SELECT name, coalesce(sql, '') FROM sqlite_master ORDER BY name",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let mut rows = Vec::new();
+        for (name, sql) in &schema {
+            if sql.starts_with("CREATE TABLE") {
+                let columns: Vec<String> =
+                    sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{name}')"))
+                        .fetch_all(pool)
+                        .await
+                        .unwrap();
+                let quoted: Vec<String> =
+                    columns.iter().map(|c| format!("quote(\"{c}\")")).collect();
+                let select =
+                    format!("SELECT {} FROM \"{name}\"", quoted.join(" || '|' || "));
+                let found: Vec<String> = sqlx::query_scalar(&select).fetch_all(pool).await.unwrap();
+                rows.extend(found.into_iter().map(|row| format!("{name}: {row}")));
+            }
+        }
+        (schema.into_iter().map(|(name, sql)| format!("{name}: {sql}")).collect(), rows)
+    }
+
+    /// A store from before the index gets it when it is opened, and nothing
+    /// else in it changes. The delete before each insert then uses it. A
+    /// read-only store without the index still opens.
+    #[tokio::test]
+    async fn an_older_store_gets_the_source_index_and_no_other_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lit.db");
+        let ctx = open(&db).await.unwrap();
+        for sql in [
+            "INSERT INTO papers (paper_id, source, title, abstract, url, authors, fetched_at) \
+             VALUES ('arxiv:1', 'arxiv', 'T', 'The abstract.', '', '[]', '')",
+            "INSERT INTO lit_chunks (source_type, source_id, chunk_index, content_preview, \
+                 indexed_at, paper_id, section, content) \
+             VALUES ('arxiv', 'arxiv:1', 0, '', '', 'arxiv:1', 'Abstract', 'The abstract.')",
+            "DROP INDEX IF EXISTS idx_lit_chunks_source",
+        ] {
+            sqlx::query(sql).execute(ctx.lit_pool.as_ref()).await.unwrap();
+        }
+        let (old_schema, old_rows) = contents(&ctx.lit_pool).await;
+        ctx.lit_pool.close().await;
+
+        let set_readonly = |readonly| {
+            let mut perms = std::fs::metadata(&db).unwrap().permissions();
+            perms.set_readonly(readonly);
+            std::fs::set_permissions(&db, perms).unwrap();
+        };
+        set_readonly(true);
+        open(&db).await.expect("a read-only store opens").lit_pool.close().await;
+        set_readonly(false);
+
+        let ctx = open(&db).await.unwrap();
+        let (schema, rows) = contents(&ctx.lit_pool).await;
+        let new: Vec<_> = schema.iter().filter(|s| !old_schema.contains(s)).collect();
+        assert!(new.len() == 1 && new[0].starts_with("idx_lit_chunks_source"), "{new:?}");
+        assert_eq!(schema.len(), old_schema.len() + 1);
+        assert_eq!(rows, old_rows);
+
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN DELETE FROM lit_chunks \
+             WHERE source_type = ? AND source_id = ? AND chunk_index = ?",
+        )
+        .fetch_all(ctx.lit_pool.as_ref())
+        .await
+        .unwrap();
+        assert!(plan.iter().any(|step| step.3.contains("idx_lit_chunks_source")), "{plan:?}");
+    }
 }
