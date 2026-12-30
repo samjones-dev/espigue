@@ -258,7 +258,7 @@ fn figures(text: &str) -> BTreeSet<String> {
         let in_name = (start > 0 && (letter(start - 1) || chars[start - 1] == '_'))
             || (start > 1 && chars[start - 1] == '-' && letter(start - 2))
             || (letter(i) && letter(i + 1) && letter(i + 2));
-        let year = i - start == 4 && (number.starts_with("19") || number.starts_with("20"));
+        let year = is_year(&chars, start, i);
         if in_name || year {
             continue;
         }
@@ -268,6 +268,26 @@ fn figures(text: &str) -> BTreeSet<String> {
         found.insert(number);
     }
     found
+}
+
+/// True when `chars[start..end]` is a year: a whole number from 1900 to 2035 with
+/// no unit after it. A word may follow only when one such as "in" comes before:
+/// "in 2026 the" is a year, "with 2000 agents" is not.
+fn is_year(chars: &[char], start: usize, end: usize) -> bool {
+    let number: String = chars[start..end].iter().collect();
+    if number.len() != 4 || !number.parse().is_ok_and(|n: u32| (1900..=2035).contains(&n)) {
+        return false;
+    }
+    let rest: String = chars[end..].iter().take(2).collect();
+    if rest.starts_with(|c: char| c == '%' || c.is_alphanumeric()) {
+        return false;
+    }
+    let word_follows = rest.starts_with([' ', '-']) && rest.ends_with(char::is_alphabetic);
+    let before: String = chars[..start].iter().collect();
+    let last = before.split_whitespace().next_back().unwrap_or("").to_lowercase();
+    !word_follows
+        || ["in", "since", "by", "from", "to", "until", "before", "after", "of", "late", "early"]
+            .contains(&last.as_str())
 }
 
 /// Put [`UNQUOTED_FIGURE_MARK`] after the last claim marker of each sentence with
@@ -318,7 +338,7 @@ fn unquoted_figure_position(sentence: &str, claims: &[Claim]) -> Option<usize> {
     let quoted: BTreeSet<String> = cited
         .iter()
         .flat_map(|c| &c.quotes)
-        .filter(|q| q.status.as_deref() == Some("verified"))
+        .filter(|q| is_passage(q))
         .flat_map(|q| figures(&q.text))
         .collect();
     if figures(&prose).is_subset(&quoted) { None } else { end }
@@ -731,6 +751,24 @@ mod tests {
         let list = |t: &str| figures(t).into_iter().collect::<Vec<_>>();
         assert_eq!(list("2,071 items, 45.70%, 6–12% and 2.91x."), ["12", "2.91", "2071", "45.7", "6"]);
         assert!(list("Mem0, GPT-4, WikiText-2 and 2WikiMultiHop in 2026.").is_empty());
+    }
+
+    #[test]
+    fn only_a_bare_year_is_a_year() {
+        let list = |t: &str| figures(t).into_iter().collect::<Vec<_>>();
+        for (text, figure) in [("19.5% more", "19.5"), ("20.3 points", "20.3"), ("2048 tokens", "2048"),
+            ("with 2000 agents", "2000"), ("2000%", "2000"), ("at 1,950", "1950")] {
+            assert_eq!(list(text), [figure], "{text}");
+        }
+        assert!(list("In 2026 the field grew, as in 2024. Lee (2025) and since 2019-era work").is_empty());
+    }
+
+    /// A quote too short to count does not vouch for a figure either.
+    #[test]
+    fn a_short_quote_does_not_vouch_for_a_figure() {
+        let mut one = claim("one", &["p1"]);
+        one.quotes[0].text = "It rose by 45.7 percent".into();
+        assert!(mark_unquoted_figures("It rose 45.7% [C1].", &[one]).contains(UNQUOTED_FIGURE_MARK));
     }
 
     /// The mark shows when no quote holds a figure, and only then.
