@@ -139,6 +139,13 @@ pub(crate) async fn post_json_with_retry<T: serde::de::DeserializeOwned>(
                         continue;
                     }
                 };
+                if let Some(status) = error_code_in_body(&raw) {
+                    let body = String::from_utf8_lossy(&raw).into_owned();
+                    if is_account_refused(status, &body) {
+                        tracing::warn!(attempt, what, body = %body, "OpenRouter refused the account (terminal)");
+                        return Err(PostFailure::Http { status, body });
+                    }
+                }
                 match serde_json::from_slice::<T>(&raw) {
                     Ok(val) => return Ok(val),
                     Err(e) => {
@@ -196,15 +203,41 @@ pub(crate) async fn post_json_with_retry<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// `error.metadata.limit_source`: which limit OpenRouter says refused the call.
+fn limit_source(body: &str) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    Some(body.pointer("/error/metadata/limit_source")?.as_str()?.to_string())
+}
+
 /// True for the one 402 that OpenRouter documents as temporary: the calls now
 /// in flight have reserved the remaining credit. It clears when they finish,
-/// so it is handled like a 429. Every other 402 means the credit is spent.
-pub(crate) fn is_in_flight_budget(status: reqwest::StatusCode, body: &str) -> bool {
+/// so it is handled like a 429.
+fn is_in_flight_budget(status: reqwest::StatusCode, body: &str) -> bool {
     status == reqwest::StatusCode::PAYMENT_REQUIRED
-        && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| {
-            v.pointer("/error/metadata/limit_source").and_then(|s| s.as_str())
-                == Some("openrouter_in_flight_budget")
-        })
+        && limit_source(body).as_deref() == Some("openrouter_in_flight_budget")
+}
+
+/// True when the key or the account was refused, so that no later call can
+/// succeed: a bad key, no credit, or a spent budget. OpenRouter sends a spent
+/// budget as a 403. Any other 403 can be about one prompt.
+pub(crate) fn is_account_refused(status: reqwest::StatusCode, body: &str) -> bool {
+    match status.as_u16() {
+        401 => true,
+        402 => !is_in_flight_budget(status, body),
+        403 => matches!(
+            limit_source(body).as_deref(),
+            Some("openrouter_key_limit" | "openrouter_guardrail_budget" | "openrouter_workspace_budget")
+        ),
+        _ => false,
+    }
+}
+
+/// The status in the body of a 200 that carries an `error` object. OpenRouter
+/// sends the 200 before the model runs, so a later failure is only in the body.
+fn error_code_in_body(raw: &[u8]) -> Option<reqwest::StatusCode> {
+    let body: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let code = body.pointer("/error/code")?.as_u64()?;
+    reqwest::StatusCode::from_u16(u16::try_from(code).ok()?).ok()
 }
 
 /// Sleep before the next attempt: honour a server `Retry-After` (`wait_hint`)

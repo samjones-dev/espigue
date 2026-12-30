@@ -18,7 +18,7 @@ use base::AlzinaResult;
 use orchestration::{AgentExecutor, SamplingParams};
 
 use super::DEFAULT_BASE_URL;
-use super::retry::{PostFailure, RetryPolicy, is_in_flight_budget, post_json_with_retry};
+use super::retry::{PostFailure, RetryPolicy, is_account_refused, post_json_with_retry};
 
 /// HTTP timeout. Synthesis stages can be slow on large prompts, so this is
 /// generous.
@@ -111,10 +111,7 @@ impl OpenRouterExecutor {
             PostFailure::Transport(e) => {
                 AlzinaError::Orchestration(format!("OpenRouter chat request failed: {e}"))
             }
-            // 403 is left out: OpenRouter also uses it for one moderated prompt.
-            PostFailure::Http { status, body }
-                if matches!(status.as_u16(), 401 | 402) && !is_in_flight_budget(status, &body) =>
-            {
+            PostFailure::Http { status, body } if is_account_refused(status, &body) => {
                 AlzinaError::AccountRejected(format!("OpenRouter chat HTTP {status}: {body}"))
             }
             PostFailure::Http { status, body } => {
@@ -383,7 +380,7 @@ mod tests {
             Mock::given(method("POST"))
                 .and(path("/chat/completions"))
                 .respond_with(ResponseTemplate::new(status).set_body_string(
-                    r#"{"error":{"message":"refused","metadata":{"limit_source":"openrouter_key_limit"}}}"#,
+                    r#"{"error":{"message":"refused","metadata":{"limit_source":"openrouter_credits"}}}"#,
                 ))
                 .expect(1)
                 .mount(&server)
@@ -400,6 +397,31 @@ mod tests {
                 "HTTP {status} gave {err:?}"
             );
             assert!(err.to_string().contains(&status.to_string()), "got {err}");
+        }
+    }
+
+    /// #11: a spent budget comes as a 403, and an error found after the headers
+    /// were sent comes in the body of a 200. Neither can succeed on a retry.
+    #[tokio::test]
+    async fn spent_budgets_and_refusals_inside_a_200_are_account_rejections() {
+        for (status, body) in [
+            (403, r#"{"error":{"code":403,"message":"m","metadata":{"limit_source":"openrouter_key_limit"}}}"#),
+            (403, r#"{"error":{"code":403,"message":"m","metadata":{"limit_source":"openrouter_guardrail_budget"}}}"#),
+            (403, r#"{"error":{"code":403,"message":"m","metadata":{"limit_source":"openrouter_workspace_budget"}}}"#),
+            (200, r#"{"error":{"code":402,"message":"Insufficient credits"}}"#),
+            (200, r#"{"choices":[],"error":{"code":402,"message":"Insufficient credits"}}"#),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let exec = OpenRouterExecutor::with_base_url("k", server.uri()).unwrap();
+            let err = exec.execute(&agent(), "p", "m", "graph_draft").await.unwrap_err();
+            assert!(matches!(err, AlzinaError::AccountRejected(_)), "{status} {body}: {err:?}");
         }
     }
 
