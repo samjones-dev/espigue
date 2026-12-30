@@ -1322,17 +1322,6 @@ const ARXIV_ENOUGH: usize = 5;
 /// Papers to ask for in one live search. A call costs the same for 10 or 30,
 /// every paper fetched is saved, and Stage 0 asks for as many.
 const LIVE_RESULTS: usize = 30;
-/// Short queries that share one arXiv call. In six live pairs, 30 results held
-/// 93 of the 96 papers that the two halves had in their own top tens.
-const ARXIV_QUERIES_PER_CALL: usize = 2;
-
-/// One arXiv expression that matches what any of `parts` matches.
-fn any_of(parts: &[&str]) -> String {
-    match parts {
-        [one] => one.to_string(),
-        many => many.iter().map(|p| format!("({p})")).collect::<Vec<_>>().join(" OR "),
-    }
-}
 
 /// What a live lane says about its losses, or `None` when they are few.
 ///
@@ -1428,15 +1417,14 @@ async fn run_arxiv_lane_for_synthesize(
 
     let mut errors: Vec<String> = Vec::new();
     let mut strict = Vec::new();
-    for shared in forms.chunks(ARXIV_QUERIES_PER_CALL) {
-        let parts: Vec<&str> = shared.iter().map(|(_, f)| f.strict.as_str()).collect();
-        match in_time(deadline, ask(any_of(&parts))).await {
+    // One call for each query. Two in one call share its 30 places, and the
+    // service gives them to whichever has more to say.
+    for (query, form) in &forms {
+        match in_time(deadline, ask(form.strict.clone())).await {
             Ok(papers) => strict.push(papers),
             Err(e) => {
-                for (query, _) in shared {
-                    tracing::warn!(query = %query, error = %e, "arXiv search lost");
-                    errors.push(e.clone());
-                }
+                tracing::warn!(query = %query, error = %e, "arXiv search lost");
+                errors.push(e);
             }
         }
     }
@@ -1445,17 +1433,13 @@ async fn run_arxiv_lane_for_synthesize(
     // failure is not a lack of matches, so it does not set this off.
     if errors.is_empty() && arxiv_results.len() < ARXIV_ENOUGH.min(top_k) {
         let mut broad = Vec::new();
-        let forms: Vec<(&str, &str)> =
-            forms.iter().filter_map(|(q, f)| Some((*q, f.broad.as_deref()?))).collect();
-        for shared in forms.chunks(ARXIV_QUERIES_PER_CALL) {
-            let parts: Vec<&str> = shared.iter().map(|(_, broad)| *broad).collect();
-            match in_time(deadline, ask(any_of(&parts))).await {
+        for (query, form) in &forms {
+            let Some(any_term) = form.broad.clone() else { continue };
+            match in_time(deadline, ask(any_term)).await {
                 Ok(papers) => broad.push(papers),
                 Err(e) => {
-                    for (query, _) in shared {
-                        tracing::warn!(query = %query, error = %e, "arXiv any-term search lost");
-                        errors.push(e.clone());
-                    }
+                    tracing::warn!(query = %query, error = %e, "arXiv any-term search lost");
+                    errors.push(e);
                 }
             }
         }

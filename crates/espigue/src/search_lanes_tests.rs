@@ -318,7 +318,7 @@ async fn first_search_sends_the_short_queries_never_the_question() {
 
     assert_eq!(
         sent(&r.arxiv, "search_query").await,
-        ["(all:bee AND all:waggle AND all:dance) OR (all:honeybee AND all:foraging)"]
+        ["all:bee AND all:waggle AND all:dance", "all:honeybee AND all:foraging"]
     );
     // Stage 0 asked first, and the first search reused its answers.
     assert_eq!(sent(&r.s2, "query").await, ["bee waggle dance", "honeybee foraging"]);
