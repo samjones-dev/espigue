@@ -1872,6 +1872,19 @@ fn review_header(
     }
 }
 
+/// Longest reason that goes into the notice and the files, in characters.
+const MAX_REASON_CHARS: usize = 200;
+
+/// The start of a reason, on one line: up to a JSON or HTML body, or to
+/// [`MAX_REASON_CHARS`].
+fn short_reason(reason: &str) -> String {
+    let line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = line.find(['{', '<']).unwrap_or(line.len());
+    let kept: String = line[..body].chars().take(MAX_REASON_CHARS).collect();
+    let kept = kept.trim_end_matches([' ', ':']);
+    if kept.len() == line.len() { line } else { format!("{kept} …") }
+}
+
 /// Every loss of a run once, in the order the notice gives them.
 fn all_losses(
     fusion: &Option<String>,
@@ -2167,6 +2180,17 @@ async fn run_engine_and_finish(
 
     // The gate runs before the engine, so its failure comes first.
     engine_degradations.splice(0..0, gate_failure);
+
+    // An error can carry a provider's whole reply. The log keeps it. The notice
+    // and the files get the start.
+    for reason in fusion_notice.iter().chain(&engine_degradations) {
+        if short_reason(reason) != *reason {
+            tracing::warn!(run_id = %run_id, reason = %reason, "synthesize: loss shortened in the files");
+        }
+    }
+    let fusion_notice = fusion_notice.map(|reason| short_reason(&reason));
+    let engine_degradations: Vec<String> =
+        engine_degradations.iter().map(|reason| short_reason(reason)).collect();
 
     // Every loss, for the YAML. The notice names only the first few.
     let losses = all_losses(&fusion_notice, &engine_degradations, &coverage_notice);
@@ -2733,6 +2757,23 @@ mod tests {
         // The third is the test's own: its panel is empty.
         assert_eq!(yaml["run"]["losses"].as_sequence().unwrap().len(), 3);
         assert!(r.review_markdown.contains("This run reported 3 losses."), "{}", r.review_markdown);
+    }
+
+    #[tokio::test]
+    async fn a_provider_reply_stays_out_of_the_files() {
+        assert_eq!(short_reason("the gate failed"), "the gate failed");
+        assert_eq!(short_reason(&"é".repeat(500)).chars().count(), MAX_REASON_CHARS + 2);
+        let lost = PreNotices {
+            fusion: Some("S2 HTTP 429 Too Many Requests: {\"message\": \"apply for a key\"}".into()),
+            gate_failure: Some("gate: HTTP 502\n<html>bad gateway</html>".into()),
+            ..PreNotices::default()
+        };
+        let r = publish(lost, ONE_CLAIM).await;
+        for file in [&r.review_markdown, &r.synthesis_yaml] {
+            assert!(file.contains("S2 HTTP 429 Too Many Requests …"), "{file}");
+            assert!(file.contains("gate: HTTP 502 …"), "{file}");
+            assert!(!file.contains("apply for a key") && !file.contains("bad gateway"), "{file}");
+        }
     }
 
     const ONE_CLAIM: &str = "- text: It helps.
