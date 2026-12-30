@@ -229,13 +229,13 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
                         Err(e) => {
                             let reason = format!(
                                 "stage {stage} trajectory {trajectory} stopped refining after \
-                                 {done} of {steps} denoise steps: {e}; last good draft kept",
+                                 {done} of {steps} denoise steps, and its last good draft was \
+                                 kept",
                                 stage = self.stage_label,
                                 done = state.steps.len(),
                                 steps = self.config.n_denoise_steps,
                             );
-                            tracing::warn!("{reason}");
-                            self.config.degradation_sink.push(reason);
+                            self.config.degradation_sink.push(reason, &e.to_string());
                             Ok(Some(e))
                         }
                     }
@@ -302,7 +302,7 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
                                         stage = self.stage_label,
                                     );
                                     tracing::warn!("{reason}");
-                                    self.config.degradation_sink.push(reason);
+                                    self.config.degradation_sink.push(reason, "");
                                 }
                                 eval
                             }
@@ -310,11 +310,10 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
                             Err(e) => {
                                 let reason = format!(
                                     "stage {stage} trajectory {trajectory} final re-score \
-                                     failed: {e}; draft kept but ranked last",
+                                     failed, and its draft was kept but ranked last",
                                     stage = self.stage_label,
                                 );
-                                tracing::warn!("{reason}");
-                                self.config.degradation_sink.push(reason);
+                                self.config.degradation_sink.push(reason, &e.to_string());
                                 FitnessEval::new(vec![])
                             }
                         }
@@ -495,12 +494,15 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
                 // C3: break-and-keep-best is a quality truncation — report it
                 // so the envelope can mark the run degraded instead of
                 // shipping silent success.
-                self.config.degradation_sink.push(format!(
-                    "stage {stage} trajectory {trajectory} truncated by wall-clock guard \
-                     at denoise step {step} ({elapsed_secs:.0}s > {max}s); best-so-far kept",
-                    stage = self.stage_label,
-                    max = self.config.max_stage_seconds,
-                ));
+                self.config.degradation_sink.push(
+                    format!(
+                        "stage {stage} trajectory {trajectory} truncated by wall-clock guard \
+                         at denoise step {step} ({elapsed_secs:.0}s > {max}s); best-so-far kept",
+                        stage = self.stage_label,
+                        max = self.config.max_stage_seconds,
+                    ),
+                    "",
+                );
                 break;
             }
 
@@ -520,15 +522,18 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
             ) == GuardOutcome::Stop
             {
                 // C3: silent quality truncation — report it (see Guard 1).
-                self.config.degradation_sink.push(format!(
-                    "stage {stage} trajectory {trajectory} truncated by budget guard before \
-                     fitness at denoise step {step} ({calls} calls + {judges} judges > max \
-                     {max}); best-so-far kept",
-                    stage = self.stage_label,
-                    calls = state.llm_calls,
-                    judges = fitness_call_count,
-                    max = self.config.max_llm_calls,
-                ));
+                self.config.degradation_sink.push(
+                    format!(
+                        "stage {stage} trajectory {trajectory} truncated by budget guard before \
+                         fitness at denoise step {step} ({calls} calls + {judges} judges > max \
+                         {max}); best-so-far kept",
+                        stage = self.stage_label,
+                        calls = state.llm_calls,
+                        judges = fitness_call_count,
+                        max = self.config.max_llm_calls,
+                    ),
+                    "",
+                );
                 break;
             }
 
@@ -713,10 +718,13 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
                         step,
                         "bib_store.record_sources failed — bibliography fusion degraded (non-fatal); continuing"
                     );
-                    self.config.degradation_sink.push(format!(
-                        "bibliography write failed at stage {stage} step {step}: {e}",
-                        stage = self.stage_label,
-                    ));
+                    self.config.degradation_sink.push(
+                        format!(
+                            "bibliography write failed at stage {stage} step {step}",
+                            stage = self.stage_label,
+                        ),
+                        &e.to_string(),
+                    );
                 }
             }
 
@@ -746,14 +754,17 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
                 // nothing (the loop was ending anyway), so reporting it would
                 // be a false degradation.
                 if step + 1 < self.config.n_denoise_steps {
-                    self.config.degradation_sink.push(format!(
-                        "stage {stage} trajectory {trajectory} truncated by budget guard \
-                         after denoise step {step} ({calls} calls > max {max}); \
-                         best-so-far kept",
-                        stage = self.stage_label,
-                        calls = state.llm_calls,
-                        max = self.config.max_llm_calls,
-                    ));
+                    self.config.degradation_sink.push(
+                        format!(
+                            "stage {stage} trajectory {trajectory} truncated by budget guard \
+                             after denoise step {step} ({calls} calls > max {max}); \
+                             best-so-far kept",
+                            stage = self.stage_label,
+                            calls = state.llm_calls,
+                            max = self.config.max_llm_calls,
+                        ),
+                        "",
+                    );
                 }
                 break;
             }
@@ -2508,7 +2519,7 @@ mod tests {
             assert_eq!(merged, "d0++ d1++ d2 d3++ d4++");
             let lost = m.config.degradation_sink.drain();
             assert_eq!(lost.len(), 1, "{lost:?}");
-            assert!(lost[0].contains("trajectory 2") && lost[0].contains("boom"), "{lost:?}");
+            assert!(lost[0].contains("trajectory 2") && !lost[0].contains("boom"), "{lost:?}");
         }
 
         #[tokio::test]

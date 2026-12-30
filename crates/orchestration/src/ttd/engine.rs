@@ -439,9 +439,7 @@ pub async fn run_engine_with_bib(
     let agent_id = &config.agent_id;
     let engine_start = std::time::Instant::now();
 
-    for reason in &config.resume.degradations {
-        config.ttd_config.degradation_sink.push(reason.clone());
-    }
+    config.ttd_config.degradation_sink.restore(&config.resume.degradations);
 
     // ── Stage 1: Graph extraction ─────────────────────────────────────────────
     // B2 resume seam: a restored graph checkpoint skips the graph machine. The

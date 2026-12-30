@@ -2238,16 +2238,7 @@ fn review_header(
 /// name or a path, so only the log gets it.
 fn lost(what: &str, raw: &str, so: &str) -> String {
     tracing::warn!(loss = what, raw, "synthesize: the review lost something");
-    format!("{what}{}, {so}", http_status(raw))
-}
-
-/// " (HTTP 429)" when an error names a status, else nothing.
-fn http_status(raw: &str) -> String {
-    raw.split("HTTP ")
-        .skip(1)
-        .filter_map(|after| after.get(..3))
-        .find(|code| code.bytes().all(|b| b.is_ascii_digit()))
-        .map_or(String::new(), |code| format!(" (HTTP {code})"))
+    format!("{what}{}, {so}", orchestration::ttd::config::http_status(raw))
 }
 
 /// What the three searches lost, one entry each.
@@ -2269,17 +2260,6 @@ fn lane_losses(
     }
     losses.extend(local.map(|raw| lost("the search of the local store failed", &raw, so)));
     losses
-}
-
-/// A loss from inside the engine. Its messages are "our words: the error", so
-/// the part before the colon is ours, and the rest stays in the log.
-fn engine_loss(raw: &str) -> String {
-    let ours = raw.split(':').next().unwrap_or_default().trim();
-    if ours.len() == raw.len() {
-        return raw.to_string();
-    }
-    tracing::warn!(raw, "synthesize: the review lost something");
-    format!("{ours}{}", http_status(raw))
 }
 
 /// Longest cause in the notice of a failed run, in characters.
@@ -2709,7 +2689,7 @@ async fn run_engine_and_finish(
 
     // The gate runs before the engine, so its failure comes first.
     let engine_degradations: Vec<String> =
-        gate_failure.into_iter().chain(engine_degradations.iter().map(|raw| engine_loss(raw))).collect();
+        gate_failure.into_iter().chain(engine_degradations).collect();
 
     let searches_notes = add_lost_searches(&mut fusion_notice, lost_searches(&ctx.gateway));
 
@@ -3385,11 +3365,6 @@ mod tests {
                 format!("the search of the local store failed, {so}"),
             ]
         );
-        assert_eq!(
-            engine_loss("bibliography write failed at stage graph step 0: HTTP 402 for jo@x.org"),
-            "bibliography write failed at stage graph step 0 (HTTP 402)"
-        );
-        assert_eq!(engine_loss("draft 2 cut (605s > 600s); best kept"), "draft 2 cut (605s > 600s); best kept");
     }
 
     const ONE_CLAIM: &str = "- text: It helps.

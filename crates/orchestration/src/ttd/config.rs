@@ -14,6 +14,15 @@
 /// see `EngineConfig::with_profile`).
 pub const V3_MAX_STAGE_SECONDS: u64 = 7200;
 
+/// " (HTTP 429)" when an error names a status, else nothing.
+pub fn http_status(raw: &str) -> String {
+    raw.split("HTTP ")
+        .skip(1)
+        .filter_map(|after| after.get(..3))
+        .find(|code| code.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(String::new(), |code| format!(" (HTTP {code})"))
+}
+
 /// Shared sink for engine-internal degradation reasons (item C3).
 ///
 /// Threaded from `EngineConfig` into the three TTD stage machines via
@@ -36,10 +45,25 @@ impl DegradationSink {
         Self::default()
     }
 
-    /// Record one degradation reason.
-    pub fn push(&self, reason: String) {
+    /// Record one degradation: what happened, in our own words, and the error
+    /// that caused it, or "".
+    ///
+    /// The review publishes `ours`. A raw error can hold a provider's reply, an
+    /// account name or a path, so only its HTTP status goes out, and the log
+    /// gets the rest.
+    pub fn push(&self, ours: String, raw: &str) {
+        if !raw.is_empty() {
+            tracing::warn!(raw, "{ours}");
+        }
         if let Ok(mut reasons) = self.0.lock() {
-            reasons.push(reason);
+            reasons.push(format!("{ours}{}", http_status(raw)));
+        }
+    }
+
+    /// Put back the reasons that a checkpoint kept.
+    pub fn restore(&self, saved: &[String]) {
+        if let Ok(mut reasons) = self.0.lock() {
+            reasons.extend_from_slice(saved);
         }
     }
 
@@ -248,6 +272,16 @@ impl TtdConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever our own words hold, and whatever the error says, only the status
+    /// of the error goes out.
+    #[test]
+    fn a_raw_error_never_becomes_part_of_a_degradation() {
+        let sink = DegradationSink::new();
+        sink.push("draft 2 of stage: graph failed".into(), "HTTP 503: key of jo at /Users/jo/x");
+        sink.push("draft 3 cut".into(), "");
+        assert_eq!(sink.drain(), ["draft 2 of stage: graph failed (HTTP 503)", "draft 3 cut"]);
+    }
 
     #[test]
     fn defaults_reproduce_consensus_runner_py_67_86() {
