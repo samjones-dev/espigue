@@ -43,6 +43,11 @@ impl DegradationSink {
         }
     }
 
+    /// Copy all recorded reasons, leaving them in the sink.
+    pub fn reasons(&self) -> Vec<String> {
+        self.0.lock().map(|reasons| reasons.clone()).unwrap_or_default()
+    }
+
     /// Take all recorded reasons, leaving the sink empty.
     ///
     /// Draining (rather than snapshotting) means a reused config never

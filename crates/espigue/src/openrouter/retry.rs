@@ -3,7 +3,7 @@
 //! Generation is the most expensive surface in a run: by the time Stage 3
 //! fires, retrieval and every earlier LLM call have already been paid for, so
 //! a single transient 429/5xx must not discard the run. Bounded attempts,
-//! server `Retry-After` honoured, exponential backoff otherwise. Non-429 4xx
+//! server `Retry-After` honoured, exponential backoff otherwise. Other 4xx
 //! (auth, bad request) surface immediately — retrying those cannot succeed.
 //!
 //! Billing note: a non-streaming generation that times out client-side may
@@ -94,7 +94,7 @@ const DECODE_BODY_SNIPPET: usize = 500;
 /// POST `body` to `url` with OpenRouter auth + attribution headers, retrying
 /// transient failures per `policy`, and decoding the 2xx body into `T`.
 ///
-/// Transient = HTTP 429, any 5xx, a connect-phase transport error, a 2xx body
+/// Transient = HTTP 429, any 5xx, an in-flight-budget 402, a connect-phase transport error, a 2xx body
 /// that fails to read or decode (when `policy.retry_body_decode`), or any
 /// transport error (when `policy.retry_post_send`). Anything else is fatal on
 /// first sight. The body decode runs inside the retry loop so a transient
@@ -139,6 +139,13 @@ pub(crate) async fn post_json_with_retry<T: serde::de::DeserializeOwned>(
                         continue;
                     }
                 };
+                if let Some(status) = error_code_in_body(&raw) {
+                    let body = String::from_utf8_lossy(&raw).into_owned();
+                    if is_account_refused(status, &body) {
+                        tracing::warn!(attempt, what, body = %body, "OpenRouter refused the account (terminal)");
+                        return Err(PostFailure::Http { status, body });
+                    }
+                }
                 match serde_json::from_slice::<T>(&raw) {
                     Ok(val) => return Ok(val),
                     Err(e) => {
@@ -157,10 +164,12 @@ pub(crate) async fn post_json_with_retry<T: serde::de::DeserializeOwned>(
             }
             Ok(resp) => {
                 let status = resp.status();
-                let transient = status.as_u16() == 429 || status.is_server_error();
                 wait_hint = parse_retry_after(&resp);
+                let body_text = resp.text().await.unwrap_or_else(|_| "<unreadable>".into());
+                let transient = status.as_u16() == 429
+                    || status.is_server_error()
+                    || is_in_flight_budget(status, &body_text);
                 if !transient || attempt >= policy.max_attempts {
-                    let body_text = resp.text().await.unwrap_or_else(|_| "<unreadable>".into());
                     tracing::warn!(
                         status = %status,
                         attempt,
@@ -192,6 +201,43 @@ pub(crate) async fn post_json_with_retry<T: serde::de::DeserializeOwned>(
         sleep_backoff(policy, wait_hint, attempt).await;
         attempt += 1;
     }
+}
+
+/// `error.metadata.limit_source`: which limit OpenRouter says refused the call.
+fn limit_source(body: &str) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    Some(body.pointer("/error/metadata/limit_source")?.as_str()?.to_string())
+}
+
+/// True for the one 402 that OpenRouter documents as temporary: the calls now
+/// in flight have reserved the remaining credit. It clears when they finish,
+/// so it is handled like a 429.
+fn is_in_flight_budget(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::PAYMENT_REQUIRED
+        && limit_source(body).as_deref() == Some("openrouter_in_flight_budget")
+}
+
+/// True when the key or the account was refused, so that no later call can
+/// succeed: a bad key, no credit, or a spent budget. OpenRouter sends a spent
+/// budget as a 403. Any other 403 can be about one prompt.
+pub(crate) fn is_account_refused(status: reqwest::StatusCode, body: &str) -> bool {
+    match status.as_u16() {
+        401 => true,
+        402 => !is_in_flight_budget(status, body),
+        403 => matches!(
+            limit_source(body).as_deref(),
+            Some("openrouter_key_limit" | "openrouter_guardrail_budget" | "openrouter_workspace_budget")
+        ),
+        _ => false,
+    }
+}
+
+/// The status in the body of a 200 that carries an `error` object. OpenRouter
+/// sends the 200 before the model runs, so a later failure is only in the body.
+fn error_code_in_body(raw: &[u8]) -> Option<reqwest::StatusCode> {
+    let body: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let code = body.pointer("/error/code")?.as_u64()?;
+    reqwest::StatusCode::from_u16(u16::try_from(code).ok()?).ok()
 }
 
 /// Sleep before the next attempt: honour a server `Retry-After` (`wait_hint`)

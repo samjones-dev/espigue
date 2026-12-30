@@ -215,7 +215,7 @@ impl DraftGen<SynthesisArtifact> for SynthesisDraftGen {
         let output = executor
             .execute_with_sampling(&agent_id, &effective_prompt, &self.model, "synthesis_draft", sampling)
             .await
-            .map_err(|e| TtdError::SpawnFailed(e.to_string()))?;
+            .map_err(TtdError::Executor)?;
 
         // Parse the XML output into a SynthesisArtifact.
         parse_synthesis_xml(&output, &self.model, &self.prompt_version, self.profile)
@@ -365,7 +365,7 @@ impl GapIdentify<SynthesisArtifact> for SynthesisGapIdentify {
         let output = executor
             .execute(&agent_id, &prompt, &self.model, "synthesis_gap_identify")
             .await
-            .map_err(|e| TtdError::SpawnFailed(e.to_string()))?;
+            .map_err(TtdError::Executor)?;
 
         // Parse XML gaps response.
         match parse_gaps_xml(&output) {
@@ -514,7 +514,7 @@ impl GapResolve<SynthesisArtifact> for SynthesisGapResolve {
         let patch_output = executor
             .execute(&agent_id, &patch_prompt, &self.model, "synthesis_gap_resolve_patch")
             .await
-            .map_err(|e| TtdError::SpawnFailed(e.to_string()))?;
+            .map_err(TtdError::Executor)?;
 
         match apply_synthesis_patch(draft, &patch_output) {
             Ok(refined) => return Ok(refined),
@@ -552,7 +552,7 @@ impl GapResolve<SynthesisArtifact> for SynthesisGapResolve {
         let full_output = executor
             .execute(&agent_id, &full_prompt, &self.model, "synthesis_gap_resolve")
             .await
-            .map_err(|e| TtdError::SpawnFailed(e.to_string()))?;
+            .map_err(TtdError::Executor)?;
 
         match parse_synthesis_xml(&full_output, &self.model, &draft.prompt_version, self.profile) {
             Ok(refined) => Ok(refined),
@@ -1020,7 +1020,7 @@ impl Merger<SynthesisArtifact> for SynthesisMerger {
             }
             None => executor.execute(&agent_id, &prompt, &self.model, "synthesis_merger").await,
         }
-        .map_err(|e| TtdError::SpawnFailed(e.to_string()))?;
+        .map_err(TtdError::Executor)?;
 
         parse_synthesis_xml(&output, &self.model, &self.prompt_version, self.profile)
     }
@@ -1104,6 +1104,7 @@ impl EvalFitness<SynthesisArtifact> for SynthesisEvalFitness {
                             }
                             parsed.score
                         }
+                        Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                         Err(e) => {
                             tracing::debug!(
                                 dimension = dim.name,
@@ -1161,6 +1162,7 @@ impl EvalFitness<SynthesisArtifact> for SynthesisEvalFitness {
 
                     let score = match result {
                         Ok(output) => parse_fitness_score(&output),
+                        Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                         Err(e) => {
                             tracing::debug!(
                                 dimension = *dim_name,

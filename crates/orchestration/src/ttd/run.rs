@@ -24,7 +24,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use futures::future::join_all;
+use futures::future::{join_all, try_join_all};
 use tokio::task::JoinSet;
 
 use search::bib_store::BibEntry;
@@ -193,10 +193,13 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
         // &self borrows and the disjoint &mut DiffusionState borrows from
         // iter_mut() work as-is (all five stage traits: Send + Sync).
         //
-        // Divergence from old fail-fast: join_all runs ALL trajectories to
-        // completion before the error fold — side-effect-wise this matches
-        // consensus asyncio.gather, which lets siblings continue after a failure.
-        // The first Err is propagated in trajectory-index order (deterministic).
+        // A failed trajectory does not end the stage (#11): it stops refining,
+        // keeps its last good draft and is reported to the degradation sink.
+        // Its siblings run to completion. Two failures still end the stage:
+        // a refused account, which drops the siblings at once because they
+        // cannot succeed either, and the failure of every trajectory before
+        // any of them completed a step, which leaves nothing worth keeping. The
+        // latter returns the first Err in trajectory-index order (deterministic).
         let mut states: Vec<DiffusionState<A>> = initial_drafts
             .into_iter()
             .map(|draft| {
@@ -214,15 +217,35 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
         ));
 
         // evolve_trajectory is defined further below as a method on TtdMachine.
-        // join_all drives the borrowed futures concurrently on the current task.
-        let evolve_results: Vec<Result<(), TtdError>> = join_all(
+        // try_join_all drives the borrowed futures concurrently on the current
+        // task; only a refused account is an Err here, and it drops the siblings.
+        let failures: Vec<Option<TtdError>> = try_join_all(
             states.iter_mut().enumerate().map(|(trajectory, state)| {
-                self.evolve_trajectory(trajectory, state, start, &fitness_sem)
+                let fitness_sem = &fitness_sem;
+                async move {
+                    match self.evolve_trajectory(trajectory, state, start, fitness_sem).await {
+                        Ok(()) => Ok(None),
+                        Err(e) if e.is_account_rejected() => Err(e),
+                        Err(e) => {
+                            let reason = format!(
+                                "stage {stage} trajectory {trajectory} stopped refining after \
+                                 {done} of {steps} denoise steps: {e}; last good draft kept",
+                                stage = self.stage_label,
+                                done = state.steps.len(),
+                                steps = self.config.n_denoise_steps,
+                            );
+                            tracing::warn!("{reason}");
+                            self.config.degradation_sink.push(reason);
+                            Ok(Some(e))
+                        }
+                    }
+                }
             })
-        ).await;
-        // Fold errors in trajectory-index order; propagate first Err.
-        for result in evolve_results {
-            result?;
+        ).await?;
+        let any_refined = states.iter().any(|s| !s.steps.is_empty());
+        if failures.iter().all(Option::is_some) && !any_refined {
+            let first = failures.into_iter().flatten().next();
+            return Err(first.unwrap_or(TtdError::NoCandidates));
         }
 
         // ── Step 3: Final re-evaluation (Pitfall 4 guard) ────────────────────
@@ -230,7 +253,10 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
         // a FRESH fitness call. Do NOT reuse state.steps[-1].fitness_evaluations.
         // runner.py:391-410 confirmed this is a separate post-loop gather.
         //
-        // A5 rung 4: also concurrent via join_all. join_all preserves INPUT ORDER
+        // A failed re-score loses only the ranking, not the draft: report it and
+        // use an empty FitnessEval, which sorts last (#11).
+        //
+        // A5 rung 4: also concurrent via try_join_all, which preserves INPUT ORDER
         // so final_evals[i] still corresponds to states[i] for
         // sort_candidates_best_first — index alignment is preserved.
         //
@@ -243,8 +269,8 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
             .unwrap_or(0);
         let final_eval_start = Instant::now();
         let final_evals: Vec<FitnessEval> = {
-            let results: Vec<Result<FitnessEval, TtdError>> = join_all(
-                states.iter().map(|state| async {
+            let fitness_sem = &fitness_sem;
+            try_join_all(states.iter().enumerate().map(|(trajectory, state)| async move {
                     // Check budget before the final re-eval judge spawns.
                     if budget_before_fitness_guard(
                         state.llm_calls,
@@ -258,26 +284,34 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
                         TtdError::SpawnFailed("fitness semaphore closed during final re-eval".into())
                     })?;
                     let eval = if let Some(ref eval_fitness) = self.eval_fitness {
-                        eval_fitness
+                        match eval_fitness
                             .evaluate(
                                 &state.trajectories[0],
                                 &self.executor,
                                 &self.config,
                             )
-                            .await?
+                            .await
+                        {
+                            Ok(eval) => eval,
+                            Err(e) if e.is_account_rejected() => return Err(e),
+                            Err(e) => {
+                                let reason = format!(
+                                    "stage {stage} trajectory {trajectory} final re-score \
+                                     failed: {e}; draft kept but ranked last",
+                                    stage = self.stage_label,
+                                );
+                                tracing::warn!("{reason}");
+                                self.config.degradation_sink.push(reason);
+                                FitnessEval::new(vec![])
+                            }
+                        }
                     } else {
                         FitnessEval::new(vec![])
                     };
                     drop(permit);
                     Ok(eval)
-                })
-            ).await;
-            // Fold in trajectory-index order; propagate first Err.
-            let mut evals = Vec::with_capacity(results.len());
-            for r in results {
-                evals.push(r?);
-            }
-            evals
+            }))
+            .await?
         };
         tracing::info!(
             target: "ttd_perf",
@@ -2353,5 +2387,360 @@ mod tests {
             reasons.is_empty(),
             "C3: a clean run must report zero degradations, got {reasons:?}"
         );
+    }
+
+    /// #11: one failed call must cost one trajectory, not the whole run.
+    mod trajectory_failure {
+        use super::*;
+        use base::error::AlzinaError;
+
+        fn boom() -> TtdError {
+            TtdError::SpawnFailed("boom".into())
+        }
+        fn rejected() -> TtdError {
+            TtdError::Executor(AlzinaError::AccountRejected("HTTP 402".into()))
+        }
+
+        /// Drafts "d0", "d1", ... so each trajectory can be told apart.
+        struct NumberedDraftGen(AtomicUsize);
+        #[async_trait]
+        impl DraftGen<String> for NumberedDraftGen {
+            async fn generate(
+                &self,
+                _i: &[ExpertResponse],
+                _e: &Arc<dyn AgentExecutor>,
+                _c: &TtdConfig,
+                _p: Option<&str>,
+                _s: Option<crate::executor::SamplingParams>,
+            ) -> Result<String, TtdError> {
+                Ok(format!("d{}", self.0.fetch_add(1, Ordering::SeqCst)))
+            }
+        }
+
+        struct OneHit;
+        #[async_trait]
+        impl crate::ttd::retrieval::Retriever for OneHit {
+            async fn retrieve(&self, _q: &str, _k: usize) -> Result<Vec<RetrievedContext>, TtdError> {
+                Ok(vec![RetrievedContext { source_id: "s".into(), content: "c".into(), section: None }])
+            }
+        }
+
+        /// Appends "+" to a draft, unless `fail` names an error for that draft.
+        struct ScriptedResolve(fn(&str) -> Option<TtdError>);
+        #[async_trait]
+        impl GapResolve<String> for ScriptedResolve {
+            async fn resolve(
+                &self,
+                draft: &String,
+                _f: &FitnessEval,
+                _g: &[IdentifiedGap],
+                _r: &[RetrievedContext],
+                _e: &Arc<dyn AgentExecutor>,
+                _c: &TtdConfig,
+            ) -> Result<String, TtdError> {
+                match (self.0)(draft) {
+                    Some(e) => Err(e),
+                    None => Ok(format!("{draft}+")),
+                }
+            }
+        }
+
+        /// Joins every candidate, so a test can see what reached the merge.
+        struct JoinMerger;
+        #[async_trait]
+        impl Merger<String> for JoinMerger {
+            async fn merge(
+                &self,
+                candidates: &[String],
+                _e: &Arc<dyn AgentExecutor>,
+                _c: &TtdConfig,
+            ) -> Result<String, TtdError> {
+                let mut all = candidates.to_vec();
+                all.sort();
+                Ok(all.join(" "))
+            }
+        }
+
+        fn machine(fail: fn(&str) -> Option<TtdError>) -> TtdMachine<String> {
+            TtdMachine {
+                config: TtdConfig { n_initial_drafts: 5, n_denoise_steps: 2, ..TtdConfig::default() },
+                draft_gen: Arc::new(NumberedDraftGen(AtomicUsize::new(0))),
+                gap_identify: Box::new(CountingGapIdentify { count: Arc::new(AtomicUsize::new(0)) }),
+                gap_resolve: Box::new(ScriptedResolve(fail)),
+                eval_fitness: None,
+                merger: Box::new(JoinMerger),
+                retriever: Box::new(OneHit),
+                executor: make_executor(Arc::new(AtomicUsize::new(0))),
+                bib_store: Arc::new(NoopBibliographyStore),
+                run_id: String::new(),
+                stage_label: "test".to_string(),
+            }
+        }
+
+        #[tokio::test]
+        async fn one_failed_resolve_keeps_the_run_and_names_the_trajectory() {
+            let m = machine(|d| d.starts_with("d2").then(boom));
+            let merged = m.run(&make_inputs()).await.expect("four healthy drafts remain");
+            assert_eq!(merged, "d0++ d1++ d2 d3++ d4++");
+            let lost = m.config.degradation_sink.drain();
+            assert_eq!(lost.len(), 1, "{lost:?}");
+            assert!(lost[0].contains("trajectory 2") && lost[0].contains("boom"), "{lost:?}");
+        }
+
+        #[tokio::test]
+        async fn failure_at_the_second_step_keeps_the_first_refinement() {
+            let m = machine(|d| (d == "d2+").then(boom));
+            let merged = m.run(&make_inputs()).await.unwrap();
+            assert_eq!(merged, "d0++ d1++ d2+ d3++ d4++");
+            assert!(m.config.degradation_sink.drain()[0].contains("after 1 of 2"));
+        }
+
+        /// An outage in step two must not throw away what step one produced.
+        #[tokio::test]
+        async fn all_trajectories_failing_later_keeps_the_refined_drafts() {
+            let m = machine(|d| d.ends_with('+').then(boom));
+            let merged = m.run(&make_inputs()).await.expect("five refined drafts remain");
+            assert_eq!(merged, "d0+ d1+ d2+ d3+ d4+");
+            assert_eq!(m.config.degradation_sink.drain().len(), 5);
+        }
+
+        #[tokio::test]
+        async fn all_trajectories_failing_ends_the_stage() {
+            let m = machine(|_| Some(boom()));
+            let err = m.run(&make_inputs()).await.expect_err("nothing was refined");
+            assert!(err.to_string().contains("boom"), "{err}");
+        }
+
+        /// The siblings here never finish, so run() returns only if they are dropped.
+        #[tokio::test]
+        async fn refused_account_stops_the_siblings_at_once() {
+            struct OneRejectedRestHang;
+            #[async_trait]
+            impl GapIdentify<String> for OneRejectedRestHang {
+                async fn identify(
+                    &self,
+                    draft: &String,
+                    _f: &FitnessEval,
+                    _e: &Arc<dyn AgentExecutor>,
+                    _c: &TtdConfig,
+                ) -> Result<Vec<IdentifiedGap>, TtdError> {
+                    if draft == "d2" { Err(rejected()) } else { std::future::pending().await }
+                }
+            }
+            let mut m = machine(|_| None);
+            m.gap_identify = Box::new(OneRejectedRestHang);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), m.run(&make_inputs()))
+                .await
+                .expect("siblings must be dropped, not awaited");
+            assert!(result.unwrap_err().is_account_rejected());
+        }
+
+        #[tokio::test]
+        async fn refused_account_on_every_call_starts_no_further_work() {
+            struct AlwaysRejected(Arc<AtomicUsize>);
+            #[async_trait]
+            impl GapIdentify<String> for AlwaysRejected {
+                async fn identify(
+                    &self,
+                    _d: &String,
+                    _f: &FitnessEval,
+                    _e: &Arc<dyn AgentExecutor>,
+                    _c: &TtdConfig,
+                ) -> Result<Vec<IdentifiedGap>, TtdError> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Err(rejected())
+                }
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut m = machine(|_| panic!("resolve must not run"));
+            m.gap_identify = Box::new(AlwaysRejected(calls.clone()));
+            assert!(m.run(&make_inputs()).await.unwrap_err().is_account_rejected());
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "the first refusal ends the stage");
+        }
+
+        #[tokio::test]
+        async fn failed_final_re_score_keeps_every_draft() {
+            struct FailsOnRefined;
+            #[async_trait]
+            impl EvalFitness<String> for FailsOnRefined {
+                async fn evaluate(
+                    &self,
+                    draft: &String,
+                    _e: &Arc<dyn AgentExecutor>,
+                    _c: &TtdConfig,
+                ) -> Result<FitnessEval, TtdError> {
+                    if draft == "d2++" { Err(boom()) } else { Ok(FitnessEval::new(vec![])) }
+                }
+                fn weights(&self) -> &'static [(&'static str, f32)] {
+                    GRAPH_WEIGHTS
+                }
+                fn validity_fn(&self) -> fn(&FitnessEval) -> bool {
+                    crate::ttd::fitness::is_valid_graph
+                }
+            }
+            let mut m = machine(|_| None);
+            m.eval_fitness = Some(Box::new(FailsOnRefined));
+            let merged = m.run(&make_inputs()).await.expect("a lost score is not a lost draft");
+            assert_eq!(merged, "d0++ d1++ d2++ d3++ d4++");
+            let lost = m.config.degradation_sink.drain();
+            assert_eq!(lost.len(), 1, "{lost:?}");
+            assert!(lost[0].contains("trajectory 2 final re-score"), "{lost:?}");
+        }
+
+        /// Gap resolve asks again when the first reply is unusable. A refusal of
+        /// that second call must come up typed too, not as a heuristic draft.
+        #[tokio::test]
+        async fn refused_second_resolve_call_is_reported() {
+            use crate::ttd::artifact::{ArgumentationGraph, SynthesisArtifact};
+            use crate::ttd::stages::{graph::*, synthesis::*};
+            use crate::ttd::term_sheet::PromptProfile;
+
+            struct RefusesSecond(AtomicUsize);
+            #[async_trait]
+            impl AgentExecutor for RefusesSecond {
+                async fn execute(
+                    &self,
+                    _a: &base::identity::AgentId,
+                    _i: &str,
+                    _m: &str,
+                    _t: &str,
+                ) -> base::AlzinaResult<String> {
+                    match self.0.fetch_add(1, Ordering::SeqCst) {
+                        0 => Ok("no xml here".into()),
+                        _ => Err(AlzinaError::AccountRejected("HTTP 402".into())),
+                    }
+                }
+            }
+            let c = TtdConfig::default();
+            let f = FitnessEval::new(vec![]);
+            let gaps = [IdentifiedGap { description: "g".into(), query: "q".into() }];
+            let hits = [RetrievedContext { source_id: "s".into(), content: "c".into(), section: None }];
+            let profile = PromptProfile::V3LitReviewLong;
+
+            let ex: Arc<dyn AgentExecutor> = Arc::new(RefusesSecond(AtomicUsize::new(0)));
+            let graph = ArgumentationGraph::new("s", "r", "q", "m", "v");
+            let stage1 = GraphGapResolve { agent_id: "a".into(), model: "m".into(), profile }
+                .resolve(&graph, &f, &gaps, &hits, &ex, &c)
+                .await;
+            assert!(matches!(&stage1, Err(e) if e.is_account_rejected()), "{stage1:?}");
+
+            let ex: Arc<dyn AgentExecutor> = Arc::new(RefusesSecond(AtomicUsize::new(0)));
+            let synthesis = SynthesisArtifact::new("s", "r", "q", "m", "v");
+            let stage2 = SynthesisGapResolve { agent_id: "a".into(), model: "m".into(), profile }
+                .resolve(&synthesis, &f, &gaps, &hits, &ex, &c)
+                .await;
+            assert!(matches!(&stage2, Err(e) if e.is_account_rejected()), "{stage2:?}");
+        }
+
+        /// The judges turn an ordinary failure into "no score". A refused account
+        /// must come up typed instead, after one call, in every stage and dialect.
+        #[tokio::test]
+        async fn every_judge_reports_a_refused_account() {
+            use crate::ttd::artifact::{ArgumentationGraph, SynthesisArtifact};
+            use crate::ttd::stages::{graph::*, narrative::*, synthesis::*};
+            use crate::ttd::term_sheet::PromptProfile;
+
+            struct Refuses(Arc<AtomicUsize>);
+            #[async_trait]
+            impl AgentExecutor for Refuses {
+                async fn execute(
+                    &self,
+                    _a: &base::identity::AgentId,
+                    _i: &str,
+                    _m: &str,
+                    _t: &str,
+                ) -> base::AlzinaResult<String> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Err(AlzinaError::AccountRejected("HTTP 402".into()))
+                }
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let ex: Arc<dyn AgentExecutor> = Arc::new(Refuses(calls.clone()));
+            let c = TtdConfig::default();
+            let graph = ArgumentationGraph::new("s", "r", "q", "m", "v");
+            let synthesis = SynthesisArtifact::new("s", "r", "q", "m", "v");
+            let text = "draft".to_string();
+            for profile in [PromptProfile::V1Delphi, PromptProfile::V3LitReviewLong] {
+                let (agent_id, model) = ("a".to_string(), "m".to_string());
+                let graph_judge = GraphEvalFitness {
+                    agent_id, model, profile, panel_ids: Default::default(),
+                };
+                let mut synthesis_judge = SynthesisEvalFitness::new("a", "m");
+                synthesis_judge.profile = profile;
+                let mut narrative_judge = NarrativeEvalFitness::new("a", "m");
+                narrative_judge.profile = profile;
+                calls.store(0, Ordering::SeqCst);
+                let results = [
+                    graph_judge.evaluate(&graph, &ex, &c).await,
+                    synthesis_judge.evaluate(&synthesis, &ex, &c).await,
+                    narrative_judge.evaluate(&text, &ex, &c).await,
+                ];
+                for (i, result) in results.iter().enumerate() {
+                    assert!(
+                        matches!(result, Err(e) if e.is_account_rejected()),
+                        "{profile:?} stage {}: {result:?}",
+                        i + 1
+                    );
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), 3, "one call per judge");
+            }
+        }
+
+        /// Every real refinement step must hand the refusal up typed and after
+        /// one call, or the machine cannot tell it from an ordinary failure.
+        #[tokio::test]
+        async fn every_stage_step_reports_a_refused_account() {
+            use crate::ttd::artifact::ArgumentationGraph;
+            use crate::ttd::stages::{graph::*, narrative::*, synthesis::*};
+
+            struct Refuses(Arc<AtomicUsize>);
+            #[async_trait]
+            impl AgentExecutor for Refuses {
+                async fn execute(
+                    &self,
+                    _a: &base::identity::AgentId,
+                    _i: &str,
+                    _m: &str,
+                    _t: &str,
+                ) -> base::AlzinaResult<String> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Err(AlzinaError::AccountRejected("HTTP 402".into()))
+                }
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let ex: Arc<dyn AgentExecutor> = Arc::new(Refuses(calls.clone()));
+            let (a, mo) = (|| "a".to_string(), || "m".to_string());
+            let profile = crate::ttd::term_sheet::PromptProfile::V3LitReviewLong;
+            // Without this flag the narrative critique makes no call at all.
+            let c = TtdConfig { resolve_without_retrieval: true, ..TtdConfig::default() };
+            let f = FitnessEval::new(vec![]);
+            let gaps = [IdentifiedGap { description: "g".into(), query: "q".into() }];
+            let hits = [RetrievedContext { source_id: "arxiv:2105.14103".into(), content: "c".into(), section: None }];
+            let graph = ArgumentationGraph::new("s", "r", "q", "m", "v");
+            let syn = parse_synthesis_xml(
+                r#"<synthesis><narrative>N</narrative><claims><claim id="C1"><text>T.</text><sources><source id="arxiv:2105.14103"/></sources></claim></claims></synthesis>"#,
+                "m", "v", profile,
+            ).unwrap();
+            let text = "draft".to_string();
+
+            let errors = [
+                GraphGapIdentify { agent_id: a(), model: mo(), profile }
+                    .identify(&graph, &f, &ex, &c).await.unwrap_err(),
+                GraphGapResolve { agent_id: a(), model: mo(), profile }
+                    .resolve(&graph, &f, &gaps, &hits, &ex, &c).await.unwrap_err(),
+                SynthesisGapIdentify { agent_id: a(), model: mo(), profile }
+                    .identify(&syn, &f, &ex, &c).await.unwrap_err(),
+                SynthesisGapResolve { agent_id: a(), model: mo(), profile }
+                    .resolve(&syn, &f, &gaps, &hits, &ex, &c).await.unwrap_err(),
+                NarrativeCritique { agent_id: a(), model: mo(), synthesis: syn.clone(), profile }
+                    .identify(&text, &f, &ex, &c).await.unwrap_err(),
+                NarrativeRefine { agent_id: a(), model: mo(), synthesis: syn.clone(), profile, plan: None }
+                    .resolve(&text, &f, &gaps, &hits, &ex, &c).await.unwrap_err(),
+            ];
+            for (i, e) in errors.iter().enumerate() {
+                assert!(e.is_account_rejected(), "step {i}: {e:?}");
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 6, "one call per step");
+        }
     }
 }

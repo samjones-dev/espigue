@@ -41,3 +41,11 @@ pub enum TtdError {
     #[error("parse failed: {0}")]
     ParseFailed(String),
 }
+
+impl TtdError {
+    /// True when the model account itself was refused (bad key, no credit).
+    /// No sibling or later call can succeed, so the whole run must end.
+    pub fn is_account_rejected(&self) -> bool {
+        matches!(self, TtdError::Executor(AlzinaError::AccountRejected(_)))
+    }
+}
