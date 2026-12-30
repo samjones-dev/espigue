@@ -176,8 +176,14 @@ pub struct ArxivConfig {
     pub ar5iv_base_url: String,
     /// Min duration between requests. Default 500ms (~2 req/sec).
     pub min_interval_ms: u64,
-    /// Per-request timeout in seconds. Default 15.
+    /// Per-request timeout in seconds, for searches. Default 15.
     pub timeout_secs: u64,
+    /// How long a full-text download may bring nothing, in seconds. This covers
+    /// the wait for the connection too. Default 30.
+    pub fulltext_silence_secs: u64,
+    /// How long a full-text download may take in all, in seconds. Default 180,
+    /// the time a run waits for the full texts of its first papers.
+    pub fulltext_timeout_secs: u64,
     /// Max search results to return. Default 10.
     pub limit: usize,
     /// User-Agent header. arxiv etiquette requires identification.
@@ -191,6 +197,8 @@ impl Default for ArxivConfig {
             ar5iv_base_url: "https://ar5iv.labs.arxiv.org".into(),
             min_interval_ms: 500,
             timeout_secs: 15,
+            fulltext_silence_secs: 30,
+            fulltext_timeout_secs: 180,
             limit: 10,
             user_agent: "alzina/0.1 (mailto:sam@axiotic.ai)".into(),
         }
@@ -201,6 +209,9 @@ impl Default for ArxivConfig {
 /// Owns a `reqwest::Client` + rate-limit state.
 pub struct ArxivClient {
     client: reqwest::Client,
+    /// For full texts: a page can be over a megabyte, so a slow line needs
+    /// longer than a search does.
+    fulltext_client: reqwest::Client,
     config: ArxivConfig,
     /// Wall-clock instant of the last outbound request. `tokio::sync::Mutex`
     /// so it is held safely across await points.
@@ -221,18 +232,24 @@ fn search_err(message: impl Into<String>, reason: impl Into<String>) -> AlzinaEr
 impl ArxivClient {
     /// Construct with explicit config.
     pub fn new(config: ArxivConfig) -> AlzinaResult<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(config.timeout_secs))
-            .user_agent(&config.user_agent)
-            .build()
-            .map_err(|e| {
+        let built = |client: reqwest::ClientBuilder| {
+            client.user_agent(&config.user_agent).build().map_err(|e| {
                 search_err(
                     format!("reqwest client build: {e}"),
                     format!("reqwest client build failed: {e}"),
                 )
-            })?;
+            })
+        };
+        let secs = std::time::Duration::from_secs;
+        let client = built(reqwest::Client::builder().timeout(secs(config.timeout_secs)))?;
+        let fulltext_client = built(
+            reqwest::Client::builder()
+                .read_timeout(secs(config.fulltext_silence_secs))
+                .timeout(secs(config.fulltext_timeout_secs)),
+        )?;
         Ok(Self {
             client,
+            fulltext_client,
             config,
             last_request_at: tokio::sync::Mutex::new(None),
         })
@@ -403,7 +420,7 @@ impl ArxivClient {
         );
 
         let resp = self
-            .client
+            .fulltext_client
             .get(&url)
             .send()
             .await
@@ -608,6 +625,7 @@ mod tests {
             timeout_secs: 10,
             limit: 10,
             user_agent: "test-agent/0.1".into(),
+            ..ArxivConfig::default()
         }
     }
 
@@ -733,6 +751,57 @@ mod tests {
     }
 
     // ── Test 4: rate-limit enforced between calls ──────────────────────────
+
+    /// Serve one page of `total` pieces, one every 400 ms, and send only the
+    /// first `sent` of them. Returns what the client made of it, and how long it
+    /// took. A search may take 1 second, and a download may be silent for 1
+    /// second and take 3 in all.
+    async fn download(total: usize, sent: usize) -> (AlzinaResult<ArxivFullText>, f32) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = ArxivClient::new(ArxivConfig {
+            ar5iv_base_url: format!("http://{}", listener.local_addr().unwrap()),
+            min_interval_ms: 0,
+            timeout_secs: 1,
+            fulltext_silence_secs: 1,
+            fulltext_timeout_secs: 3,
+            ..ArxivConfig::default()
+        })
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 4096]).await;
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", total * 5);
+            let _ = socket.write_all(head.as_bytes()).await;
+            for _ in 0..sent {
+                let _ = socket.write_all(b"piece").await;
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            }
+            std::future::pending::<()>().await;
+        });
+        let started = std::time::Instant::now();
+        let page = client.fetch_fulltext("2401.00001", "").await;
+        server.abort();
+        (page, started.elapsed().as_secs_f32())
+    }
+
+    #[tokio::test]
+    async fn a_download_goes_on_while_data_still_comes() {
+        let (page, _) = download(5, 5).await;
+        assert_eq!(page.expect("slow, but never silent").body, "piece".repeat(5));
+    }
+
+    #[tokio::test]
+    async fn a_silent_download_ends_early() {
+        let (page, secs) = download(5, 1).await;
+        assert!(page.is_err() && secs < 2.5, "ended after {secs} s");
+    }
+
+    #[tokio::test]
+    async fn an_endless_download_ends_at_the_overall_limit() {
+        let (page, secs) = download(100, 100).await;
+        assert!(page.is_err() && (2.5..6.0).contains(&secs), "ended after {secs} s");
+    }
 
     #[tokio::test]
     async fn rate_limit_enforced_between_calls() {
