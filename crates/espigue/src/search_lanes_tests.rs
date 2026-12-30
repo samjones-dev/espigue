@@ -658,3 +658,57 @@ async fn similarity_orders_hits_unless_a_reranker_did() {
     let (hits, _, _) = run_three_lane_fusion(&r.ctx, query, 10, RetrievalPolicy::Live).await;
     assert_eq!(ids(&hits)[0], "arxiv:2401.00001");
 }
+
+// ── Lost searches are counted and told ─────────────────────────────────────
+
+/// Stage 0, the first search and the gaps all count. A few losses are a note,
+/// and more than half of one service's searches makes the review degraded.
+#[tokio::test]
+async fn lost_searches_are_counted_for_each_service() {
+    // One slot each: every later search finds the budget spent.
+    let r = rig(1).await;
+    assert_eq!(lost_searches(&r.ctx.gateway), (false, None));
+    mount_arxiv(&r.arxiv, feed(FIVE_PAPERS)).await;
+    mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
+
+    // Stage 0: one search answered, then the citation lists find no slot left.
+    search::explore_from_queries(
+        "bee dance",
+        &["bee dance".to_string()],
+        &search::ExploreConfig::default(),
+        &r.ctx.s2_client,
+        &r.ctx.gateway,
+        &r.ctx.lit_pool,
+        &r.ctx.lit_store,
+        r.ctx.embedder.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        r.ctx.gateway.search_tally(search::Endpoint::S2),
+        search::SearchTally { asked: 2, lost: 1 }
+    );
+    // A gap both services answer: arXiv with its one slot, the other from memory.
+    run_three_lane_fusion(&r.ctx, "bee dance", 10, RetrievalPolicy::Live).await;
+    let (degraded, note) = lost_searches(&r.ctx.gateway);
+    assert!(!degraded);
+    assert!(note.unwrap().starts_with("1 of 3 Semantic Scholar look-ups got no answer"));
+
+    // Two more gaps that nobody answers.
+    for query in ["bee foraging", "bee hive"] {
+        run_three_lane_fusion(&r.ctx, query, 10, RetrievalPolicy::Live).await;
+    }
+    let (degraded, note) = lost_searches(&r.ctx.gateway);
+    assert!(degraded);
+    let note = note.unwrap();
+    assert!(note.starts_with("2 of 3 arXiv look-ups and 3 of 5 Semantic Scholar look-ups"), "{note}");
+}
+
+/// Losing one query of several does not degrade the first search by itself.
+#[test]
+fn a_lane_speaks_up_only_when_it_lost_more_than_half() {
+    let errors = |n| vec!["429".to_string(); n];
+    assert_eq!(live_lane_notice("arXiv", 8, 20, &errors(4)), None);
+    let notice = live_lane_notice("arXiv", 8, 20, &errors(5)).unwrap();
+    assert_eq!(notice, "arXiv search failed for 5 of 8 queries: 429");
+    assert_eq!(live_lane_notice("arXiv", 1, 0, &errors(0)), None);
+}

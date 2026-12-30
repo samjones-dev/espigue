@@ -1334,10 +1334,12 @@ fn any_of(parts: &[&str]) -> String {
     }
 }
 
-/// What a live lane says about its losses, or `None` when it has none.
+/// What a live lane says about its losses, or `None` when they are few.
 ///
 /// One query with no match is an ordinary answer. Several queries that all
-/// match nothing mean the service or the queries are at fault.
+/// match nothing mean the service or the queries are at fault. When half or
+/// more were answered, the count at the end of the run is enough: see
+/// [`lost_searches`].
 fn live_lane_notice(
     service: &str,
     n_queries: usize,
@@ -1348,6 +1350,7 @@ fn live_lane_notice(
         [] if n_papers == 0 && n_queries > 1 => {
             Some(format!("{service} found nothing for any of {n_queries} queries"))
         }
+        lost if lost.len() * 2 <= n_queries => None,
         [] => None,
         [first, ..] if n_queries == 1 => Some(format!("{service} search failed: {first}")),
         [first, ..] => Some(format!(
@@ -1355,6 +1358,35 @@ fn live_lane_notice(
             errors.len()
         )),
     }
+}
+
+/// What the services left unanswered over the whole run, and whether that makes
+/// the review degraded.
+///
+/// It does when one service left more than half of its searches unanswered: the
+/// review was then built mostly without that service, and a reader should know
+/// before trusting what it says is missing from the literature. Fewer losses
+/// are a note, because other searches and the local corpus overlap them.
+fn lost_searches(gateway: &search::LitGateway) -> (bool, Option<String>) {
+    let mut degraded = false;
+    let mut parts = Vec::new();
+    for (service, endpoint) in [
+        ("arXiv", search::Endpoint::ArxivSearch),
+        ("Semantic Scholar", search::Endpoint::S2),
+    ] {
+        let tally = gateway.search_tally(endpoint);
+        if tally.lost > 0 {
+            parts.push(format!("{} of {} {service} look-ups", tally.lost, tally.asked));
+            degraded |= tally.lost * 2 > tally.asked;
+        }
+    }
+    let note = (!parts.is_empty()).then(|| {
+        format!(
+            "{} got no answer (refused, failed, too slow or over the run's limit)",
+            parts.join(" and ")
+        )
+    });
+    (degraded, note)
 }
 
 /// arxiv lane — returns arXiv's own first `top_k` hits in arXiv's order, and
@@ -1389,15 +1421,23 @@ async fn run_arxiv_lane_for_synthesize(
             .await
     };
     let by_id = |p: &search::ArxivResult| p.arxiv_id.clone();
-    let forms: Vec<_> = queries.iter().filter_map(|q| search::ArxivQuery::from_text(q)).collect();
+    let forms: Vec<_> = queries
+        .iter()
+        .filter_map(|q| search::ArxivQuery::from_text(q).map(|form| (q.as_str(), form)))
+        .collect();
 
     let mut errors: Vec<String> = Vec::new();
     let mut strict = Vec::new();
     for shared in forms.chunks(ARXIV_QUERIES_PER_CALL) {
-        let parts: Vec<&str> = shared.iter().map(|f| f.strict.as_str()).collect();
+        let parts: Vec<&str> = shared.iter().map(|(_, f)| f.strict.as_str()).collect();
         match in_time(deadline, ask(any_of(&parts))).await {
             Ok(papers) => strict.push(papers),
-            Err(e) => errors.extend(shared.iter().map(|_| e.clone())),
+            Err(e) => {
+                for (query, _) in shared {
+                    tracing::warn!(query = %query, error = %e, "arXiv search lost");
+                    errors.push(e.clone());
+                }
+            }
         }
     }
     let mut arxiv_results = search::merge_ranked(strict, by_id);
@@ -1405,20 +1445,27 @@ async fn run_arxiv_lane_for_synthesize(
     // failure is not a lack of matches, so it does not set this off.
     if errors.is_empty() && arxiv_results.len() < ARXIV_ENOUGH.min(top_k) {
         let mut broad = Vec::new();
-        let forms: Vec<&str> = forms.iter().filter_map(|f| f.broad.as_deref()).collect();
+        let forms: Vec<(&str, &str)> =
+            forms.iter().filter_map(|(q, f)| Some((*q, f.broad.as_deref()?))).collect();
         for shared in forms.chunks(ARXIV_QUERIES_PER_CALL) {
-            match in_time(deadline, ask(any_of(shared))).await {
+            let parts: Vec<&str> = shared.iter().map(|(_, broad)| *broad).collect();
+            match in_time(deadline, ask(any_of(&parts))).await {
                 Ok(papers) => broad.push(papers),
-                Err(e) => errors.extend(shared.iter().map(|_| e.clone())),
+                Err(e) => {
+                    for (query, _) in shared {
+                        tracing::warn!(query = %query, error = %e, "arXiv any-term search lost");
+                        errors.push(e.clone());
+                    }
+                }
             }
         }
         arxiv_results.extend(search::merge_ranked(broad, by_id));
         arxiv_results = search::merge_ranked(vec![arxiv_results], by_id);
     }
-    let notice = live_lane_notice("arXiv", queries.len(), arxiv_results.len(), &errors);
-    if let Some(notice) = &notice {
-        tracing::warn!(notice = %notice, "synthesize: arxiv lane lost ground");
+    for i in 0..queries.len() {
+        gateway.record_search(Endpoint::ArxivSearch, i >= errors.len());
     }
+    let notice = live_lane_notice("arXiv", queries.len(), arxiv_results.len(), &errors);
     tracing::info!(
         target: "ttd_perf",
         n_results = arxiv_results.len(),
@@ -1466,16 +1513,18 @@ async fn run_s2_lane_for_synthesize(
                 s2_client.search_papers(query, limit).await.map_err(|e| e.into_retry_advice())
             })
         });
-        match in_time(deadline, answer).await {
+        let answer = in_time(deadline, answer).await;
+        gateway.record_search(search::Endpoint::S2, answer.is_ok());
+        match answer {
             Ok(papers) => answers.push(papers),
-            Err(e) => errors.push(e),
+            Err(e) => {
+                tracing::warn!(query = %query, error = %e, "Semantic Scholar search lost");
+                errors.push(e);
+            }
         }
     }
     let papers = search::merge_ranked(answers, |p| p.s2_id.clone());
     let notice = live_lane_notice("Semantic Scholar", queries.len(), papers.len(), &errors);
-    if let Some(notice) = &notice {
-        tracing::warn!(notice = %notice, "synthesize: S2 lane lost ground");
-    }
 
     let hits = papers
         .iter()
@@ -2137,6 +2186,11 @@ async fn run_engine_and_finish(
     // C3: engine-internal degradations flip the run degraded and append their
     // reasons — never replacing the notices above.
     let (degraded, notice) = fold_engine_degradations(degraded, notice, &engine_degradations);
+    let (mostly_lost, searches_note) = lost_searches(&ctx.gateway);
+    let (degraded, notice) = match searches_note {
+        Some(note) if mostly_lost => fold_engine_degradations(degraded, notice, &[note]),
+        note => fold_note(degraded, notice, note),
+    };
     let (degraded, notice) = match coverage_notice {
         Some(c) if !degraded => (true, format!("⚠ Synthesis degraded: {c}")),
         Some(c) => (degraded, format!("{notice}; {c}")),

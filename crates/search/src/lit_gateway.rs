@@ -241,6 +241,13 @@ pub struct GatewaySnapshot {
     pub backoffs: usize,
 }
 
+/// Searches a run wanted from one service, and how many got no answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchTally {
+    pub asked: usize,
+    pub lost: usize,
+}
+
 // ── Search memo ──────────────────────────────────────────────────────────────
 
 /// Search answers already fetched this run, by normalised query.
@@ -285,6 +292,7 @@ pub struct LitGateway {
     /// Single-flight: keys currently being fetched. A second caller asking
     /// for the same key gets `false` from `begin_flight` and should skip.
     in_flight: StdMutex<HashSet<String>>,
+    tallies: StdMutex<HashMap<Endpoint, SearchTally>>,
     /// arXiv searches answered this run.
     pub arxiv_searches: SearchMemo<crate::arxiv::ArxivResult>,
     /// Semantic Scholar searches answered this run, shared by Stage 0 and the
@@ -320,6 +328,7 @@ impl LitGateway {
             pdf: Lane::new(PDF_DELAY, pdf_budget),
             backoffs: StdMutex::new(0),
             in_flight: StdMutex::new(HashSet::new()),
+            tallies: StdMutex::new(HashMap::new()),
             arxiv_searches: SearchMemo::default(),
             s2_searches: SearchMemo::default(),
         }
@@ -432,6 +441,20 @@ impl LitGateway {
             "{} failed after {MAX_RETRIES} attempts: {last_err}",
             endpoint.label()
         ))
+    }
+
+    /// Note whether a wanted search or lookup got an answer. Refusals, faults, a
+    /// spent budget and a missed deadline all count as lost.
+    pub fn record_search(&self, endpoint: Endpoint, answered: bool) {
+        let mut tallies = self.tallies.lock().unwrap();
+        let tally = tallies.entry(endpoint).or_default();
+        tally.asked += 1;
+        tally.lost += usize::from(!answered);
+    }
+
+    /// What [`record_search`](Self::record_search) has counted for `endpoint`.
+    pub fn search_tally(&self, endpoint: Endpoint) -> SearchTally {
+        self.tallies.lock().unwrap().get(&endpoint).copied().unwrap_or_default()
     }
 
     /// One outside call, retried with [`with_backoff`](Self::with_backoff).

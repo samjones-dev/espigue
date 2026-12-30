@@ -206,6 +206,7 @@ async fn cached_search_papers(
         })
         .await;
 
+    gateway.record_search(Endpoint::S2, result.is_ok());
     match result {
         Ok(papers) => {
             // Cache each paper individually (put_if_absent).
@@ -251,6 +252,7 @@ async fn cached_get_citations(
     match gateway.acquire(Endpoint::S2).await {
         Acquire::BudgetExhausted => {
             stats.budget_exhausted = true;
+            gateway.record_search(Endpoint::S2, false);
             stats.notes.push(format!("S2 budget exhausted fetching citations for {paper_id}"));
             return vec![];
         }
@@ -268,6 +270,7 @@ async fn cached_get_citations(
         })
         .await;
 
+    gateway.record_search(Endpoint::S2, result.is_ok());
     match result {
         Ok(papers) => {
             if let Ok(payload) = serde_json::to_string(&papers) {
@@ -316,6 +319,7 @@ async fn cached_get_references(
     match gateway.acquire(Endpoint::S2).await {
         Acquire::BudgetExhausted => {
             stats.budget_exhausted = true;
+            gateway.record_search(Endpoint::S2, false);
             stats.notes.push(format!("S2 budget exhausted fetching references for {paper_id}"));
             return vec![];
         }
@@ -333,6 +337,7 @@ async fn cached_get_references(
         })
         .await;
 
+    gateway.record_search(Endpoint::S2, result.is_ok());
     match result {
         Ok(papers) => {
             if let Ok(payload) = serde_json::to_string(&papers) {
@@ -402,6 +407,7 @@ async fn cached_get_papers_batch(
     match gateway.acquire(Endpoint::S2).await {
         Acquire::BudgetExhausted => {
             stats.budget_exhausted = true;
+            gateway.record_search(Endpoint::S2, false);
             stats
                 .notes
                 .push(format!("S2 budget exhausted in batch fetch of {} papers", uncached_ids.len()));
@@ -421,6 +427,7 @@ async fn cached_get_papers_batch(
         })
         .await;
 
+    gateway.record_search(Endpoint::S2, batch_result.is_ok());
     match batch_result {
         Ok(fetched) => {
             for (j, maybe_paper) in fetched.into_iter().enumerate() {
