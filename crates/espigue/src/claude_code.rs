@@ -1,7 +1,7 @@
 //! Claude Code executor — a development backend that runs generation through
 //! the local `claude` CLI, on whatever account that CLI is logged in to.
 //!
-//! Every call is one `claude -p` process: prompt on stdin, JSON result on
+//! Every call is one `claude -p` process: prompt on stdin, JSON events on
 //! stdout. Tools, MCP servers, settings files and CLAUDE.md are all switched
 //! off, so the model sees the engine's prompt plus the CLI's own short preamble
 //! and nothing from the user's setup.
@@ -49,14 +49,19 @@ pub struct ClaudeCodeExecutor {
 struct Failure {
     message: String,
     retry: bool,
+    /// The login or the plan was refused, so no other call can succeed either.
+    account: bool,
 }
 
 impl Failure {
     fn retry(message: impl Into<String>) -> Self {
-        Self { message: message.into(), retry: true }
+        Self { message: message.into(), retry: true, account: false }
     }
     fn fatal(message: impl Into<String>) -> Self {
-        Self { message: message.into(), retry: false }
+        Self { message: message.into(), retry: false, account: false }
+    }
+    fn account(message: impl Into<String>) -> Self {
+        Self { message: message.into(), retry: false, account: true }
     }
 }
 
@@ -89,6 +94,9 @@ impl ClaudeCodeExecutor {
                     tokio::time::sleep(self.backoff_base * 2u32.pow(attempt - 1)).await;
                     attempt += 1;
                 }
+                Err(f) if f.account => {
+                    return Err(AlzinaError::AccountRejected(format!("Claude Code {task}: {}", f.message)));
+                }
                 Err(f) => return Err(err(format!("{} (attempt {attempt})", f.message))),
             }
         }
@@ -98,7 +106,9 @@ impl ClaudeCodeExecutor {
         let mut cmd = Command::new(&self.program);
         cmd.args(["-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence"])
             .args(["--setting-sources", "", "--tools", ""])
-            .args(["--output-format", "json", "--effort", EFFORT])
+            // The event stream, not the lone result object: only the events
+            // carry the error codes that `account_refused` reads.
+            .args(["--output-format", "stream-json", "--verbose", "--effort", EFFORT])
             .args(["--model", model, "--system-prompt", system])
             .current_dir(std::env::temp_dir())
             .stdin(Stdio::piped())
@@ -140,6 +150,8 @@ impl ClaudeCodeExecutor {
                 snippet(if stderr.trim().is_empty() { &stdout } else { &stderr })
             )));
         };
+        let failed = reply.is_error || !output.status.success();
+        let account = failed && account_refused(&reply);
         let usage = reply.usage.unwrap_or_default();
         tracing::info!(
             target: "ttd_perf",
@@ -152,13 +164,41 @@ impl ClaudeCodeExecutor {
             stop_reason = reply.stop_reason.as_deref().unwrap_or(""),
             "ttd_perf: claude code call"
         );
-        check_reply(reply.is_error || !output.status.success(), reply.stop_reason.as_deref(), reply.result)
+        if account {
+            let text = snippet(reply.result.as_deref().unwrap_or_default());
+            return Err(Failure::account(format!("CLI error: {text}")));
+        }
+        check_reply(failed, reply.stop_reason.as_deref(), reply.result)
     }
 }
 
 impl Default for ClaudeCodeExecutor {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Whether a failed reply means that the login or the plan was refused.
+///
+/// The CLI names the cause in the `error` code of its last assistant event. A
+/// `rate_limit` code can be a short server throttle or a used-up plan; only the
+/// plan's own limit comes with a `rejected` rate-limit event. When neither
+/// settles it, fall back on the messages the CLI documents, matched from the
+/// start: the throttle message also contains the words "usage limit".
+fn account_refused(reply: &Reply) -> bool {
+    if matches!(reply.api_error_status, Some(401 | 402)) {
+        return true;
+    }
+    match reply.error_code.as_deref() {
+        Some("authentication_failed" | "oauth_org_not_allowed" | "account_on_hold" | "billing_error") => true,
+        Some("rate_limit") if reply.plan_limit_rejected => true,
+        Some("rate_limit") | None => {
+            let text = reply.result.as_deref().unwrap_or_default().trim_start();
+            ["You've hit your ", "Claude AI usage limit reached", "Not logged in", "Invalid API key", "Credit balance "]
+                .iter()
+                .any(|start| text.starts_with(start))
+        }
+        Some(_) => false,
     }
 }
 
@@ -170,13 +210,7 @@ fn check_reply(failed: bool, stop_reason: Option<&str>, result: Option<String>) 
         return Err(Failure::fatal(format!("model refused: {}", snippet(&text))));
     }
     if failed {
-        let lower = text.to_lowercase();
-        // Trying again cannot fix an exhausted plan or a missing login.
-        let fatal = ["limit reached", "usage limit", "hit your", "log in", "/login", "authenticat", "credit"]
-            .iter()
-            .any(|s| lower.contains(s));
-        let message = format!("CLI error: {}", snippet(&text));
-        return Err(if fatal { Failure::fatal(message) } else { Failure::retry(message) });
+        return Err(Failure::retry(format!("CLI error: {}", snippet(&text))));
     }
     if stop_reason == Some("max_tokens") {
         return Err(Failure::fatal("reply was cut off at the output token limit"));
@@ -220,6 +254,14 @@ struct Reply {
     total_cost_usd: Option<f64>,
     duration_ms: Option<u64>,
     usage: Option<Usage>,
+    /// HTTP status of the API error that ended the call, if one did.
+    api_error_status: Option<u16>,
+    /// `error` code of the last assistant event.
+    #[serde(skip)]
+    error_code: Option<String>,
+    /// The last rate-limit event said that the plan's limit refused the call.
+    #[serde(skip)]
+    plan_limit_rejected: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -231,16 +273,20 @@ struct Usage {
     output_tokens: u64,
 }
 
-/// The CLI prints one result object, or an array of events that ends with it.
+/// The CLI prints one JSON event per line. The other two shapes it can print, a
+/// lone result object and an array of events, are read as well.
 fn parse_reply(stdout: &str) -> Option<Reply> {
-    let mut value: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
-    if let Some(events) = value.as_array_mut() {
-        value = events.pop()?;
+    let mut events: Vec<serde_json::Value> =
+        stdout.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    if let [serde_json::Value::Array(inner)] = events.as_mut_slice() {
+        events = std::mem::take(inner);
     }
-    if value.get("type")?.as_str()? != "result" {
-        return None;
-    }
-    serde_json::from_value(value).ok()
+    let last = |kind: &str| events.iter().rev().find(|e| e["type"] == kind);
+    let mut reply: Reply = serde_json::from_value(last("result")?.clone()).ok()?;
+    reply.error_code = last("assistant").and_then(|e| e["error"].as_str()).map(String::from);
+    reply.plan_limit_rejected =
+        last("rate_limit_event").is_some_and(|e| e["rate_limit_info"]["status"] == "rejected");
+    Some(reply)
 }
 
 #[async_trait]
@@ -331,6 +377,70 @@ mod tests {
             let (dir, exec) = fake(&format!("cat >/dev/null; cat <<'EOF'\n{reply}\nEOF"));
             assert!(run(&exec, "hi").await.is_err());
             assert_eq!(calls(&dir).len(), 1, "{reply}");
+        }
+    }
+
+    async fn fails_with(stdout: &str) -> (AlzinaError, usize) {
+        let (dir, exec) = fake(&format!("cat >/dev/null; cat <<'EOF'\n{stdout}\nEOF\nexit 1"));
+        let err = exec.execute(&AgentId::new("t"), "hi", HAIKU, "test").await.unwrap_err();
+        (err, calls(&dir).len())
+    }
+
+    /// #11: a missing login or a used-up plan must end the run, so it is typed.
+    #[tokio::test]
+    async fn a_refused_login_or_plan_is_an_account_rejection() {
+        for stdout in [
+            // Structured signals, with a message that alone says nothing.
+            r#"{"type":"assistant","error":"authentication_failed"}
+{"type":"result","is_error":true,"result":"x"}"#,
+            r#"{"type":"assistant","error":"billing_error"}
+{"type":"result","is_error":true,"result":"x"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}
+{"type":"assistant","error":"rate_limit"}
+{"type":"result","is_error":true,"api_error_status":429,"result":"x"}"#,
+            r#"{"type":"result","is_error":true,"api_error_status":401,"result":"x"}"#,
+            // The result object alone: only the documented message is left.
+            r#"{"type":"result","is_error":true,"result":"You've hit your session limit · resets 3:45pm"}"#,
+            r#"{"type":"result","is_error":true,"result":"Not logged in · Please run /login"}"#,
+        ] {
+            let (err, calls) = fails_with(stdout).await;
+            assert!(matches!(err, AlzinaError::AccountRejected(_)), "{stdout}: {err:?}");
+            assert_eq!(calls, 1, "{stdout}");
+        }
+    }
+
+    /// A short server throttle is not the plan's limit, although its message
+    /// names it. It retries, and then costs one call, not the run.
+    #[tokio::test]
+    async fn a_throttle_or_an_outage_is_not_an_account_rejection() {
+        const THROTTLE: &str = "API Error: Server is temporarily limiting requests (not your usage limit)";
+        for stdout in [
+            format!(r#"{{"type":"result","is_error":true,"api_error_status":429,"result":"{THROTTLE}"}}"#),
+            format!(r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed"}}}}
+{{"type":"assistant","error":"rate_limit"}}
+{{"type":"result","is_error":true,"api_error_status":429,"result":"{THROTTLE}"}}"#),
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}
+{"type":"assistant","error":"server_error"}
+{"type":"result","is_error":true,"api_error_status":529,"result":"x"}"#.into(),
+        ] {
+            let (err, calls) = fails_with(&stdout).await;
+            assert!(matches!(err, AlzinaError::Orchestration(_)), "{stdout}: {err:?}");
+            assert_eq!(calls, 3, "{stdout}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_answer_is_read_from_the_event_stream() {
+        let events = [
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"type":"assistant","message":{}}"#,
+            r#"{"type":"result","is_error":false,"result":"ok"}"#,
+            r#"{"type":"system"}"#,
+        ];
+        for stdout in [events.join("\n"), format!("[{}]", events.join(","))] {
+            let (dir, exec) = fake(&format!("cat >/dev/null; cat <<'EOF'\n{stdout}\nEOF"));
+            assert_eq!(run(&exec, "hi").await.unwrap(), "ok");
+            assert!(calls(&dir)[0].contains("--output-format stream-json --verbose"));
         }
     }
 
