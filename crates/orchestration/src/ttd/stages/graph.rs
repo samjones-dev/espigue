@@ -326,7 +326,7 @@ pub(crate) fn verify_quote_status(quote: &str, source_text: &str) -> String {
 }
 
 /// Trim `text` and turn each run of whitespace into one space.
-fn collapse_whitespace(text: &str) -> String {
+pub(crate) fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

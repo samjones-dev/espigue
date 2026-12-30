@@ -604,6 +604,8 @@ pub struct SynthesisMerger {
     /// panel provenance. Tags each source header in the merger evidence so Opus
     /// down-weights weak sources on its own. Empty keeps the untagged baseline.
     pub tier_map: std::collections::BTreeMap<String, search::CredibilityTier>,
+    /// Reads the stored text of quoted papers that are not in the panel.
+    pub refresher: Option<Arc<dyn crate::ttd::engine::PanelRefresher>>,
 }
 
 impl SynthesisMerger {
@@ -620,7 +622,46 @@ impl SynthesisMerger {
             graph: None,
             panel_prose: Vec::new(),
             tier_map: std::collections::BTreeMap::new(),
+            refresher: None,
         }
+    }
+
+    pub fn with_refresher(
+        mut self,
+        refresher: Option<Arc<dyn crate::ttd::engine::PanelRefresher>>,
+    ) -> Self {
+        self.refresher = refresher;
+        self
+    }
+
+    /// The stored text of every paper that the candidates quote.
+    async fn quoted_texts(
+        &self,
+        candidates: &[SynthesisArtifact],
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut texts: std::collections::BTreeMap<String, String> =
+            self.panel_prose.iter().cloned().collect();
+        let others: std::collections::BTreeSet<&String> = candidates
+            .iter()
+            .flat_map(|c| &c.claims)
+            .flat_map(|c| &c.quotes)
+            .map(|q| &q.source)
+            .filter(|src| !texts.contains_key(*src))
+            .collect();
+        let others: Vec<String> = others.into_iter().cloned().collect();
+        if let Some(refresher) = self.refresher.as_ref().filter(|_| !others.is_empty()) {
+            match refresher.refresh(&others).await {
+                Ok(papers) => {
+                    texts.extend(papers.into_iter().map(|p| (p.expert_id.as_str().to_string(), p.prose)));
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    n_papers = others.len(),
+                    "merger: the stored text could not be read; quotes are shown without context"
+                ),
+            }
+        }
+        texts
     }
 
     pub fn with_profile(mut self, profile: PromptProfile) -> Self {
@@ -725,7 +766,6 @@ pub(crate) fn build_graph_evidence_with_sections(
     panel_prose: &[(String, String)],
     tier_map: &std::collections::BTreeMap<String, search::CredibilityTier>,
 ) -> String {
-    use std::collections::BTreeMap;
     /// Per-section char cap — generous enough to hold a method or ablation
     /// paragraph, bounded enough that ~10 papers stay within the merger budget.
     const MAX_SECTION_CHARS: usize = 3000;
@@ -733,6 +773,47 @@ pub(crate) fn build_graph_evidence_with_sections(
     /// guards against a pathological paper dumping its whole body.
     const MAX_SECTIONS_PER_SOURCE: usize = 3;
 
+    render_graph_evidence(graph, tier_map, |src, nodes| {
+        // Section context: the prose sections that contain this source's quotes.
+        let Some((_, prose)) = panel_prose.iter().find(|(id, _)| id == src) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        let sections = crate::ttd::plan::split_sections(prose);
+        let mut included: Vec<String> = Vec::new();
+        for (heading, body) in &sections {
+            if included.len() >= MAX_SECTIONS_PER_SOURCE {
+                break;
+            }
+            if included.contains(heading) {
+                continue;
+            }
+            let contains_quote = nodes.iter().any(|n| {
+                n.quote.as_deref().map_or(false, |q| {
+                    crate::ttd::stages::graph::verify_quote_status(q, body) == "verified"
+                })
+            });
+            if contains_quote {
+                let ctx: String = body.trim().chars().take(MAX_SECTION_CHARS).collect();
+                out.push_str(&format!(
+                    "\n  context section \"{heading}\":\n  {ctx}\n",
+                    heading = heading.trim(),
+                    ctx = ctx,
+                ));
+                included.push(heading.clone());
+            }
+        }
+        out
+    })
+}
+
+/// Each paper's verified graph quotes with their node ids, and `more` below them.
+fn render_graph_evidence(
+    graph: &ArgumentationGraph,
+    tier_map: &std::collections::BTreeMap<String, search::CredibilityTier>,
+    mut more: impl FnMut(&str, &[&crate::ttd::artifact::GraphNode]) -> String,
+) -> String {
+    use std::collections::BTreeMap;
     let mut by_source: BTreeMap<&str, Vec<&crate::ttd::artifact::GraphNode>> = BTreeMap::new();
     for node in &graph.nodes {
         let has_quote = node.quote.as_deref().map_or(false, |q| !q.trim().is_empty());
@@ -763,97 +844,112 @@ pub(crate) fn build_graph_evidence_with_sections(
                 quote = node.quote.as_deref().unwrap_or("").trim(),
             ));
         }
-        // Section context: the prose sections that contain this source's quotes.
-        let Some((_, prose)) = panel_prose.iter().find(|(id, _)| id.as_str() == *src) else {
-            continue;
-        };
-        let sections = crate::ttd::plan::split_sections(prose);
-        let mut included: Vec<String> = Vec::new();
-        for (heading, body) in &sections {
-            if included.len() >= MAX_SECTIONS_PER_SOURCE {
-                break;
-            }
-            if included.contains(heading) {
-                continue;
-            }
-            let contains_quote = nodes.iter().any(|n| {
-                n.quote.as_deref().map_or(false, |q| {
-                    crate::ttd::stages::graph::verify_quote_status(q, body) == "verified"
-                })
-            });
-            if contains_quote {
-                let ctx: String = body.trim().chars().take(MAX_SECTION_CHARS).collect();
-                out.push_str(&format!(
-                    "\n  context section \"{heading}\":\n  {ctx}\n",
-                    heading = heading.trim(),
-                    ctx = ctx,
-                ));
-                included.push(heading.clone());
-            }
-        }
+        out.push_str(&more(src, nodes));
     }
     out
 }
 
-/// Ceiling fix (bench run 4): quote evidence for candidate-cited sources with
-/// no verified-quote graph node.
+/// The merger's evidence: every verified graph quote, and every quote of the
+/// drafts with the stored text round it, grouped by paper.
 ///
-/// Stage-2 gap resolve authors verbatim quotes from retrieved full text, but
-/// the merger's evidence was graph-only, so it dropped those claims wholesale —
-/// run 4 lost its only multi-source material this way (12 claims pairing two
-/// gap-retrieved papers, neither in the graph). This builder carries the
-/// candidates' own quotes for such sources into the evidence, marked
-/// `retrieved (no graph node)` so the merger copies them with `source=` only.
+/// The drafts quote what gap searches found, also in graph papers, so a quote of
+/// theirs is often no node quote. The merger can only use what it sees here.
+/// Papers without a verified node are marked `retrieved (no graph node)`.
 ///
-/// Trust model: these quotes are model-authored, not DB-verified — the
-/// post-process `verify_synthesis_quotes` pass checks every merged quote
-/// against the cited source's STORED text, so a fabricated quote is stamped,
-/// never silently trusted. Source ids must pass `is_valid_source_id` (shape or
-/// panel lane): fabricated ids like `C14_synthesis_reference` stay out.
-/// Quotes are deduped per (source, text) and bounded.
-pub(crate) fn build_retrieved_evidence(
+/// `texts` holds the stored text of each quoted paper. A paper without one keeps
+/// its quotes and gets no context. Draft quotes are model-authored: the
+/// post-process check decides on each merged quote. Made-up ids stay out.
+pub(crate) fn build_merger_evidence(
     candidates: &[SynthesisArtifact],
-    graph_evidence_sources: &std::collections::BTreeSet<String>,
-    panel_ids: &std::collections::HashSet<String>,
+    graph: Option<&ArgumentationGraph>,
+    texts: &std::collections::BTreeMap<String, String>,
+    tier_map: &std::collections::BTreeMap<String, search::CredibilityTier>,
 ) -> String {
-    use std::collections::{BTreeMap, BTreeSet};
-    /// Quotes per source — enough to give the merger a real choice, bounded
-    /// against a degenerate candidate spamming one paper.
-    const MAX_QUOTES_PER_SOURCE: usize = 3;
-    /// Per-quote char cap. Gap-resolve quotes are sentence-length; the cap only
-    /// guards against a candidate dumping a paragraph. Truncation keeps the text
-    /// a substring of the source, so a copied truncated quote still verifies.
-    const MAX_QUOTE_CHARS: usize = 600;
+    use crate::ttd::stages::graph::collapse_whitespace;
+    use std::collections::BTreeMap;
 
-    let mut by_source: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-    for candidate in candidates {
-        for claim in &candidate.claims {
-            for quote in &claim.quotes {
-                let src = quote.source.trim();
-                let text = quote.text.trim();
-                if text.is_empty() || graph_evidence_sources.contains(src) {
-                    continue;
-                }
-                if !crate::ttd::term_sheet::is_valid_source_id(src, panel_ids) {
-                    continue;
-                }
-                if !seen.insert((src.to_string(), text.to_string())) {
-                    continue;
-                }
-                let quotes = by_source.entry(src.to_string()).or_default();
-                if quotes.len() < MAX_QUOTES_PER_SOURCE {
-                    quotes.push(text.chars().take(MAX_QUOTE_CHARS).collect());
-                }
-            }
+    let panel_ids = tier_map.keys().cloned().collect();
+    let mut by_source: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for quote in candidates.iter().flat_map(|c| &c.claims).flat_map(|c| &c.quotes) {
+        let (src, text) = (quote.source.trim(), collapse_whitespace(&quote.text));
+        if text.is_empty() || !crate::ttd::term_sheet::is_valid_source_id(src, &panel_ids) {
+            continue;
+        }
+        let quotes = by_source.entry(src).or_default();
+        if !quotes.contains(&text) {
+            quotes.push(text);
         }
     }
 
-    let mut out = String::new();
-    for (src, quotes) in &by_source {
-        out.push_str(&format!("### {src} — retrieved (no graph node)\n"));
-        for q in quotes {
+    // What the drafts add under a paper, below its node quotes.
+    let from_drafts = |src: &str, node_quotes: &[String]| {
+        let Some(quotes) = by_source.get(src) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        for q in quotes.iter().filter(|q| !node_quotes.iter().any(|n| n.contains(*q))) {
             out.push_str(&format!("- retrieved quote: \"{q}\"\n"));
+        }
+        out + &texts.get(src).map(|text| context_round(text, quotes)).unwrap_or_default()
+    };
+
+    let mut out = String::new();
+    let mut in_graph = std::collections::BTreeSet::new();
+    if let Some(graph) = graph {
+        out = render_graph_evidence(graph, tier_map, |src, nodes| {
+            in_graph.insert(src.to_string());
+            let quotes: Vec<String> =
+                nodes.iter().filter_map(|n| n.quote.as_deref()).map(collapse_whitespace).collect();
+            from_drafts(src, &quotes)
+        });
+    }
+    for src in by_source.keys().filter(|src| !in_graph.contains(**src)) {
+        out.push_str(&format!("### {src} — retrieved (no graph node)\n{}", from_drafts(src, &[])));
+    }
+    out
+}
+
+/// The stored text round each quote, by section, with overlapping parts joined.
+/// `quotes` have single spaces. One that is not in the text is passed over.
+fn context_round(text: &str, quotes: &[String]) -> String {
+    /// Text on each side of a quote: enough for the method or the result that
+    /// the quote is about.
+    const CONTEXT_CHARS: usize = 1000;
+
+    let mut sections = crate::ttd::plan::split_sections(text);
+    if sections.is_empty() {
+        sections.push(("text".into(), text.into()));
+    }
+    let mut left: Vec<&String> = quotes.iter().collect();
+    let mut out = String::new();
+    for (heading, body) in sections {
+        let body = crate::ttd::stages::graph::collapse_whitespace(&body);
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        left.retain(|q| {
+            let Some(at) = body.find(q.as_str()) else {
+                return true;
+            };
+            let (before, after) = (&body[..at], &body[at + q.len()..]);
+            // Cut at a space, so that no half word can be copied.
+            let start = before.char_indices().rev().nth(CONTEXT_CHARS).map_or(0, |(i, _)| {
+                before[i..].find(' ').map_or(at, |space| i + space + 1)
+            });
+            let end = after.char_indices().nth(CONTEXT_CHARS).map_or(after.len(), |(i, _)| {
+                after[..i].rfind(' ').unwrap_or(0)
+            });
+            parts.push((start, at + q.len() + end));
+            false
+        });
+        parts.sort_unstable();
+        let mut joined: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in parts {
+            match joined.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => joined.push((start, end)),
+            }
+        }
+        for (start, end) in joined {
+            out.push_str(&format!("\n  context section \"{heading}\":\n  {}\n", &body[start..end]));
         }
     }
     out
@@ -883,46 +979,11 @@ impl Merger<SynthesisArtifact> for SynthesisMerger {
         let (system, prompt) = match self.profile {
             PromptProfile::V2LitReview | PromptProfile::V3LitReviewLong => {
                 let candidate_refs: Vec<&SynthesisArtifact> = candidates.iter().collect();
-                // F14 (option B): give the Opus merger the FULL graph's verified
-                // quotes — it selects the relevant node per claim and authors the
-                // verbatim quote. Drafts no longer need to cite node ids (haiku
-                // does not — probe 23).
-                // Depth-probe B: section-widened evidence. With an empty panel
-                // this is byte-identical to build_graph_evidence (node anchors
-                // only) — the F14 fidelity path is unchanged.
-                let node_evidence = self
-                    .graph
-                    .as_ref()
-                    .map(|g| {
-                        build_graph_evidence_with_sections(g, &self.panel_prose, &self.tier_map)
-                    })
-                    .unwrap_or_default();
-                // Ceiling fix (bench run 4): append the candidates' own quotes
-                // for validly-shaped sources outside the graph evidence, so the
-                // merger keeps gap-retrieved claims instead of dropping them.
-                let graph_evidence_sources: std::collections::BTreeSet<String> = self
-                    .graph
-                    .as_ref()
-                    .map(|g| {
-                        g.nodes
-                            .iter()
-                            .filter(|n| {
-                                n.verification_status.as_deref() == Some("verified")
-                                    && n.quote.as_deref().map_or(false, |q| !q.trim().is_empty())
-                            })
-                            .map(|n| n.expert_id.as_str().to_string())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let panel_ids: std::collections::HashSet<String> =
-                    self.tier_map.keys().cloned().collect();
-                let retrieved_evidence =
-                    build_retrieved_evidence(candidates, &graph_evidence_sources, &panel_ids);
-                let node_evidence = if retrieved_evidence.is_empty() {
-                    node_evidence
-                } else {
-                    format!("{node_evidence}\n{retrieved_evidence}")
-                };
+                // The merger can only cite well what it can read: all verified
+                // graph quotes, and each draft quote with the text round it.
+                let texts = self.quoted_texts(candidates).await;
+                let node_evidence =
+                    build_merger_evidence(candidates, self.graph.as_ref(), &texts, &self.tier_map);
                 // Diagnostic: how much verified-quote evidence reached the merger,
                 // and how many draft node_refs survived (now informational only —
                 // the merger no longer depends on them).
@@ -999,8 +1060,8 @@ impl Merger<SynthesisArtifact> for SynthesisMerger {
                         union_distinct_sources = union_distinct,
                         graph_quote_sources,
                         retrieved_evidence_sources =
-                            retrieved_evidence.matches("### ").count(),
-                        retrieved_evidence_chars = retrieved_evidence.len(),
+                            node_evidence.matches("— retrieved (no graph node)").count(),
+                        draft_quotes_no_node = node_evidence.matches("- retrieved quote: ").count(),
                         "ttd_perf: merger-entry source breadth"
                     );
                 }
@@ -2746,7 +2807,8 @@ mod tests {
     // ║  protocol — the contract change is INTENDED under Skuld's T1 ruling.)    ║
     // ╚═══════════════════════════════════════════════════════════════════════╝
     mod retrieved_evidence {
-        use crate::ttd::artifact::{Claim, ClaimQuote, SynthesisArtifact};
+        use super::*;
+        use crate::ttd::artifact::{Claim, ClaimQuote};
 
         fn artifact_with_quotes(quotes: Vec<(&str, &str)>) -> SynthesisArtifact {
             SynthesisArtifact {
@@ -2792,63 +2854,104 @@ mod tests {
             }
         }
 
-        /// Ceiling fix: a validly-shaped non-graph source's quote is rendered,
-        /// marked retrieved; a graph-covered source's quote is not duplicated.
-        #[test]
-        fn non_graph_source_rendered_graph_source_excluded() {
-            let cand = artifact_with_quotes(vec![
-                ("arxiv:2605.04264", "persistent memory is turning agents stateful"),
-                ("arxiv:1111.11111", "already covered by a graph node"),
-            ]);
-            let graph_sources: std::collections::BTreeSet<String> =
-                ["arxiv:1111.11111".to_string()].into();
-            let out = super::super::build_retrieved_evidence(
-                &[cand],
-                &graph_sources,
-                &std::collections::HashSet::new(),
-            );
-            assert!(out.contains("### arxiv:2605.04264 — retrieved (no graph node)"));
-            assert!(out.contains("persistent memory is turning agents stateful"));
-            assert!(!out.contains("arxiv:1111.11111"));
+        fn build(cands: &[SynthesisArtifact], graph: Option<&ArgumentationGraph>, texts: &[(&str, &str)]) -> String {
+            let texts = texts.iter().map(|(id, t)| (id.to_string(), t.to_string())).collect();
+            super::super::build_merger_evidence(cands, graph, &texts, &Default::default())
         }
 
-        /// Fabricated ids (run 4: `C14_synthesis_reference`) never become
-        /// evidence; duplicate (source, text) pairs render once; per-source cap
-        /// holds.
+        /// Every draft quote is shown once with the text round it, whether the
+        /// paper is in the graph or not. A node quote is not listed twice.
         #[test]
-        fn junk_ids_excluded_dupes_and_cap_applied() {
-            let cands = vec![
-                artifact_with_quotes(vec![
-                    ("C14_synthesis_reference", "fabricated id quote"),
-                    ("arxiv:2604.19540", "q1"),
-                    ("arxiv:2604.19540", "q1"), // dupe
-                ]),
-                artifact_with_quotes(vec![
-                    ("arxiv:2604.19540", "q2"),
-                    ("arxiv:2604.19540", "q3"),
-                    ("arxiv:2604.19540", "q4"), // over the 3-per-source cap
-                ]),
+        fn each_draft_quote_comes_with_the_text_round_it() {
+            let mut graph = ArgumentationGraph::new("s", "r", "q", "m", "v");
+            graph.nodes.push(GraphNode {
+                id: "arxiv:1_n1".into(),
+                claim: "a claim".into(),
+                expert_id: "arxiv:1".into(),
+                quote: Some("Thaw is fast here.".into()),
+                verification_status: Some("verified".into()),
+            });
+            let cands = [
+                artifact_with_quotes(vec![("arxiv:1", "Thaw is fast"), ("arxiv:1", "Lakes  drain late."), ("arxiv:2", "Moss dries.")]),
+                artifact_with_quotes(vec![("arxiv:1", "Lakes drain late."), ("arxiv:3", "Not stored.")]),
             ];
-            let out = super::super::build_retrieved_evidence(
-                &cands,
-                &std::collections::BTreeSet::new(),
-                &std::collections::HashSet::new(),
-            );
-            assert!(!out.contains("fabricated id quote"));
-            assert_eq!(out.matches("retrieved quote:").count(), 3, "cap is 3 per source");
-            assert_eq!(out.matches("q1").count(), 1, "dupes render once");
+            let far = "Filler words. ".repeat(300);
+            let one = format!("## Start\n\nTold first. {far}\n## Results\n\n{far}Before it.\nThaw is fast here. After it. Lakes drain\nlate. {far}The end.");
+            let out = build(&cands, Some(&graph), &[("arxiv:1", &one), ("arxiv:2", "All else. Moss dries. And more.")]);
+
+            let (first, rest) = out.split_once("### arxiv:2 — retrieved (no graph node)\n").unwrap();
+            assert!(first.contains("### arxiv:1\n- node `arxiv:1_n1`"), "{first}");
+            assert_eq!(first.matches("- retrieved quote: ").count(), 1, "one is a node quote, one a repeat: {first}");
+            assert!(first.contains("- retrieved quote: \"Lakes drain late.\"\n"));
+            assert_eq!(first.matches("context section \"Results\"").count(), 1, "the two parts are joined: {first}");
+            assert!(first.contains("Before it. Thaw is fast here. After it. Lakes drain late. Filler"), "{first}");
+            assert!(!first.contains("Told first") && !first.contains("The end"), "only the text near a quote: {first}");
+            assert!(first.contains("\n  words. Filler") || first.contains("\n  Filler"), "cut at a space: {first}");
+
+            assert!(rest.contains("- retrieved quote: \"Moss dries.\"\n"));
+            assert!(rest.contains("All else. Moss dries. And more."), "{rest}");
+            assert!(rest.contains("### arxiv:3 — retrieved (no graph node)\n- retrieved quote: \"Not stored.\"\n"));
         }
 
-        /// No candidate quotes → empty string (merger evidence unchanged).
+        /// The window counts characters, not bytes, and never ends in a word.
         #[test]
-        fn no_quotes_yields_empty() {
-            let cand = artifact_with_quotes(vec![]);
-            let out = super::super::build_retrieved_evidence(
-                &[cand],
-                &std::collections::BTreeSet::new(),
-                &std::collections::HashSet::new(),
-            );
-            assert!(out.is_empty());
+        fn context_is_cut_between_words() {
+            let side = "déjà ".repeat(400);
+            let text = format!("## R\n{side}QUOTE, {side}");
+            let out = super::super::context_round(&text, &["QUOTE".to_string()]);
+            let body = out.trim().lines().last().unwrap().trim();
+            assert!(body.split(' ').all(|w| w == "déjà" || w == "QUOTE,"), "{body}");
+            assert!((1900..=2010).contains(&body.chars().count()), "{}", body.chars().count());
+        }
+
+        /// Fabricated ids (run 4: `C14_synthesis_reference`) never become evidence.
+        #[test]
+        fn junk_ids_and_empty_quotes_stay_out() {
+            let cand = artifact_with_quotes(vec![("C14_synthesis_reference", "fabricated id quote"), ("arxiv:1", " ")]);
+            assert_eq!(build(&[cand], None, &[]), "");
+        }
+
+        /// The merger reads papers outside the panel through the refresher. When
+        /// that fails, their quotes are still shown.
+        #[tokio::test]
+        async fn the_merger_fetches_the_text_of_quoted_papers() {
+            struct Store(bool, std::sync::Mutex<Vec<String>>);
+            #[async_trait]
+            impl crate::ttd::engine::PanelRefresher for Store {
+                async fn refresh(&self, ids: &[String]) -> Result<Vec<ExpertResponse>, String> {
+                    self.1.lock().unwrap().extend_from_slice(ids);
+                    let mut paper = make_expert_response();
+                    paper.expert_id = SourceId::new("arxiv:2");
+                    paper.prose = "## Method\nAll else. Moss dries. And more.".into();
+                    if self.0 { Ok(vec![paper]) } else { Err("locked".into()) }
+                }
+            }
+            struct Seen(std::sync::Mutex<String>);
+            #[async_trait]
+            impl AgentExecutor for Seen {
+                async fn execute(&self, _a: &base::identity::AgentId, prompt: &str, _m: &str, _t: &str) -> base::AlzinaResult<String> {
+                    *self.0.lock().unwrap() = prompt.to_string();
+                    Ok(NEW_SYNTHESIS.into())
+                }
+            }
+            for works in [true, false] {
+                let store = Arc::new(Store(works, Default::default()));
+                let seen = Arc::new(Seen(Default::default()));
+                let exec: Arc<dyn AgentExecutor> = seen.clone();
+                let cand = artifact_with_quotes(vec![("arxiv:2", "Moss dries."), ("arxiv:2105.14103", "thaw accelerates")]);
+                SynthesisMerger::new("a", "m", "v")
+                    .with_profile(PromptProfile::V2LitReview)
+                    .with_panel(&[make_expert_response()])
+                    .with_refresher(Some(store.clone()))
+                    .merge(&[cand], &exec, &make_config())
+                    .await
+                    .unwrap();
+                assert_eq!(*store.1.lock().unwrap(), ["arxiv:2"], "the panel paper is at hand");
+                let prompt = seen.0.lock().unwrap().clone();
+                assert!(prompt.contains("- retrieved quote: \"Moss dries.\""));
+                assert_eq!(prompt.contains("All else. Moss dries. And more."), works);
+                assert!(prompt.contains("Permafrost thaw accelerates under warming."), "panel text");
+            }
         }
     }
 

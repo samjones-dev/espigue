@@ -663,7 +663,8 @@ pub async fn run_engine_with_bib(
             config.profile,
             stage2_panel_ids, // F13: stage-2 panel ids for traceability_veto_synthesis
             stage2_panel,     // depth-probe B: prose for section-widened merger evidence
-            config.merger_model.as_deref(), // standalone OpenRouter merger slug override
+            config.merger_model.as_deref(), // standalone OpenRouter merger slug override,
+            config.panel_refresher.clone(),
         )?;
         let stage2_start = std::time::Instant::now();
         let merged_synthesis = stage2_machine.run(stage2_panel).await?;
@@ -1061,6 +1062,7 @@ fn build_synthesis_machine(
     panel_ids: std::collections::HashSet<String>, // F13: for traceability_veto_synthesis
     stage2_panel: &[ExpertResponse], // depth-probe B: prose for section-widened merger evidence
     merger_model_override: Option<&str>, // standalone OpenRouter: provider-shaped Opus slug
+    refresher: Option<Arc<dyn PanelRefresher>>, // stored text of quoted papers outside the panel
 ) -> Result<TtdMachine<SynthesisArtifact>, TtdError> {
     tracing::info!(
         target: "ttd_perf",
@@ -1113,7 +1115,8 @@ fn build_synthesis_machine(
             .with_profile(profile)
             .with_graph(graph)
             // Depth-probe B: stage-2 panel prose for section-widened evidence.
-            .with_panel(stage2_panel),
+            .with_panel(stage2_panel)
+            .with_refresher(refresher),
         ),
         // DISP-02: synthesis stage uses the injected retriever (not hardcoded Noop).
         // ArcRetriever boxes the Arc clone so TtdMachine.retriever stays Box<dyn Retriever>.
@@ -3139,5 +3142,57 @@ mod tests {
             "C3: a clean run must carry no degradations, got {:?}",
             result.degradations
         );
+    }
+
+    /// The merger reads a paper that a draft quotes and the panel lacks. The
+    /// merged reply quotes nothing, so no later step asks for that paper's text.
+    #[tokio::test]
+    async fn the_merger_gets_the_text_of_quoted_papers_outside_the_panel() {
+        struct Store;
+        #[async_trait]
+        impl PanelRefresher for Store {
+            async fn refresh(&self, ids: &[String]) -> Result<Vec<ExpertResponse>, String> {
+                let mut paper = stub_panel().remove(0);
+                paper.expert_id = SourceId::new("arxiv:2501.09999");
+                paper.prose = "## Method\nWe drained lakes. Moss dries. Then it rained.".into();
+                Ok(ids.iter().any(|id| id == "arxiv:2501.09999").then_some(paper).into_iter().collect())
+            }
+        }
+        #[derive(Default)]
+        struct Drafts(std::sync::Mutex<Vec<String>>);
+        #[async_trait]
+        impl AgentExecutor for Drafts {
+            async fn execute(
+                &self,
+                agent_id: &base::identity::AgentId,
+                instruction: &str,
+                model: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                let quotes = match task {
+                    "synthesis_merger" => {
+                        self.0.lock().unwrap().push(instruction.to_string());
+                        ""
+                    }
+                    t if t.starts_with("synthesis") && !t.contains("identify") && !t.contains("fitness") => {
+                        r#"<quotes><quote source="arxiv:2501.09999">Moss dries.</quote></quotes>"#
+                    }
+                    _ => return QuotingExecutor.execute(agent_id, instruction, model, task).await,
+                };
+                Ok(format!(
+                    r#"<synthesis><claims><claim id="C1"><text>Moss dries.</text><sources><source id="arxiv:2501.09999"/></sources>{quotes}</claim></claims></synthesis>"#
+                ))
+            }
+        }
+        let mut config = EngineConfig::new("a", "google/gemini-2.5-flash", "study", "round-1", "q")
+            .with_profile(PromptProfile::V2LitReview)
+            .with_panel_refresher(Arc::new(Store));
+        config.ttd_config.n_initial_drafts = 1;
+        config.ttd_config.n_denoise_steps = 1;
+        let model = Arc::new(Drafts::default());
+        // Later stages need other replies than this stub has.
+        let _ = run_engine(&stub_panel(), &config, model.clone()).await;
+        let prompts = model.0.lock().unwrap();
+        assert!(prompts[0].contains("We drained lakes. Moss dries. Then it rained."), "{}", prompts[0]);
     }
 }

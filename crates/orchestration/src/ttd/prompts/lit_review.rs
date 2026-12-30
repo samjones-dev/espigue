@@ -1043,7 +1043,8 @@ character-for-character — quotes are checked mechanically. Set the claim's \
 `<node_refs>` to the node id(s) you quoted from. Do NOT invent quotes or copy \
 from anywhere else, and never fabricate one.
 
-Evidence sources marked `retrieved (no graph node)` are first-class: do NOT drop \
+Evidence sources marked `retrieved (no graph node)`, and `retrieved quote` lines under a \
+graph paper, are first-class: do NOT drop \
 or down-rank a claim because its source is retrieved rather than graph-anchored. \
 Copy a retrieved quote verbatim with `source=` only — \
 `<quote source="PAPER_ID">copied text</quote>`, no `node` attribute — and omit \
