@@ -418,3 +418,102 @@ async fn long_paper_does_not_crowd_out_short_ones() {
     assert_eq!(got[0], "arxiv:long");
     assert_eq!(notice, None);
 }
+
+// ── #40: relevance judges see titles ───────────────────────────────────────
+
+/// Gives one fixed reply and keeps every prompt it was sent.
+struct Replies {
+    reply: &'static str,
+    prompts: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl AgentExecutor for Replies {
+    async fn execute(
+        &self,
+        _agent: &base::identity::AgentId,
+        prompt: &str,
+        _model: &str,
+        _task: &str,
+    ) -> AlzinaResult<String> {
+        self.prompts.lock().unwrap().push(prompt.to_string());
+        Ok(self.reply.to_string())
+    }
+}
+
+/// Papers only the local lane knows, each matched on a chunk that says neither
+/// its title nor its topic.
+async fn local_hits(ctx: &LitContext, n: usize) -> Vec<FusedHit> {
+    let mut hits = Vec::new();
+    for i in 0..n {
+        let id = format!("1001.{i:05}");
+        store_paper(ctx, &id, &format!("Waggle dance {i}"), &format!("Bees dance, part {i}.")).await;
+        hits.push(FusedHit {
+            source_type: "arxiv".into(),
+            source_id: format!("arxiv:{id}"),
+            title: String::new(),
+            section: None,
+            content: "p < 0.05 in table 4".into(),
+            content_preview: "p < 0.05 in table 4".into(),
+            relevance: 1.0,
+        });
+    }
+    hits
+}
+
+#[tokio::test]
+async fn topicality_prompt_shows_title_year_and_abstract() {
+    let r = rig(0).await;
+    let mut hits = local_hits(&r.ctx, 2).await;
+    hits.push(FusedHit { source_id: "arxiv:unknown".into(), title: "Lane title".into(), ..hits[0].clone() });
+    let seen = Arc::new(Replies { reply: "0, 1, 2", prompts: Default::default() });
+    let executor: Arc<dyn AgentExecutor> = seen.clone();
+    let (kept, notice) =
+        topicality_gate(&executor, "bees?", hits, "m", r.ctx.lit_pool.as_ref()).await;
+    assert_eq!((kept.len(), notice), (3, None));
+
+    let prompt = &seen.prompts.lock().unwrap()[0];
+    assert!(prompt.contains("[1] Waggle dance 1 (2020)\nBees dance, part 1."), "{prompt}");
+    // No record: the lane's own title and the matched text stand in.
+    assert!(prompt.contains("[2] Lane title\np < 0.05 in table 4"), "{prompt}");
+}
+
+#[tokio::test]
+async fn reranker_reads_title_year_and_abstract() {
+    let mut r = rig(0).await;
+    store_paper(&r.ctx, "1001.00001", "Waggle dance", "Bees dance.").await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/rerank"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{"index": 0, "relevance_score": 0.9}]
+        })))
+        .mount(&server)
+        .await;
+    r.ctx.reranker = Some(crate::context::Reranker {
+        svc: Arc::new(
+            search::JinaRerankService::with_base_url("k".into(), "m".into(), server.uri()).unwrap(),
+        ),
+        min_score: 0.0,
+    });
+
+    run_three_lane_fusion(&r.ctx, "bees", 10, RetrievalPolicy::LocalOnly).await;
+
+    let body: serde_json::Value =
+        server.received_requests().await.unwrap()[0].body_json().unwrap();
+    assert_eq!(body["documents"], json!(["Waggle dance (2020)\nBees dance."]));
+}
+
+#[tokio::test]
+async fn one_kept_paper_does_not_make_a_panel_of_one() {
+    let r = rig(0).await;
+    let hits = local_hits(&r.ctx, 10).await;
+    let executor: Arc<dyn AgentExecutor> =
+        Arc::new(Replies { reply: "7", prompts: Default::default() });
+    let (kept, notice) =
+        topicality_gate(&executor, "bees?", hits, "m", r.ctx.lit_pool.as_ref()).await;
+    // The paper the gate chose, plus the two best-ranked of the rest.
+    assert_eq!(ids(&kept), ["arxiv:1001.00000", "arxiv:1001.00001", "arxiv:1001.00007"]);
+    let notice = notice.unwrap();
+    assert!(notice.contains("only 1 of 10 sources on topic"), "{notice}");
+}

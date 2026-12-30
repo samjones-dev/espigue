@@ -361,7 +361,51 @@ async fn decompose_seed_queries(
     }
 }
 
+// ── Relevance judges: what they read ───────────────────────────────────────
+
+/// What the reranker and the topicality gate read about each hit: "title
+/// (year)" and the abstract, from `papers`.
+///
+/// A hit carries only what its lane knew. For the local lane that is a chunk
+/// preview, perhaps from the middle of a results table, with no title. The
+/// matched text stands in when the corpus holds no abstract.
+async fn judge_texts(pool: &sqlx::SqlitePool, hits: &[FusedHit]) -> Vec<String> {
+    let placeholders = vec!["?"; hits.len()].join(",");
+    let sql = format!(
+        "SELECT paper_id, title, year, abstract FROM papers WHERE paper_id IN ({placeholders})"
+    );
+    let mut q = sqlx::query_as::<_, (String, String, Option<i64>, Option<String>)>(&sql);
+    for h in hits {
+        q = q.bind(&h.source_id);
+    }
+    let rows = q.fetch_all(pool).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "judge_texts: papers query failed — judging on lane previews");
+        Vec::new()
+    });
+    let papers: std::collections::HashMap<_, _> =
+        rows.into_iter().map(|(id, title, year, text)| (id, (title, year, text))).collect();
+
+    hits.iter()
+        .map(|h| {
+            let (title, year, text) = match papers.get(&h.source_id) {
+                Some((title, year, text)) => (title.as_str(), *year, text.as_deref()),
+                None => (h.title.as_str(), None, None),
+            };
+            let heading = match year {
+                Some(y) => format!("{title} ({y})"),
+                None => title.to_string(),
+            };
+            let text = text.filter(|t| !t.trim().is_empty()).unwrap_or(&h.content_preview);
+            format!("{heading}\n{text}")
+        })
+        .collect()
+}
+
 // ── Topicality gate (Lever A) ──────────────────────────────────────────────
+
+/// The topicality gate never cuts a panel below this many papers. The value is
+/// a judgement, not a measurement.
+const MIN_PANEL: usize = 3;
 
 /// Parse the on-topic indices a gate reply names: every in-range integer.
 fn parse_keep_indices(raw: &str, n: usize) -> std::collections::BTreeSet<usize> {
@@ -374,13 +418,15 @@ fn parse_keep_indices(raw: &str, n: usize) -> std::collections::BTreeSet<usize> 
 /// LLM topicality gate over the fused candidates (binary drop).
 ///
 /// Loud-degrade: a spawn failure, an unparseable reply, or a verdict that would
-/// empty the panel keeps EVERY candidate and returns a notice. Returns
-/// `(survivors, Option<notice>)`.
+/// empty the panel keeps EVERY candidate and returns a notice. A verdict that
+/// names fewer than [`MIN_PANEL`] papers is topped up with the best-ranked of
+/// the rest, and the notice says so. Returns `(survivors, Option<notice>)`.
 async fn topicality_gate(
     executor: &Arc<dyn AgentExecutor>,
     question: &str,
     hits: Vec<FusedHit>,
     model: &str,
+    pool: &sqlx::SqlitePool,
 ) -> (Vec<FusedHit>, Option<String>) {
     use base::identity::AgentId;
 
@@ -389,13 +435,11 @@ async fn topicality_gate(
     }
     let n = hits.len();
 
-    let listing = hits
+    let listing = judge_texts(pool, &hits)
+        .await
         .iter()
         .enumerate()
-        .map(|(i, h)| {
-            let preview: String = h.content_preview.chars().take(300).collect();
-            format!("[{i}] {}\n{}", h.title, preview)
-        })
+        .map(|(i, text)| format!("[{i}] {text}"))
         .collect::<Vec<_>>()
         .join("\n\n");
 
@@ -441,7 +485,7 @@ async fn topicality_gate(
         }
     };
 
-    let keep = parse_keep_indices(&raw, n);
+    let mut keep = parse_keep_indices(&raw, n);
 
     if keep.is_empty() {
         tracing::warn!(
@@ -468,6 +512,15 @@ async fn topicality_gate(
         return (hits, None);
     }
 
+    let judged_on_topic = keep.len();
+    for i in 0..n {
+        if keep.len() >= MIN_PANEL {
+            break;
+        }
+        keep.insert(i);
+    }
+    let added_back = keep.len() - judged_on_topic;
+
     let dropped = n - keep.len();
     let kept_hits: Vec<FusedHit> = hits
         .into_iter()
@@ -479,13 +532,19 @@ async fn topicality_gate(
         target: "ttd_perf",
         dropped,
         kept = kept_hits.len(),
+        added_back,
         duration_ms = started.elapsed().as_millis() as u64,
         "ttd_perf: topicality gate dropped {dropped} off-topic candidate(s)"
     );
-    (
-        kept_hits,
-        Some(format!("topicality gate dropped {dropped} off-topic source(s)")),
-    )
+    let notice = if added_back > 0 {
+        format!(
+            "topicality gate found only {judged_on_topic} of {n} sources on topic — kept the \
+             {added_back} best-ranked of the rest to make a panel"
+        )
+    } else {
+        format!("topicality gate dropped {dropped} off-topic source(s)")
+    };
+    (kept_hits, Some(notice))
 }
 
 // ── Stage-2 panel refresher ────────────────────────────────────────────────
@@ -775,10 +834,7 @@ async fn run_fusion_with_live_queries(
         if let Some(reranker) = ctx.reranker.as_ref() {
             if !fused.is_empty() {
                 let rerank_start = std::time::Instant::now();
-                let docs: Vec<String> = fused
-                    .iter()
-                    .map(|h| format!("{}\n{}", h.title, h.content_preview))
-                    .collect();
+                let docs = judge_texts(ctx.lit_pool.as_ref(), &fused).await;
                 match reranker.svc.rerank(query, &docs).await {
                     Ok(scores) => {
                         let (reranked, rerank_reason) =
@@ -1610,7 +1666,7 @@ pub async fn run_review(
 
         // Lever A: topicality gate (LLM, binary drop).
         let (fused_hits, topicality_notice) = if topicality_enabled() {
-            topicality_gate(&executor, &trimmed, fused_hits, model).await
+            topicality_gate(&executor, &trimmed, fused_hits, model, ctx.lit_pool.as_ref()).await
         } else {
             (fused_hits, None)
         };
