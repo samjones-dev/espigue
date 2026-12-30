@@ -299,6 +299,9 @@ any other number is refused.
 - You see passages, not whole papers. Do not write that a paper or the corpus lacks something ("no
 paper shows", "is not reported") unless a quote says so. If a current claim says that nothing
 shows a thing and an uncovered paper shows it, correct that claim.
+- When your claim settles one of the open points, or makes it wrong, say so inside that claim:
+`<settles id="U2">what is still open</settles>`, or `<settles id="U2"/>` when nothing of it is left.
+Every other point stays as it is.
 - Write no paper ids, claim ids or lists of sources in `<text>`. The quoted paper becomes a source of
 the claim by itself.
 - Each `<quote>` MUST be copied character-for-character from the '## Quote evidence' section,
@@ -1208,6 +1211,20 @@ pub fn render_revision_v2(
         .collect::<Vec<_>>()
         .join("\n");
 
+    // The ids are the ones that `settle_points` in post_process.rs looks for.
+    let points = [
+        ("A", "agreement", synthesis.areas_of_agreement.iter().collect::<Vec<_>>()),
+        ("D", "disagreement", synthesis.areas_of_disagreement.iter().collect()),
+        ("U", "uncertainty", synthesis.uncertainties.iter().collect()),
+        ("G", "gap", synthesis.gaps.iter().map(|g| &g.description).collect()),
+    ]
+    .iter()
+    .flat_map(|(prefix, kind, items)| {
+        items.iter().enumerate().map(move |(i, text)| format!("{prefix}{}: ({kind}) {text}", i + 1))
+    })
+    .collect::<Vec<_>>()
+    .join("\n");
+
     // Prong 1 (Fix B): source-vocabulary prohibition.
     // "Candidate N" labels are the engine's internal presentation labels for
     // working drafts. They are never valid source ids — using one as a
@@ -1234,6 +1251,10 @@ claim is wrong, correct it. Where one shows something that no claim says, add a 
 Each claim is listed with the evidence that it already holds.
 
 {claims}
+
+## Open points of the current synthesis
+
+{points}
 
 ## Quote evidence (verbatim passages from the argumentation graph and the papers)
 
@@ -1264,6 +1285,7 @@ Also back a claim that cites a paper but has no quote from it, where a node show
             missing_papers
         },
         claims = original_claims,
+        points = if points.is_empty() { "None.".to_string() } else { points },
         node_evidence = node_evidence,
         vocab = vocab,
         guards = GUARDS_BLOCK,
@@ -2546,6 +2568,10 @@ mod tests {
         .unwrap();
         synthesis.claims[0].quotes[0].status = Some("verified".into());
         synthesis.claims[0].quotes[1].status = Some("absent".into());
+        synthesis.areas_of_agreement = vec!["all agree".into()];
+        synthesis.areas_of_disagreement = vec!["two sides".into()];
+        synthesis.uncertainties = vec!["first".into(), "second".into()];
+        synthesis.gaps = vec![crate::ttd::artifact::Gap { description: "no data".into(), gap_type: None }];
 
         let prompt = render_revision_v2(&synthesis, &[], &[], "");
 
@@ -2556,6 +2582,7 @@ mod tests {
             "lineage: first shown in 2020",
             "quote from arxiv:1: \"checked words\"",
             "counterargument: one group disagrees",
+            "A1: (agreement) all agree\nD1: (disagreement) two sides\nU1: (uncertainty) first\nU2: (uncertainty) second\nG1: (gap) no data",
         ] {
             assert!(prompt.contains(held), "missing {held:?}");
         }

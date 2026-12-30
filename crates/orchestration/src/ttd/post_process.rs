@@ -38,7 +38,7 @@
 //!   change and is Phase 25 scope. See `verify_synthesis_quotes` (WR-03) and
 //!   `apply_resolved_quotes` (WR-07).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use crate::adapter::ExpertResponse;
@@ -1033,12 +1033,17 @@ const SAME_CLAIM_THRESHOLD: f64 = 0.5;
 /// 4. if its id names a merged claim: copy words that stand in that claim and in
 ///    no other. This catches a wrong id;
 /// 5. if it is a new claim (any other id): not repeat a claim that is there.
+///
+/// An area, uncertainty or gap changes only through a claim that is used and
+/// that says it settles the point.
 fn fold_revision(
     mut synthesis: SynthesisArtifact,
     reply: RevisionReply,
 ) -> (SynthesisArtifact, FoldCounts) {
     let n_merged = synthesis.claims.len();
     let mut n = FoldCounts { refused: reply.n_unreadable, ..FoldCounts::default() };
+
+    let mut settled: BTreeMap<String, Settled> = BTreeMap::new();
 
     for (mut new, mark) in reply.edits.claims.into_iter().zip(reply.marks) {
         let named = (0..n_merged).find(|i| mark.id == format!("C{}", i + 1));
@@ -1094,6 +1099,11 @@ fn fold_revision(
             continue;
         }
 
+        for (point, wording) in mark.settles {
+            let by = Settled { claim: mark.id.clone(), wording, shown: shown.clone() };
+            settled.entry(point).or_insert(by); // the first claim to settle it wins
+        }
+
         new.node_refs = new.quotes.iter().filter_map(|q| q.node_id.clone()).collect();
         let Some(i) = named else {
             synthesis.claims.push(new);
@@ -1118,7 +1128,49 @@ fn fold_revision(
         extend_unique(&mut claim.counterarguments, new.counterarguments);
     }
 
+    settle_points("A", &mut synthesis.areas_of_agreement, |t| t, &settled);
+    settle_points("D", &mut synthesis.areas_of_disagreement, |t| t, &settled);
+    settle_points("U", &mut synthesis.uncertainties, |t| t, &settled);
+    settle_points("G", &mut synthesis.gaps, |g| &mut g.description, &settled);
+
     (synthesis, n)
+}
+
+/// What an accepted claim says about an open point.
+struct Settled {
+    claim: String,
+    /// The point's new wording; empty drops it.
+    wording: String,
+    /// Numbers that the claim's quotes and old text show.
+    shown: HashSet<String>,
+}
+
+/// Drop or reword the points that are settled. `prefix` and the place in the
+/// list make a point's id, as `render_revision_v2` shows it.
+fn settle_points<T>(
+    prefix: &str,
+    points: &mut Vec<T>,
+    text: impl Fn(&mut T) -> &mut String,
+    settled: &BTreeMap<String, Settled>,
+) {
+    let mut place = 0;
+    points.retain_mut(|point| {
+        place += 1;
+        let id = format!("{prefix}{place}");
+        let Some(by) = settled.get(&id) else {
+            return true;
+        };
+        let old = text(point);
+        // The same rule as for claims: no number without a quote behind it.
+        let shown = &numbers(old, false) | &by.shown;
+        if !numbers(&by.wording, true).is_subset(&shown) {
+            tracing::warn!(id = %id, claim = %by.claim, wording = %by.wording, "point kept: its new wording has a number that is in no quote");
+            return true;
+        }
+        tracing::info!(id = %id, claim = %by.claim, was = %old, now = %by.wording, "revision settled an open point");
+        *old = by.wording.clone();
+        !by.wording.is_empty()
+    });
 }
 
 /// True when `new` keeps at least `SAME_CLAIM_THRESHOLD` of `old`'s content words.
@@ -2232,6 +2284,43 @@ time-stamped edges."
             let (after, reasons) = revise(&reply).await;
             assert_eq!(after, before, "{name}");
             assert_eq!(reasons.len(), usize::from(reported), "{name}: {reasons:?}");
+        }
+    }
+
+    /// The fixture has one area of disagreement (D1) and one gap (G1).
+    #[tokio::test]
+    async fn only_a_used_claim_settles_a_point() {
+        let settling = |marks: &str, q: &str| {
+            revision(&change("C1", WORDS, RIGHT, &format!("{marks}{q}")))
+        };
+        let q3 = quote("arxiv:3", PAPER_3);
+        let points = |s: &SynthesisArtifact| {
+            let gaps: Vec<String> = s.gaps.iter().map(|g| g.description.clone()).collect();
+            (s.areas_of_disagreement.clone(), gaps)
+        };
+        let of = |d: &[&str], g: &[&str]| {
+            let own = |v: &[&str]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+            (own(d), own(g))
+        };
+
+        let (s, _) = revise(&settling(r#"<settles id="D1"/><settles id="G1">no winter data on land</settles>"#, &q3)).await;
+        assert_eq!(points(&s), of(&[], &["no winter data on land"]));
+        assert_eq!(s.gaps[0].gap_type.as_deref(), Some("empirical"), "only the words change");
+        assert_eq!(s.claims[0].text, C1_CORRECTED, "the wording of a point is not claim text");
+
+        let unchanged = of(&["C1 is disputed"], &["no winter data"]);
+        for (why, marks, q) in [
+            ("the claim was refused", r#"<settles id="D1"/>"#, ""),
+            ("no such point", r#"<settles id="D2"/><settles id="U1"/><settles/>"#, q3.as_str()),
+            ("a number that no quote shows", r#"<settles id="G1">no data for 41 winters</settles>"#, q3.as_str()),
+            ("outside a claim", "", q3.as_str()),
+        ] {
+            let mut reply = settling(marks, q);
+            if why == "outside a claim" {
+                reply = reply.replace("</revision>", r#"<settles id="D1"/></revision>"#);
+            }
+            let (s, _) = revise(&reply).await;
+            assert_eq!(points(&s), unchanged, "{why}");
         }
     }
 
