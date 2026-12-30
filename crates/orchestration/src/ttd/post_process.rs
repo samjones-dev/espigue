@@ -1123,6 +1123,40 @@ fn extend_unique(into: &mut Vec<String>, from: Vec<String>) {
     }
 }
 
+/// The opening of each uncovered paper that has no quote evidence in the graph.
+///
+/// Without it the revision knows only the title of such a paper, so it can
+/// neither weave it in nor quote it (#31). The text is an exact slice of the
+/// stored prose, so a quote copied from it passes the check.
+fn uncovered_paper_openings(
+    panel: &[ExpertResponse],
+    missing_expert_ids: &[String],
+    graph: Option<&crate::ttd::artifact::ArgumentationGraph>,
+) -> String {
+    /// Holds an abstract and the start of an introduction.
+    const MAX_OPENING_CHARS: usize = 3000;
+
+    let mut out = String::new();
+    for paper in panel.iter().filter(|p| missing_expert_ids.iter().any(|id| id == p.expert_id.as_str())) {
+        let id = paper.expert_id.as_str();
+        // The same test as `build_graph_evidence_with_sections`.
+        let has_evidence = graph.is_some_and(|g| {
+            g.nodes.iter().any(|n| {
+                n.expert_id == id
+                    && n.verification_status.as_deref() == Some("verified")
+                    && n.quote.as_deref().is_some_and(|q| !q.trim().is_empty())
+            })
+        });
+        let prose = paper.prose.trim();
+        if has_evidence || prose.is_empty() {
+            continue;
+        }
+        let opening: String = prose.chars().take(MAX_OPENING_CHARS).collect();
+        out.push_str(&format!("\n### {id} — opening of the paper (no graph node)\n<paper_text id=\"{id}\">{opening}</paper_text>\n"));
+    }
+    out
+}
+
 /// Run the optional revision spawn when missing experts are detected.
 ///
 /// V1 uses `committee/aggregator_revision.mustache` (versioned `v1/committee`).
@@ -1172,6 +1206,8 @@ async fn run_revision(
                     )
                 })
                 .unwrap_or_default();
+            let node_evidence =
+                node_evidence + &uncovered_paper_openings(panel, missing_expert_ids, graph);
             crate::ttd::prompts::lit_review::render_revision_v2(
                 synthesis,
                 panel,
@@ -2861,5 +2897,54 @@ time-stamped edges."
             [("arxiv:1", words[0], false), ("arxiv:2", words[1], true), ("arxiv:3", words[2], true)]
         );
         assert!(result.claims[0].quotes.iter().all(|q| q.source != "arxiv:9"));
+    }
+
+    /// #31: an uncovered paper without quote evidence is shown by its opening,
+    /// and a quote copied from there is accepted. Other papers are not repeated.
+    #[tokio::test]
+    async fn uncovered_paper_without_evidence_is_shown_and_can_be_quoted() {
+        struct Quoting(std::sync::Mutex<String>);
+        #[async_trait]
+        impl crate::executor::AgentExecutor for Quoting {
+            async fn execute(
+                &self,
+                _agent_id: &base::identity::AgentId,
+                instruction: &str,
+                _model: &str,
+                _task: &str,
+            ) -> base::AlzinaResult<String> {
+                *self.0.lock().unwrap() = instruction.to_string();
+                Ok(format!(
+                    r#"<revision>{}</revision>"#,
+                    edit("C1", C1_REWORDED, &format!(r#"<quote source="arxiv:3">{PAPER_3}</quote>"#)),
+                ))
+            }
+        }
+        // arxiv:1 is cited, arxiv:2 has a graph quote, arxiv:3 has none. The
+        // node of arxiv:3 failed its check, so it is not evidence.
+        let mut panel = make_panel(&["arxiv:1", "arxiv:2", "arxiv:3"]);
+        panel[0].prose = "Cited paper body.".into();
+        panel[1].prose = format!("{PAPER_2} Unquoted rest of paper two.");
+        panel[2].prose = format!("{PAPER_3} {}THE END", "Filler é. ".repeat(400));
+        let mut graph = make_graph_with_node("arxiv:2", "stocks", PAPER_2, Some("verified"));
+        graph.nodes.extend(make_graph_with_node("arxiv:3", "pulses", "Bad.", Some("absent")).nodes);
+        let executor = Arc::new(Quoting(Default::default()));
+        let as_dyn: Arc<dyn crate::executor::AgentExecutor> = executor.clone();
+        let result = post_process_synthesis_with_graph(
+            make_synthesis(&[(C1, "divided", vec!["arxiv:1"])]),
+            &panel, &as_dyn, PromptProfile::V2LitReview, None, Some(&graph), &DegradationSink::new(),
+        )
+        .await
+        .unwrap();
+
+        let prompt = executor.0.lock().unwrap().clone();
+        assert!(prompt.contains(&format!(
+            "### arxiv:3 — opening of the paper (no graph node)\n<paper_text id=\"arxiv:3\">{PAPER_3}"
+        )));
+        assert!(!prompt.contains("THE END"), "the opening is bounded");
+        assert!(!prompt.contains("Unquoted rest"), "arxiv:2 has evidence already");
+        assert!(!prompt.contains("Cited paper body"), "arxiv:1 is covered");
+        assert_eq!(result.claims[0].sources, ["arxiv:1", "arxiv:3"]);
+        assert!(result.claims[0].quotes[0].is_verified());
     }
 }

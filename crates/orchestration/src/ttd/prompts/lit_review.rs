@@ -288,7 +288,8 @@ them. Your new wording must still say what those quotes support.
 adds. The quoted papers become its sources. A claim that names a paper without a quote from it
 is refused.
 - Each `<quote>` MUST be copied character-for-character from the '## Quote evidence' section,
-with `source` (the paper id) and `node` (the node id). Do NOT invent quotes or node ids.
+with `source` (the paper id) and `node` (the node id). A quote from an `opening of the paper`
+has `source` only. Do NOT invent quotes or node ids.
 - In a changed claim, leave out `evidence_grade`, `method`, `year` and `lineage` unless the new
 paper changes them. Check `support_level` each time: it must fit all the sources together.
 - Leave out `<counterarguments>` when there is no published disagreement.
@@ -1219,7 +1220,7 @@ Each claim is listed with the evidence that it already holds.
 
 {claims}
 
-## Quote evidence (verified verbatim passages from the argumentation graph)
+## Quote evidence (verbatim passages from the argumentation graph and the papers)
 
 Below are the graph's DB-verified quotes, grouped by source paper, each tagged
 with its node id. When a claim adds a paper, find the node under that paper whose
@@ -1227,6 +1228,8 @@ quote best supports the claim and copy it into the claim, tagged with that node 
 `<quote source="PAPER_ID" node="NODE_ID">copied text</quote>`. Copy
 character-for-character: quotes are checked mechanically. If no node under a paper
 supports the claim, do not add that paper to it. Never fabricate a quote.
+A paper marked `opening of the paper (no graph node)` has no nodes. Quote its text
+with `source=` only: `<quote source="PAPER_ID">copied text</quote>`.
 When you change a claim, also quote each paper that it already cites but has no
 quote from, where a node supports it.
 
