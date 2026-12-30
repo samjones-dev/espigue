@@ -2340,6 +2340,51 @@ mod tests {
         }
     }
 
+    /// #11: the user reads the error of the run, so every draft and merge must
+    /// pass up what the provider said, and an account refusal must stay typed.
+    #[tokio::test]
+    async fn a_failed_draft_or_merge_keeps_its_cause() {
+        struct FailsTask(&'static str, bool);
+        #[async_trait]
+        impl AgentExecutor for FailsTask {
+            async fn execute(
+                &self,
+                agent_id: &base::identity::AgentId,
+                instruction: &str,
+                model: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                if task == self.0 {
+                    return Err(if self.1 {
+                        base::error::AlzinaError::AccountRejected("the cause".into())
+                    } else {
+                        stub_err("the cause")
+                    });
+                }
+                ThreeStageStubExecutor.execute(agent_id, instruction, model, task).await
+            }
+        }
+        for profile in [PromptProfile::V1Delphi, PromptProfile::V3LitReviewLong] {
+            for task in [
+                "extract_single",
+                "synthesis_draft",
+                "synthesis_merger",
+                "narrative_draft",
+                "narrative_final_merge",
+            ] {
+                for refused in [true, false] {
+                    let config = checkpoint_test_config("weave-cause").with_profile(profile);
+                    let err = run_engine(&stub_panel(), &config, Arc::new(FailsTask(task, refused)))
+                        .await
+                        .err()
+                        .expect("the stage cannot go on without this call");
+                    assert_eq!(err.is_account_rejected(), refused, "{profile:?} {task}: {err:?}");
+                    assert!(err.to_string().contains("the cause"), "{profile:?} {task}: {err}");
+                }
+            }
+        }
+    }
+
     /// B2: with all three stages restored, the engine makes ZERO LLM calls —
     /// an always-erroring executor cannot fail the run. Plan mode stays at
     /// the Disabled default, so the tournament never fires either.

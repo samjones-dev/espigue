@@ -215,7 +215,7 @@ impl DraftGen<SynthesisArtifact> for SynthesisDraftGen {
         let output = executor
             .execute_with_sampling(&agent_id, &effective_prompt, &self.model, "synthesis_draft", sampling)
             .await
-            .map_err(|e| TtdError::SpawnFailed(e.to_string()))?;
+            .map_err(TtdError::Executor)?;
 
         // Parse the XML output into a SynthesisArtifact.
         parse_synthesis_xml(&output, &self.model, &self.prompt_version, self.profile)
@@ -1020,7 +1020,7 @@ impl Merger<SynthesisArtifact> for SynthesisMerger {
             }
             None => executor.execute(&agent_id, &prompt, &self.model, "synthesis_merger").await,
         }
-        .map_err(|e| TtdError::SpawnFailed(e.to_string()))?;
+        .map_err(TtdError::Executor)?;
 
         parse_synthesis_xml(&output, &self.model, &self.prompt_version, self.profile)
     }

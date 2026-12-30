@@ -609,6 +609,7 @@ impl DraftGen<ArgumentationGraph> for GraphDraftGen {
         // Drain all tasks; sibling-survival semantics (graph_tasks.py:290 return_exceptions=True).
         let mut expert_graphs: Vec<ArgumentationGraph> = Vec::new();
         let mut failed_experts: Vec<String> = Vec::new();
+        let mut first_error: Option<TtdError> = None;
 
         while let Some(join_result) = join_set.join_next().await {
             match join_result {
@@ -624,6 +625,7 @@ impl DraftGen<ArgumentationGraph> for GraphDraftGen {
                         "expert extraction failed; continuing with other experts"
                     );
                     failed_experts.push(expert_id);
+                    first_error.get_or_insert(e);
                 }
                 Err(join_err) => {
                     tracing::debug!(
@@ -634,9 +636,9 @@ impl DraftGen<ArgumentationGraph> for GraphDraftGen {
             }
         }
 
-        // Only fail if ALL experts failed.
+        // Only fail if ALL experts failed, and then say why.
         if expert_graphs.is_empty() {
-            return Err(TtdError::NoCandidates);
+            return Err(first_error.unwrap_or(TtdError::NoCandidates));
         }
 
         if !failed_experts.is_empty() {
