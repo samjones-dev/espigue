@@ -65,9 +65,11 @@ impl EvidenceCounts {
 
 #[cfg(test)]
 thread_local! {
-    /// The steps logged on this thread. A test cannot read them from a tracing
+    /// The steps logged on this thread, with their number of claims. A test cannot read them from a tracing
     /// subscriber: with parallel tests, tracing may cache a log call as unused.
-    pub(crate) static LOGGED_STEPS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static LOGGED_STEPS: std::cell::RefCell<Vec<(String, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Stands in for `TTD_MERGE_DUMP_DIR`, which all tests of a process share.
+    pub(crate) static TEST_DUMP_DIR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Log the counts for `synthesis` under a step name.
@@ -76,7 +78,7 @@ thread_local! {
 /// every step before that.
 pub(crate) fn log_evidence(step: &str, synthesis: &SynthesisArtifact) {
     #[cfg(test)]
-    LOGGED_STEPS.with_borrow_mut(|steps| steps.push(step.to_string()));
+    LOGGED_STEPS.with_borrow_mut(|steps| steps.push((step.to_string(), synthesis.claims.len())));
 
     let n = EvidenceCounts::of(synthesis);
     tracing::info!(
@@ -95,6 +97,15 @@ pub(crate) fn log_evidence(step: &str, synthesis: &SynthesisArtifact) {
         gaps = n.gaps,
         "ttd_perf: stage-2 evidence count"
     );
+}
+
+/// The folder for saved merge inputs and outputs, when `TTD_MERGE_DUMP_DIR` is set.
+pub(crate) fn dump_dir() -> Option<String> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_DUMP_DIR.with_borrow(Clone::clone) {
+        return Some(dir);
+    }
+    std::env::var("TTD_MERGE_DUMP_DIR").ok().map(|d| d.trim().to_string()).filter(|d| !d.is_empty())
 }
 
 /// Write `synthesis` to `<dir>/<run8>-synthesis-<name>.yaml`, next to the
@@ -195,6 +206,44 @@ mod tests {
         });
         let n = EvidenceCounts::of(&s);
         assert_eq!((n.quotes_verified, n.pairs_verified), (2, 1));
+    }
+
+    /// The draft is "before" and the reply is "after", not the other way round.
+    #[tokio::test]
+    async fn gap_resolve_logs_the_draft_first() {
+        struct DropsAClaim;
+        #[async_trait]
+        impl GapResolve<SynthesisArtifact> for DropsAClaim {
+            async fn resolve(
+                &self,
+                draft: &SynthesisArtifact,
+                _: &FitnessEval,
+                _: &[IdentifiedGap],
+                _: &[RetrievedContext],
+                _: &Arc<dyn AgentExecutor>,
+                _: &TtdConfig,
+            ) -> Result<SynthesisArtifact, TtdError> {
+                let mut refined = draft.clone();
+                refined.claims.pop();
+                Ok(refined)
+            }
+        }
+        struct NoCalls;
+        #[async_trait]
+        impl AgentExecutor for NoCalls {
+            async fn execute(&self, _: &base::identity::AgentId, _: &str, _: &str, _: &str) -> base::AlzinaResult<String> {
+                unreachable!("the stub makes no call")
+            }
+        }
+        let executor: Arc<dyn AgentExecutor> = Arc::new(NoCalls);
+        CountedGapResolve(DropsAClaim)
+            .resolve(&fixture(), &FitnessEval::new(vec![]), &[], &[], &executor, &TtdConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            LOGGED_STEPS.take(),
+            [("before_gap_resolve".to_string(), 2), ("after_gap_resolve".to_string(), 1)]
+        );
     }
 
     #[test]

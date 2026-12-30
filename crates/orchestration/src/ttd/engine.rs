@@ -42,7 +42,7 @@ use crate::executor::AgentExecutor;
 use crate::ttd::artifact::{ArgumentationGraph, NarrativeStatement, SynthesisArtifact};
 use crate::ttd::config::TtdConfig;
 use crate::ttd::emit::{TtdEmitRecord, emit_synthesis_stamped};
-use crate::ttd::evidence::{dump_synthesis, log_evidence, CountedGapResolve};
+use crate::ttd::evidence::{dump_dir, dump_synthesis, log_evidence, CountedGapResolve};
 use crate::ttd::mod_types::TtdError;
 use crate::ttd::post_process::post_process_synthesis_with_graph;
 use crate::ttd::retrieval::{ArcRetriever, NoopRetriever, RetrievalPolicy, Retriever};
@@ -652,9 +652,9 @@ pub async fn run_engine_with_bib(
             );
         }
         log_evidence("merged", &merged_synthesis);
-        let dump_dir = std::env::var("TTD_MERGE_DUMP_DIR").ok().filter(|d| !d.trim().is_empty());
+        let dump_dir = dump_dir();
         if let Some(dir) = &dump_dir {
-            dump_synthesis(dir.trim(), &config.run_id, "merged", &merged_synthesis);
+            dump_synthesis(dir, &config.run_id, "merged", &merged_synthesis);
         }
 
         // Post-process synthesis (7-step chain — Pitfall 5 guard).
@@ -670,7 +670,7 @@ pub async fn run_engine_with_bib(
             "ttd_perf: post-process synthesis complete"
         );
         if let Some(dir) = &dump_dir {
-            dump_synthesis(dir.trim(), &config.run_id, "revised", &synthesis);
+            dump_synthesis(dir, &config.run_id, "revised", &synthesis);
         }
 
         // B2 checkpoint seam: save AFTER post_process returns — the checkpoint
@@ -2056,7 +2056,8 @@ mod tests {
         assert!(result.degradations.is_empty(), "an unused paper does not degrade the run");
     }
 
-    /// The evidence is counted at every step where Stage 2 can lose it.
+    /// The evidence is counted at every step where Stage 2 can lose it, and the
+    /// synthesis is saved before and after post-processing.
     #[tokio::test]
     async fn evidence_is_logged_at_each_stage_2_step() {
         let mut config = EngineConfig::new("a", "m", "s", "r", "q")
@@ -2065,10 +2066,21 @@ mod tests {
         config.ttd_config.n_initial_drafts = 1;
         config.ttd_config.n_denoise_steps = 1;
 
+        config.run_id = "0123456789".into();
+        let dir = tempfile::tempdir().unwrap();
+        crate::ttd::evidence::TEST_DUMP_DIR.set(Some(dir.path().to_str().unwrap().into()));
         run_engine(&stub_panel(), &config, Arc::new(ThreeStageStubExecutor)).await.unwrap();
+        crate::ttd::evidence::TEST_DUMP_DIR.set(None);
 
+        // Post-processing turns the node id that the stub cites into a paper id.
+        for (name, source) in [("merged", "arxiv:2105.14103_c001"), ("revised", "arxiv:2105.14103")] {
+            let path = dir.path().join(format!("01234567-synthesis-{name}.yaml"));
+            let saved = SynthesisArtifact::from_yaml(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(saved.claims[0].sources, [source], "{name}");
+        }
+        let steps = crate::ttd::evidence::LOGGED_STEPS.take();
         assert_eq!(
-            crate::ttd::evidence::LOGGED_STEPS.take(),
+            steps.iter().map(|(step, _)| step.as_str()).collect::<Vec<_>>(),
             ["before_gap_resolve", "after_gap_resolve", "merged", "before_revision", "after_revision"]
         );
     }

@@ -2283,7 +2283,12 @@ time-stamped edges."
         // A model may also number a new claim itself: C9 is not in the list.
         for id in ["new", "C9", ""] {
             let new = edit(id, text, &quote("arxiv:4", PAPER_4));
+            crate::ttd::evidence::LOGGED_STEPS.take();
             let (after, reasons) = revise(&revision(&new)).await;
+            assert_eq!(
+                crate::ttd::evidence::LOGGED_STEPS.take(),
+                [("before_revision".to_string(), 2), ("after_revision".to_string(), 3)]
+            );
             assert_eq!(after.claims.len(), 3, "id {id:?}");
             assert_eq!(after.claims[0].text, C1);
             assert_eq!(after.claims[2].text, text);
@@ -2382,6 +2387,25 @@ time-stamped edges."
             let (s, _) = revise(&reply).await;
             assert_eq!(points(&s), unchanged, "{why}");
         }
+    }
+
+    /// The dissent that a reply brings is added to the dissent that is there.
+    #[tokio::test]
+    async fn new_counterarguments_join_the_old_ones() {
+        let more = "<counterarguments><counterargument>one group disagrees</counterargument>\
+                    <counterargument>lake cores disagree too</counterargument></counterarguments>";
+        let rest = format!("{more}{}", quote("arxiv:3", PAPER_3));
+        let (after, _) = revise(&revision(&change("C1", WORDS, "", &rest))).await;
+        assert_eq!(after.claims[0].counterarguments, ["one group disagrees", "lake cores disagree too"]);
+    }
+
+    /// Half of the content words make two claims the same, one word less does not.
+    #[test]
+    fn same_claim_threshold_is_half_the_words() {
+        let old = "alpha bravo charlie delta echo foxtrot golf hotel";
+        assert!(keeps_words(old, "alpha bravo charlie delta zulu"));
+        assert!(!keeps_words(old, "alpha bravo charlie zulu"));
+        assert!(!keeps_words("", "alpha"));
     }
 
     /// With one claim, "no other claim has these words" is always true, so a
