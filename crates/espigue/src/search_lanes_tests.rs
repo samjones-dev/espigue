@@ -712,3 +712,65 @@ fn a_lane_speaks_up_only_when_it_lost_more_than_half() {
     assert_eq!(notice, "arXiv search failed for 5 of 8 queries: 429");
     assert_eq!(live_lane_notice("arXiv", 1, 0, &errors(0)), None);
 }
+
+// ── Branches that no other test noticed ────────────────────────────────────
+
+/// A failed strict search is not a lack of matches: no any-term search follows.
+#[tokio::test]
+async fn a_failed_search_does_not_set_off_the_any_term_search() {
+    let r = rig(5).await;
+    mount_arxiv(&r.arxiv, ResponseTemplate::new(400).set_body_string("bad query")).await;
+    let (_, _, notice) = run_arxiv_lane_for_synthesize(
+        &["bee dance".to_string()],
+        10,
+        soon(),
+        &r.ctx.arxiv_client,
+        &r.ctx.gateway,
+    )
+    .await;
+    assert!(notice.is_some());
+    assert_eq!(sent(&r.arxiv, "search_query").await, ["all:bee AND all:dance"]);
+}
+
+/// The Semantic Scholar lane asks for 30 papers however few it puts forward, or
+/// more when the caller wants more.
+#[tokio::test]
+async fn semantic_scholar_is_asked_for_thirty_papers() {
+    let r = rig(5).await;
+    mount_s2(&r.s2, s2_reply(&[])).await;
+    for (query, top_k) in [("bee dance", 3), ("bee hive", 50)] {
+        let queries = [query.to_string()];
+        run_s2_lane_for_synthesize(&queries, top_k, soon(), &r.ctx.s2_client, &r.ctx.gateway).await;
+    }
+    assert_eq!(sent(&r.s2, "limit").await, ["30", "50"]);
+}
+
+/// With no key the lane returns at once. It spends no slot and reports no loss.
+#[tokio::test]
+async fn no_key_means_no_wait_and_no_loss() {
+    let r = rig(5).await;
+    let off = S2Client::with_config(
+        S2Config { base_url: r.s2.uri(), ..S2Config::default() },
+        false,
+    )
+    .unwrap();
+    let queries = ["bee dance".to_string(), "bee hive".to_string()];
+    let (hits, papers, notice) =
+        run_s2_lane_for_synthesize(&queries, 10, soon(), &off, &r.ctx.gateway).await;
+    assert!(hits.is_empty() && papers.is_empty());
+    assert_eq!(notice, None);
+    assert_eq!(r.ctx.gateway.snapshot().await.s2_calls, 0);
+    assert_eq!(r.ctx.gateway.search_tally(search::Endpoint::S2), Default::default());
+}
+
+/// When the model gives no short queries, the whole question is searched, and
+/// the review says so. Nothing is found here, so the notice comes straight back.
+#[tokio::test]
+async fn an_unsplit_question_is_named_in_the_notice() {
+    let mut r = rig(20).await;
+    r.ctx.executor = Arc::new(SplitsTheQuestion(""));
+    mount_arxiv(&r.arxiv, feed(&[])).await;
+    mount_s2(&r.s2, s2_reply(&[])).await;
+    let review = run_review("How do bees dance?", &ReviewOptions::default(), &r.ctx).await.unwrap();
+    assert!(review.notice.contains("was not split into short queries"), "{}", review.notice);
+}
