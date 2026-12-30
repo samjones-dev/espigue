@@ -42,6 +42,7 @@ use crate::executor::AgentExecutor;
 use crate::ttd::artifact::{ArgumentationGraph, NarrativeStatement, SynthesisArtifact};
 use crate::ttd::config::TtdConfig;
 use crate::ttd::emit::{TtdEmitRecord, emit_synthesis_stamped};
+use crate::ttd::evidence::{dump_synthesis, log_evidence, CountedGapResolve};
 use crate::ttd::mod_types::TtdError;
 use crate::ttd::post_process::post_process_synthesis_with_graph;
 use crate::ttd::retrieval::{ArcRetriever, NoopRetriever, RetrievalPolicy, Retriever};
@@ -647,6 +648,11 @@ pub async fn run_engine_with_bib(
                 "ttd_perf: F14 merger output node attribution (pre-post-process)"
             );
         }
+        log_evidence("merged", &merged_synthesis);
+        let dump_dir = std::env::var("TTD_MERGE_DUMP_DIR").ok().filter(|d| !d.trim().is_empty());
+        if let Some(dir) = &dump_dir {
+            dump_synthesis(dir.trim(), &config.run_id, "merged", &merged_synthesis);
+        }
 
         // Post-process synthesis (7-step chain — Pitfall 5 guard).
         let post_process_start = std::time::Instant::now();
@@ -660,6 +666,9 @@ pub async fn run_engine_with_bib(
             duration_ms = post_process_start.elapsed().as_millis() as u64,
             "ttd_perf: post-process synthesis complete"
         );
+        if let Some(dir) = &dump_dir {
+            dump_synthesis(dir.trim(), &config.run_id, "revised", &synthesis);
+        }
 
         // B2 checkpoint seam: save AFTER post_process returns — the checkpoint
         // holds the fully post-processed artifact.
@@ -987,9 +996,9 @@ fn build_synthesis_machine(
             .with_profile(profile),
         ),
         gap_identify: Box::new(SynthesisGapIdentify::new(agent_id, model).with_profile(profile)),
-        gap_resolve: Box::new(
+        gap_resolve: Box::new(CountedGapResolve(
             SynthesisGapResolve::new(agent_id, model).with_profile(profile),
-        ),
+        )),
         eval_fitness: Some(Box::new(
             SynthesisEvalFitness::new(agent_id, model)
                 .with_profile(profile)
@@ -1972,6 +1981,23 @@ mod tests {
              when engine runs under V2LitReview profile. The engine stamp block \
              must set graph.prompt_version = config.profile.graph_prompt_version(), \
              overriding the 'v1/graph' returned by gap_resolve full-regen."
+        );
+    }
+
+    /// The evidence is counted at every step where Stage 2 can lose it.
+    #[tokio::test]
+    async fn evidence_is_logged_at_each_stage_2_step() {
+        let mut config = EngineConfig::new("a", "m", "s", "r", "q")
+            .with_profile(PromptProfile::V2LitReview)
+            .with_retriever(Arc::new(OneSourceRetriever));
+        config.ttd_config.n_initial_drafts = 1;
+        config.ttd_config.n_denoise_steps = 1;
+
+        run_engine(&stub_panel(), &config, Arc::new(ThreeStageStubExecutor)).await.unwrap();
+
+        assert_eq!(
+            crate::ttd::evidence::LOGGED_STEPS.take(),
+            ["before_gap_resolve", "after_gap_resolve", "merged", "before_revision", "after_revision"]
         );
     }
 

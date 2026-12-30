@@ -185,6 +185,8 @@ pub async fn post_process_synthesis_with_graph(
         synthesis
     };
 
+    crate::ttd::evidence::log_evidence("before_revision", &synthesis);
+
     // ── Step 6: Expert coverage gate + optional revision spawn ────────────────
     let (missing_experts, _coverage) = check_expert_coverage(&synthesis, panel);
     tracing::debug!(
@@ -245,6 +247,9 @@ pub async fn post_process_synthesis_with_graph(
         tracing::debug!("post_process_synthesis: coverage ok — skipping revision");
         synthesis
     };
+
+    // Also logged when no revision ran, so every run has both numbers.
+    crate::ttd::evidence::log_evidence("after_revision", &synthesis);
 
     // ── Step 7: Enrich citations + compute minority reports ───────────────────
     let synthesis = enrich_citations(synthesis);

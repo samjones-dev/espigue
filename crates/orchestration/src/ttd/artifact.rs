@@ -171,6 +171,13 @@ pub struct ClaimQuote {
     pub node_id: Option<String>,
 }
 
+impl ClaimQuote {
+    /// True when the quote was found word for word in the paper's stored text.
+    pub fn is_verified(&self) -> bool {
+        self.status.as_deref() == Some("verified")
+    }
+}
+
 // ── Gap ───────────────────────────────────────────────────────────────────────
 
 /// A typed knowledge gap identified during v2 synthesis.
