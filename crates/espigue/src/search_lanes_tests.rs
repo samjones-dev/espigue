@@ -899,3 +899,36 @@ async fn saves_go_best_first_and_stop_at_the_limit() {
     );
     assert_eq!(embedder.0.lock().unwrap().len(), 8, "no paper embedded twice");
 }
+
+/// A reranker that fails gave no order, so similarity decides, as it does with
+/// no reranker. The votes put the off-topic paper first.
+#[tokio::test]
+async fn similarity_orders_hits_when_the_reranker_fails() {
+    let mut r = rig(20).await;
+    mount_arxiv(&r.arxiv, feed(&[("2401.00001", "tax law"), ("2401.00002", "bee dance")])).await;
+    mount_s2(&r.s2, s2_reply(&[("abc", Some("2401.00001"), "tax law")])).await;
+    for id in ["1001.00001", "1001.00002"] {
+        store_paper(&r.ctx, id, "bee foraging", "bee foraging").await;
+    }
+    let server = use_reranker(&mut r.ctx, json!([])).await;
+    server.reset().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
+
+    let (hits, notice, _) =
+        run_three_lane_fusion(&r.ctx, "bee dance", 10, RetrievalPolicy::Live).await;
+    assert!(notice.unwrap().contains("reranker unavailable"));
+    assert_eq!(ids(&hits)[0], "arxiv:2401.00002");
+    assert_eq!(ids(&hits)[3], "arxiv:2401.00001");
+}
+
+/// Half lost is still a note. One more makes the review degraded.
+#[test]
+fn a_review_is_degraded_only_past_half() {
+    let gateway = LitGateway::new(1, 1, 1, true);
+    for answered in [true, true, false, false] {
+        gateway.record_search(search::Endpoint::S2, answered);
+    }
+    assert!(!lost_searches(&gateway).0);
+    gateway.record_search(search::Endpoint::S2, false);
+    assert!(lost_searches(&gateway).0);
+}
