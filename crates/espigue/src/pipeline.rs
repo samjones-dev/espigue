@@ -1439,33 +1439,57 @@ fn live_lane_loss(n_queries: usize, n_papers: usize, errors: &[String]) -> Optio
     }
 }
 
-/// What the services left unanswered over the whole run, and whether that makes
-/// the review degraded.
-///
-/// It does when one service left more than half of its searches unanswered: the
-/// review was then built mostly without that service, and a reader should know
-/// before trusting what it says is missing from the literature. Fewer losses
-/// are a note, because other searches and the local corpus overlap them.
-fn lost_searches(gateway: &search::LitGateway) -> (bool, Option<String>) {
-    let mut degraded = false;
-    let mut parts = Vec::new();
-    for (service, endpoint) in [
-        ("arXiv", search::Endpoint::ArxivSearch),
-        ("Semantic Scholar", search::Endpoint::S2),
-    ] {
-        let tally = gateway.search_tally(endpoint);
-        if tally.lost > 0 {
-            parts.push(format!("{} of {} {service} look-ups", tally.lost, tally.asked));
-            degraded |= tally.lost * 2 > tally.asked;
+/// How a loss of the first search begins, for one live service.
+fn search_failed(service: &str) -> String {
+    format!("the {service} search failed")
+}
+
+/// The searches that one service left unanswered over the whole run.
+#[derive(Debug, PartialEq)]
+struct LostSearches {
+    service: &'static str,
+    /// More than half got no answer. The review was then built mostly without
+    /// that service, and a reader should know before trusting what it says is
+    /// missing from the literature. Fewer losses are a note, because other
+    /// searches and the local corpus overlap them.
+    mostly: bool,
+    text: String,
+}
+
+/// One entry for each service that left a search unanswered.
+fn lost_searches(gateway: &search::LitGateway) -> Vec<LostSearches> {
+    [("arXiv", search::Endpoint::ArxivSearch), ("Semantic Scholar", search::Endpoint::S2)]
+        .into_iter()
+        .map(|(service, endpoint)| (service, gateway.search_tally(endpoint)))
+        .filter(|(_, tally)| tally.lost > 0)
+        .map(|(service, tally)| LostSearches {
+            service,
+            mostly: tally.lost * 2 > tally.asked,
+            text: format!(
+                "{} of {} {service} look-ups got no answer (refused, failed, too slow or over \
+                 the run's limit)",
+                tally.lost, tally.asked
+            ),
+        })
+        .collect()
+}
+
+/// Add the counts of lost searches to the `losses` of the first search. The
+/// first search and the count can tell of the same outage, so a service that is
+/// already among the losses gets its count there and no second entry. Returns
+/// the counts that are only notes.
+fn add_lost_searches(losses: &mut Vec<String>, counts: Vec<LostSearches>) -> Vec<String> {
+    let mut notes = Vec::new();
+    for LostSearches { service, mostly, text } in counts {
+        if let Some(told) = losses.iter_mut().find(|l| l.starts_with(&search_failed(service))) {
+            told.push_str(&format!(", and in the whole run {text}"));
+        } else if mostly {
+            losses.push(text);
+        } else {
+            notes.push(text);
         }
     }
-    let note = (!parts.is_empty()).then(|| {
-        format!(
-            "{} got no answer (refused, failed, too slow or over the run's limit)",
-            parts.join(" and ")
-        )
-    });
-    (degraded, note)
+    notes
 }
 
 /// arxiv lane — returns arXiv's own first `top_k` hits in arXiv's order, and
@@ -2204,7 +2228,7 @@ fn lane_losses(
     let mut losses = Vec::new();
     for (service, loss) in [("arXiv", arxiv), ("Semantic Scholar", s2)] {
         losses.extend(loss.map(|loss| match loss {
-            LaneLoss::Failed(raw) => lost(&format!("the {service} search failed"), &raw, so),
+            LaneLoss::Failed(raw) => lost(&search_failed(service), &raw, so),
             LaneLoss::NoMatch(n) => format!(
                 "{service} found nothing for any of {n} queries, so papers on the question may \
                  be missing"
@@ -2400,7 +2424,7 @@ async fn run_engine_and_finish(
     };
     let checkpoint_store = Arc::new(SqliteCheckpointStore::new((*ctx.lit_pool).clone()));
     let PreNotices {
-        fusion: fusion_notice,
+        fusion: mut fusion_notice,
         gate_failure,
         topicality: topicality_notice,
         seed: seed_notice,
@@ -2651,6 +2675,8 @@ async fn run_engine_and_finish(
     let engine_degradations: Vec<String> =
         gate_failure.into_iter().chain(engine_degradations.iter().map(|raw| engine_loss(raw))).collect();
 
+    let searches_notes = add_lost_searches(&mut fusion_notice, lost_searches(&ctx.gateway));
+
     // Every loss, for the YAML. The notice names only the first few.
     let losses = all_losses(&fusion_notice, &engine_degradations, &coverage_notice);
 
@@ -2665,11 +2691,6 @@ async fn run_engine_and_finish(
     // C3: engine-internal degradations flip the run degraded and append their
     // reasons — never replacing the notices above.
     let (degraded, notice) = fold_engine_degradations(degraded, notice, &engine_degradations);
-    let (mostly_lost, searches_note) = lost_searches(&ctx.gateway);
-    let (degraded, notice) = match searches_note {
-        Some(note) if mostly_lost => fold_engine_degradations(degraded, notice, &[note]),
-        note => fold_note(degraded, notice, note),
-    };
     let (degraded, notice) = match coverage_notice {
         Some(c) if !degraded => (true, format!("⚠ Synthesis degraded: {c}")),
         Some(c) => (degraded, format!("{notice}; {c}")),
@@ -2677,7 +2698,8 @@ async fn run_engine_and_finish(
     };
     let left_out_note =
         passages_left_out_note(n_left_out_total.load(std::sync::atomic::Ordering::Relaxed));
-    let notes: Vec<String> = [
+    let mut notes = searches_notes;
+    notes.extend([
         coverage_note,
         left_out_note,
         abstracts_note,
@@ -2686,10 +2708,7 @@ async fn run_engine_and_finish(
         resumed_notice,
         leftover_ids_note(&leftover_ids),
         unknown_papers_note(&unknown_papers),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    ].into_iter().flatten());
     let (degraded, notice) = notes
         .iter()
         .fold((degraded, notice), |(d, n), note| fold_note(d, n, Some(note.clone())));

@@ -665,7 +665,7 @@ async fn similarity_orders_hits_unless_a_reranker_did() {
 async fn lost_searches_are_counted_for_each_service() {
     // One slot each: every later search finds the budget spent.
     let r = rig(1).await;
-    assert_eq!(lost_searches(&r.ctx.gateway), (false, None));
+    assert_eq!(lost_searches(&r.ctx.gateway), []);
     mount_arxiv(&r.arxiv, feed(FIVE_PAPERS)).await;
     mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
 
@@ -687,18 +687,19 @@ async fn lost_searches_are_counted_for_each_service() {
     );
     // A gap both services answer: arXiv with its one slot, the other from memory.
     run_three_lane_fusion(&r.ctx, "bee dance", 10, RetrievalPolicy::Live).await;
-    let (degraded, note) = lost_searches(&r.ctx.gateway);
-    assert!(!degraded);
-    assert!(note.unwrap().starts_with("1 of 3 Semantic Scholar look-ups got no answer"));
+    let lost = lost_searches(&r.ctx.gateway);
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert!(!lost[0].mostly);
+    assert!(lost[0].text.starts_with("1 of 3 Semantic Scholar look-ups got no answer"));
 
     // Two more gaps that nobody answers.
     for query in ["bee foraging", "bee hive"] {
         run_three_lane_fusion(&r.ctx, query, 10, RetrievalPolicy::Live).await;
     }
-    let (degraded, note) = lost_searches(&r.ctx.gateway);
-    assert!(degraded);
-    let note = note.unwrap();
-    assert!(note.starts_with("2 of 3 arXiv look-ups and 3 of 5 Semantic Scholar look-ups"), "{note}");
+    let lost = lost_searches(&r.ctx.gateway);
+    assert!(lost.iter().all(|l| l.mostly), "{lost:?}");
+    assert!(lost[0].text.starts_with("2 of 3 arXiv look-ups"), "{lost:?}");
+    assert!(lost[1].text.starts_with("3 of 5 Semantic Scholar look-ups"), "{lost:?}");
 }
 
 /// Losing one query of several does not degrade the first search by itself.
@@ -770,4 +771,92 @@ async fn an_unsplit_question_is_named_in_the_notice() {
     mount_s2(&r.s2, s2_reply(&[])).await;
     let review = run_review("How do bees dance?", &ReviewOptions::default(), &r.ctx).await.unwrap();
     assert!(review.notice.contains("was not split into short queries"), "{}", review.notice);
+}
+
+// ── Whole runs ─────────────────────────────────────────────────────────────
+
+/// A model that answers every step of a run. `gate` is its reply to the check
+/// for off-topic papers.
+struct WholeRun {
+    gate: &'static str,
+}
+
+#[async_trait::async_trait]
+impl AgentExecutor for WholeRun {
+    async fn execute(
+        &self,
+        _agent: &base::identity::AgentId,
+        _prompt: &str,
+        _model: &str,
+        task: &str,
+    ) -> AlzinaResult<String> {
+        Ok(match task {
+            "topicality_gate" => self.gate,
+            "seed_query_decompose" => "bee dance\nbee food",
+            "extract_single" => {
+                "<graph><node id=\"n1\"><text>Bees dance to tell others where food is.</text></node></graph>"
+            }
+            "gap_identify" | "synthesis_gap_identify" => "<gaps></gaps>",
+            t if t.starts_with("synthesis") => {
+                "<synthesis><narrative>N [C1].</narrative><claims><claim id=\"C1\">\
+                 <text>Bees dance to tell others where food is.</text>\
+                 <sources><source id=\"arxiv:2401.00001\"/></sources></claim></claims></synthesis>"
+            }
+            t if t.starts_with("narrative") => "Bees dance [C1].",
+            _ => "<fitness_evaluation><score>4</score></fitness_evaluation>",
+        }
+        .to_string())
+    }
+}
+
+/// `run.losses` and `run.notes` of a finished review that mention `text`.
+fn told(review: &ReviewResult, text: &str) -> (Vec<String>, Vec<String>) {
+    let yaml: serde_yaml::Value = serde_yaml::from_str(&review.synthesis_yaml).unwrap();
+    let list = |name: &str| -> Vec<String> {
+        let all: Vec<String> = serde_yaml::from_value(yaml["run"][name].clone()).unwrap_or_default();
+        all.into_iter().filter(|entry| entry.contains(text)).collect()
+    };
+    (list("losses"), list("notes"))
+}
+
+/// The first screen of a finished review names what the services left
+/// unanswered: as a loss when it was most of the searches, else as a note.
+#[tokio::test]
+async fn a_finished_review_tells_how_many_searches_were_lost() {
+    for lost_before in [30, 1] {
+        let mut r = rig(20).await;
+        r.ctx.executor = Arc::new(WholeRun { gate: "0, 1, 2, 3, 4, 5" });
+        mount_arxiv(&r.arxiv, feed(FIVE_PAPERS)).await;
+        mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
+        for _ in 0..lost_before {
+            r.ctx.gateway.record_search(search::Endpoint::ArxivSearch, false);
+        }
+        let review = run_review("How do bees dance?", &ReviewOptions::default(), &r.ctx).await.unwrap();
+
+        let (losses, notes) = told(&review, "arXiv");
+        let mostly = lost_before == 30;
+        assert_eq!((losses.len(), notes.len()), if mostly { (1, 0) } else { (0, 1) }, "{}", review.notice);
+        let count = format!("{lost_before} of {} arXiv look-ups got no answer", lost_before + 2);
+        assert!(review.notice.contains(&count), "{}", review.notice);
+        let first_screen = review.review_markdown.lines().find(|l| l.contains(&count)).unwrap();
+        assert_eq!(first_screen.contains("Lost in this run"), mostly, "{first_screen}");
+    }
+}
+
+/// arXiv refuses every search. The first search fails by it, and the count of
+/// the whole run includes it. The review tells of the outage once.
+#[tokio::test]
+async fn one_outage_is_told_once() {
+    let mut r = rig(20).await;
+    r.ctx.executor = Arc::new(WholeRun { gate: "0, 1, 2, 3, 4, 5" });
+    mount_arxiv(&r.arxiv, ResponseTemplate::new(400).set_body_string("account of jo")).await;
+    mount_s2(&r.s2, s2_reply(&[("abc", Some("2401.00001"), "bee dance"), ("abd", None, "bees")])).await;
+    let review = run_review("How do bees dance?", &ReviewOptions::default(), &r.ctx).await.unwrap();
+
+    let (losses, notes) = told(&review, "arXiv");
+    assert_eq!((losses.len(), notes.len()), (1, 0), "{}", review.notice);
+    assert!(losses[0].starts_with("the arXiv search failed (HTTP 400), so"), "{losses:?}");
+    assert!(losses[0].contains("2 of 2 arXiv look-ups got no answer"), "{losses:?}");
+    assert!(review.review_markdown.contains(&losses[0]), "{}", review.review_markdown);
+    assert!(!review.review_markdown.contains("account of"), "{}", review.review_markdown);
 }
