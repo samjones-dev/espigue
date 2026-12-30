@@ -825,6 +825,7 @@ impl AgentExecutor for WholeRun {
     ) -> AlzinaResult<String> {
         if let ("synthesis_draft", Some(gateway)) = (task, &self.down) {
             gateway.record_search(search::Endpoint::ArxivSearch, false);
+            gateway.record_save(false);
             return Err(base::error::AlzinaError::Orchestration("down".into()));
         }
         Ok(match task {
@@ -927,12 +928,16 @@ async fn a_resumed_review_counts_the_searches_of_the_first_start() {
     let died = run_review("How do bees dance?", &ReviewOptions::default(), &r.ctx).await.unwrap();
     assert!(died.review_markdown.is_empty(), "stage 2 is down");
     let first = r.ctx.gateway.search_tally(search::Endpoint::ArxivSearch);
+    let saves = r.ctx.gateway.save_tally();
 
     r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(20, 0, 20, 0, true));
     r.ctx.executor = Arc::new(WholeRun { gate, down: None });
     let review = resume_review(&died.run_id, &r.ctx).await.unwrap();
     let count = format!("{} of {} arXiv look-ups got no answer", first.lost, first.asked);
     assert_eq!(told(&review, &count).0.len(), 1, "{count}: {}", review.notice);
+    let count = format!("{} of {} papers that the searches found", saves.lost, saves.asked);
+    let (losses, notes) = told(&review, &count);
+    assert_eq!(losses.len() + notes.len(), 1, "{count}: {}", review.notice);
 }
 
 // ── Stage 0 obeys the same limits as the lanes ─────────────────────────────
@@ -1124,4 +1129,63 @@ async fn a_stalled_write_loses_no_paper() {
         .await
         .unwrap();
     assert_eq!(searchable, 12);
+}
+
+/// Cannot embed a passage with the word "broken".
+struct RefusesBroken;
+
+#[async_trait::async_trait]
+impl base::EmbeddingService for RefusesBroken {
+    async fn embed(&self, text: &str, task: EmbeddingTask) -> AlzinaResult<Vec<f32>> {
+        if text.contains("broken") {
+            return Err(base::error::AlzinaError::Search(base::error::SearchDetail {
+                message: "no embedding".into(),
+                degraded: true,
+                degradation_reason: None,
+            }));
+        }
+        WordEmbedder.embed(text, task).await
+    }
+    async fn embed_batch(
+        &self,
+        texts: &[String],
+        task: EmbeddingTask,
+    ) -> AlzinaResult<Vec<Vec<f32>>> {
+        WordEmbedder.embed_batch(texts, task).await
+    }
+    fn dimensions(&self) -> usize {
+        DIM
+    }
+}
+
+/// A paper that could not be saved is told as a loss, whether the save failed
+/// or never started. More than half of them makes the review degraded.
+#[tokio::test]
+async fn papers_that_could_not_be_saved_are_counted() {
+    let mut r = rig(0).await;
+    r.ctx.embedder = Arc::new(RefusesBroken);
+    let papers = |titles: &[&str]| -> Vec<Fetched> {
+        titles
+            .iter()
+            .map(|title| {
+                Fetched::Arxiv(ArxivResult {
+                    arxiv_id: format!("2401.{title}"),
+                    title: title.to_string(),
+                    abstract_text: "text".into(),
+                    authors: vec![],
+                    published: "2024-01-01T00:00:00Z".into(),
+                })
+            })
+            .collect()
+    };
+    save_fetched(&r.ctx, papers(&["a", "broken", "c"]), vec![], 10, SAVE_LIMIT).await;
+    let note = "1 of 3 papers that the searches found could not be saved";
+    let lost = lost_searches(&r.ctx.gateway);
+    assert_eq!((lost.len(), lost[0].mostly, lost[0].text.as_str()), (1, false, note));
+
+    let no_time = std::time::Duration::ZERO;
+    save_fetched(&r.ctx, papers(&["d", "e"]), vec![], 10, no_time).await;
+    let note = "3 of 5 papers that the searches found could not be saved";
+    let lost = lost_searches(&r.ctx.gateway);
+    assert_eq!((lost.len(), lost[0].mostly, lost[0].text.as_str()), (1, true, note));
 }

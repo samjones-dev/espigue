@@ -1341,9 +1341,9 @@ async fn save_fetched(
     let (mut n_saved, mut n_known, mut n_late) = (0usize, 0usize, 0usize);
     let mut saves = tokio::task::JoinSet::new();
     let mut count = |saved: Result<bool, tokio::task::JoinError>| {
-        if matches!(saved, Ok(true)) {
-            n_saved += 1;
-        }
+        let saved = matches!(saved, Ok(true));
+        n_saved += usize::from(saved);
+        ctx.gateway.record_save(saved);
     };
     for (_, paper) in papers {
         let id = paper.id();
@@ -1366,6 +1366,7 @@ async fn save_fetched(
         }
         if started.elapsed() > limit {
             n_late += 1;
+            ctx.gateway.record_save(false);
             continue;
         }
         let ctx = ctx.clone();
@@ -1450,8 +1451,18 @@ struct LostSearches {
     text: String,
 }
 
-/// One entry for each service that left a search unanswered.
+/// One entry for each service that left a search unanswered, and one for papers
+/// that were found but not saved: a paper that is not saved cannot be read.
 fn lost_searches(gateway: &search::LitGateway) -> Vec<LostSearches> {
+    let saves = gateway.save_tally();
+    let unsaved = (saves.lost > 0).then(|| LostSearches {
+        service: "store",
+        mostly: saves.lost * 2 > saves.asked,
+        text: format!(
+            "{} of {} papers that the searches found could not be saved",
+            saves.lost, saves.asked
+        ),
+    });
     [("arXiv", search::Endpoint::ArxivSearch), ("Semantic Scholar", search::Endpoint::S2)]
         .into_iter()
         .map(|(service, endpoint)| (service, gateway.search_tally(endpoint)))
@@ -1465,6 +1476,7 @@ fn lost_searches(gateway: &search::LitGateway) -> Vec<LostSearches> {
                 tally.lost, tally.asked
             ),
         })
+        .chain(unsaved)
         .collect()
 }
 
@@ -2098,6 +2110,8 @@ struct PreNotices {
     arxiv_searches: search::SearchTally,
     #[serde(default)]
     s2_searches: search::SearchTally,
+    #[serde(default)]
+    saves: search::SearchTally,
 }
 
 /// Where the notices from before the engine are kept for a resume: beside the
@@ -2115,6 +2129,7 @@ async fn store_notices(
     let notices = PreNotices {
         arxiv_searches: gateway.search_tally(search::Endpoint::ArxivSearch),
         s2_searches: gateway.search_tally(search::Endpoint::S2),
+        saves: gateway.save_tally(),
         ..notices.clone()
     };
     let saved = match serde_json::to_string(&notices) {
@@ -2962,6 +2977,7 @@ pub async fn resume_review(run_id: &str, ctx: &LitContext) -> anyhow::Result<Rev
     ctx.gateway
         .restore_search_tally(search::Endpoint::ArxivSearch, pre_notices.arxiv_searches);
     ctx.gateway.restore_search_tally(search::Endpoint::S2, pre_notices.s2_searches);
+    ctx.gateway.restore_save_tally(pre_notices.saves);
 
     run_engine_and_finish(
         ctx,
