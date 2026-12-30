@@ -9,10 +9,9 @@ surfaces a field's areas of disagreement and open gaps — using them to drive
 further, targeted literature search. One `OPENROUTER_API_KEY` drives generation,
 embeddings, and reranking.
 
-Two things set it apart. **Every citation and quote is mechanically verified
-against the real source text** — a deterministic check, not the model's word — so
-the review puts a hard floor under the hallucination that plain LLM summarisation
-invites. And it keeps a **persistent local corpus**: every paper it reads, plus
+Two things set it apart. **Every quote is mechanically checked against the
+real source text** — a deterministic check, not the model's word — and the review
+marks each paper it cites without one, so you can see where to look twice. And it keeps a **persistent local corpus**: every paper it reads, plus
 anything you ingest, accumulates into a queryable memory of a field that you own.
 
 The draft stage is an **evolutionary search**, not a single pass: a population of

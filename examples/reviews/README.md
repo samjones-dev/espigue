@@ -25,9 +25,10 @@ schema.
 | [Negotiation and conflict resolution](negotiation-conflict.md) | [yaml](negotiation-conflict.synthesis.yaml) | 193 | 15 | 19 | 6,003 |
 | [Communication and coordination protocols](communication-coordination.md) | [yaml](communication-coordination.synthesis.yaml) | 178 | 20 | 23 | 7,746 |
 
-Every citation and quote in these files was mechanically verified against the
-retrieved source text at generation time — see [Why the output is
-trustworthy](../../crates/espigue/README.md#why-the-output-is-trustworthy).
+Every quote in these files was found word for word in the retrieved source text at
+generation time. Not every citation has one: 74 of the 157 do, and these older
+files do not mark the rest. A quote shows that the passage exists, not that it
+supports the claim. See [Why the output is trustworthy](../../crates/espigue/README.md#why-the-output-is-trustworthy).
 
 To generate your own:
 

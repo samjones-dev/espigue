@@ -90,11 +90,11 @@ review = yaml.safe_load(open("synthesis.yaml"))
 
 for claim in review["claims"]:
     print(claim["support_level"], claim["evidence_grade"], "—", claim["text"])
-    for q in claim["quotes"]:
+    for q in claim.get("quotes", []):            # a claim can have none
         if q["status"] == "verified":            # mechanically verified quote
             print("   ✓", q["source"], "—", q["text"][:80])
 
-print("open gaps:", [g["gap_type"] for g in review["gaps"]])
+print("open gaps:", [g.get("gap_type") for g in review.get("gaps", [])])
 ```
 
 Every field — claims, verified quotes, agreements/disagreements, gaps — is in that
@@ -177,20 +177,19 @@ not by sounding confident.)
 
 ## Why the output is trustworthy
 
-**Citations and quotes are mechanically verified — the guarantee does not depend
-on the model's honesty.** Every citation resolves to a real source the tool
-retrieved and read, and a deterministic conservation check ensures no source is
-fabricated, dropped, or duplicated between the grounded panel and the final
-review. Every quote is then checked by exact substring match against the cited
+**Quotes are mechanically verified — the check does not depend on the model's
+honesty.** It covers quotes, not citations: a claim can cite a paper and quote
+nothing from it, and the review marks each such paper. A cited id that matches no
+stored paper is reported in the run notice. Every quote is checked by exact substring match against the cited
 source's stored text: a quote that matches is marked `verified`; a near-miss is
 snapped to the actual sentence in the source; anything that cannot be grounded is
 flagged (`paraphrased` / `absent`) rather than passed off as real.
 
 This catches a failure mode we hit directly in evaluation: a small model writes a
 fluent sentence, labels it a quote, and attaches a real paper — but the words are
-simply not in the source. The verifier rejects those. The effect is a hard floor
-on citation-and-quote hallucination that holds regardless of how confident the
-generator sounds. (Quote verification runs in the `v2` / `v3` lit-review profiles,
+simply not in the source. The verifier rejects those. The effect is that no
+invented quote is passed off as real, however confident the generator sounds. It
+does not show that a quote supports its claim. (Quote verification runs in the `v2` / `v3` lit-review profiles,
 which are the defaults.)
 
 On top of that floor sits quality tuning. Reviews are scored by an LLM judge
@@ -220,9 +219,10 @@ the review grew from. The YAML holds everything behind the prose in machine-read
   node it resolves to, and a `status` from the mechanical check above. `snapped:
   true` means the tool swapped the model's wording for the closest real sentence.
 - **`citations`** per claim — one entry per cited paper, with the `status` `quoted`
-  or `cited-only`. `cited-only` means no checked quote from that paper stands behind
-  the claim. The prose marks such a paper with †. A checked quote shows that the
-  passage exists. It does not show that the claim reads it well.
+  (a checked quote of 10 words or more), `short-quote` or `cited-only`. The prose
+  marks a paper that is not `quoted` with †. It marks a sentence with ‡ when a
+  figure in it is in none of the checked quotes of its claims. A checked quote shows
+  that the passage exists. It does not show that the claim reads it well.
 - **The shape of the field** as first-class lists: `areas_of_agreement`,
   `areas_of_disagreement`, `uncertainties`, and `minority_reports` — not buried in
   prose.
@@ -239,7 +239,11 @@ the review grew from. The YAML holds everything behind the prose in machine-read
   in; use `run.espigue_version` to name the tool.
 
 `schema_version` is `2.1`. It adds `question`, `run`, `models`, `references` and
-claim ids to `2.0` and moves nothing, so code written for `2.0` still works.
+claim ids to `2.0`. Every `2.0` field is still in its place with its type, but some
+text inside differs: `narrative` and `citation` now hold the marks † and ‡, letters
+such as "2026a", and a reference list in two parts. Change any code that parses
+those strings. A paper you ingested from a subfolder goes by its file name, so its
+id differs from the one in your store.
 
 Each review is therefore a small, queryable knowledge graph of a field: you can
 sort claims by evidence grade, pull only the contested ones, or follow any quote
