@@ -1092,3 +1092,36 @@ fn a_review_is_degraded_only_past_half() {
     gateway.record_search(search::Endpoint::S2, false);
     assert!(lost_searches(&gateway)[0].mostly);
 }
+
+/// One write stalls, as on a busy disk, for longer than SQLite waits for a
+/// lock. The saves behind it wait their turn, and none is lost.
+#[tokio::test]
+async fn a_stalled_write_loses_no_paper() {
+    let r = rig(0).await;
+    let pool = Arc::clone(&r.ctx.lit_pool);
+    let mut stalled = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *stalled).await.unwrap();
+    let papers = (0..12)
+        .map(|i| {
+            Fetched::Arxiv(ArxivResult {
+                arxiv_id: format!("2401.{i:05}"),
+                title: format!("paper {i}"),
+                abstract_text: "bee dance".into(),
+                authors: vec![],
+                published: "2024-01-01T00:00:00Z".into(),
+            })
+        })
+        .collect();
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        sqlx::query("COMMIT").execute(&mut *stalled).await.unwrap();
+        drop(stalled);
+    };
+    tokio::join!(save_fetched(&r.ctx, papers, vec![], 12, SAVE_LIMIT), release);
+
+    let searchable: i64 = sqlx::query_scalar("SELECT count(*) FROM lit_chunks")
+        .fetch_one(pool.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(searchable, 12);
+}
