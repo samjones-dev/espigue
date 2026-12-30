@@ -62,6 +62,9 @@ pub struct LitContext {
     pub reranker: Option<Reranker>,
     /// Per-run pacing + budget gateway, shared across lanes / gaps.
     pub gateway: Arc<LitGateway>,
+    /// How long one search may wait for the live services. See
+    /// [`crate::pipeline::LIVE_LIMIT`].
+    pub live_limit: std::time::Duration,
 }
 
 /// Construction parameters for [`LitContext::open`].
@@ -207,6 +210,7 @@ impl LitContext {
             s2_client,
             reranker,
             gateway,
+            live_limit: crate::pipeline::LIVE_LIMIT,
         })
     }
 

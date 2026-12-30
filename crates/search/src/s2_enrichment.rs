@@ -272,8 +272,7 @@ impl S2Client {
             .map_err(|e| {
                 tracing::warn!(error = %e, "S2 API response body read failed");
                 AlzinaError::Search(SearchDetail {
-                    // "body read failed" keeps the espigue live-lane classifier's
-                    // transient bucket (pipeline.rs live_lane_error_is_transient).
+                    // Says the body was cut short, not refused.
                     message: format!("S2 body read failed: {e}"),
                     degraded: true,
                     degradation_reason: Some(format!("S2 response unreadable: {e}")),
@@ -421,7 +420,7 @@ impl WireS2FullPaper {
     }
 }
 
-/// Error from a raw S2 graph-endpoint call.
+/// Error from a raw S2 graph-endpoint call, or from an arXiv search.
 ///
 /// Carries enough structure for the explorer to classify:
 /// - 429 / 5xx → `RetryAdvice::Retry` (honour Retry-After when present)
@@ -875,7 +874,7 @@ impl S2Client {
 
 // ── Retry-After header parser ─────────────────────────────────────────────────
 
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
     let val = headers.get("retry-after")?;
     let s = val.to_str().ok()?;
     // May be a delta-seconds value or an HTTP-date; we only handle seconds here.

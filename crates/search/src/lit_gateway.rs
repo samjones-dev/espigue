@@ -59,6 +59,10 @@ pub const PDF_DELAY: Duration = Duration::from_secs(1);
 
 /// clawd `MAX_RETRIES`.
 pub const MAX_RETRIES: u32 = 3;
+/// The longest a service may ask a run to wait before a retry. A longer request
+/// ends the call: asking sooner than told is rude, and waiting would hold up a
+/// search that has local results to fall back on.
+pub const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
 /// clawd `BACKOFF_BASE`.
 pub const BACKOFF_BASE: f64 = 2.0;
 
@@ -140,6 +144,11 @@ struct LaneState {
     /// When the next call may fire.
     next_allowed: Instant,
     calls_made: usize,
+    /// Retries this run may still make. They spend no budget, so they need a
+    /// limit of their own.
+    retries_left: usize,
+    /// Set when the service asked for a wait over [`MAX_RETRY_WAIT`].
+    closed_until: Option<Instant>,
 }
 
 impl Lane {
@@ -150,6 +159,10 @@ impl Lane {
             state: Mutex::new(LaneState {
                 next_allowed: Instant::now(),
                 calls_made: 0,
+                // One retry for every two calls. In a logged run that hit rate
+                // limits, 19 of 40 calls were refused.
+                retries_left: (max_calls / 2).max(MAX_RETRIES as usize),
+                closed_until: None,
             }),
         }
     }
@@ -173,10 +186,33 @@ impl Lane {
         Acquire::Proceed
     }
 
-    /// Wait for the next slot without spending budget.
-    async fn pace(&self) {
-        let wait_until = Self::reserve(&mut *self.state.lock().await, self.min_interval);
+    /// Wait for the next slot without spending budget. `false` when the run has
+    /// no retries left.
+    async fn pace_retry(&self) -> bool {
+        let mut s = self.state.lock().await;
+        if s.retries_left == 0 {
+            return false;
+        }
+        s.retries_left -= 1;
+        let wait_until = Self::reserve(&mut s, self.min_interval);
+        drop(s);
         tokio::time::sleep_until(wait_until).await;
+        true
+    }
+
+    /// The service asked for a wait: every caller of this lane obeys it.
+    async fn hold_for(&self, wait: Duration) {
+        let mut s = self.state.lock().await;
+        let until = Instant::now() + wait;
+        if wait > MAX_RETRY_WAIT {
+            s.closed_until = Some(until);
+        } else {
+            s.next_allowed = s.next_allowed.max(until);
+        }
+    }
+
+    async fn is_closed(&self) -> bool {
+        self.state.lock().await.closed_until.is_some_and(|until| Instant::now() < until)
     }
 
     /// Reserve the next slot and return when it opens.
@@ -362,6 +398,16 @@ impl LitGateway {
             match op().await {
                 Ok(v) => return Ok(v),
                 Err(RetryAdvice::Fatal(e)) => return Err(e),
+                Err(RetryAdvice::Retry { error, retry_after })
+                    if retry_after.is_some_and(|wait| wait > MAX_RETRY_WAIT) =>
+                {
+                    return Err(format!(
+                        "{} asked for a wait of {} s, over the {} s limit: {error}",
+                        endpoint.label(),
+                        retry_after.unwrap_or_default().as_secs(),
+                        MAX_RETRY_WAIT.as_secs(),
+                    ));
+                }
                 Err(RetryAdvice::Retry { error, retry_after }) => {
                     last_err = error;
                     let wait = retry_after.unwrap_or_else(|| {
@@ -391,13 +437,17 @@ impl LitGateway {
     /// One outside call, retried with [`with_backoff`](Self::with_backoff).
     ///
     /// The first attempt spends a budget slot. A retry waits its turn like any
-    /// call but spends nothing, so rate limiting costs a run time, not reach.
+    /// call but spends one of the run's retries instead: half as many as calls.
+    /// When the service names a wait, every later call to it waits that long.
     /// `Err` when the budget is gone or every attempt failed.
     pub async fn call<T, F, Fut>(&self, endpoint: Endpoint, mut op: F) -> Result<T, String>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, RetryAdvice>>,
     {
+        if self.lane(endpoint).is_closed().await {
+            return Err(format!("{} asked for a long wait — not asked again yet", endpoint.label()));
+        }
         if self.acquire(endpoint).await == Acquire::BudgetExhausted {
             return Err(format!(
                 "{} per-run call budget exhausted — lane degraded to local",
@@ -409,10 +459,17 @@ impl LitGateway {
             let wait_turn = std::mem::replace(&mut retry, true);
             let attempt = op();
             async move {
-                if wait_turn {
-                    self.lane(endpoint).pace().await;
+                if wait_turn && !self.lane(endpoint).pace_retry().await {
+                    return Err(RetryAdvice::Fatal(format!(
+                        "{} refused, and the run has no retries left",
+                        endpoint.label()
+                    )));
                 }
-                attempt.await
+                let answer = attempt.await;
+                if let Err(RetryAdvice::Retry { retry_after: Some(wait), .. }) = &answer {
+                    self.lane(endpoint).hold_for(*wait).await;
+                }
+                answer
             }
         })
         .await
@@ -707,5 +764,55 @@ mod tests {
 
         let refused = gw.call(Endpoint::ArxivSearch, || async { Ok::<_, RetryAdvice>(1) }).await;
         assert!(refused.unwrap_err().contains("budget exhausted"));
+    }
+
+    fn refusal<T>(wait_secs: Option<u64>) -> Result<T, RetryAdvice> {
+        Err(RetryAdvice::Retry {
+            error: "HTTP 429".into(),
+            retry_after: wait_secs.map(Duration::from_secs),
+        })
+    }
+
+    /// A service that refuses everything gets at most one and a half times the
+    /// budget in requests, not three times.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_has_a_limited_number_of_retries() {
+        let gw = LitGateway::new(40, 1, 1, true);
+        let requests = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..50 {
+            let answer = gw.call(Endpoint::ArxivSearch, || async {
+                requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                refusal::<()>(None)
+            });
+            assert!(answer.await.is_err());
+        }
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 60);
+    }
+
+    /// Other callers obey a wait too. A wait over the limit ends the call and
+    /// keeps the next caller away.
+    #[tokio::test(start_paused = true)]
+    async fn a_named_wait_is_obeyed_up_to_the_limit() {
+        let gw = LitGateway::new(9, 9, 9, true);
+        let started = Instant::now();
+        let mut first = true;
+        let refused_once = gw.call(Endpoint::S2, || {
+            let answer = if std::mem::take(&mut first) { refusal(Some(20)) } else { Ok(()) };
+            async { answer }
+        });
+        let other = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            gw.call(Endpoint::S2, || async { Ok::<_, RetryAdvice>(Instant::now()) }).await
+        };
+        let (refused_once, other) = tokio::join!(refused_once, other);
+        assert_eq!(refused_once, Ok(()));
+        assert!(other.unwrap() - started >= Duration::from_secs(20));
+
+        let started = Instant::now();
+        let long = gw.call(Endpoint::ArxivSearch, || async { refusal::<()>(Some(3600)) }).await;
+        assert!(long.unwrap_err().contains("3600 s"));
+        let next = gw.call(Endpoint::ArxivSearch, || async { Ok::<_, RetryAdvice>(()) }).await;
+        assert!(next.unwrap_err().contains("not asked again"));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

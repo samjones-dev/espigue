@@ -152,6 +152,10 @@ async fn store_paper(ctx: &LitContext, arxiv_id: &str, title: &str, abstract_tex
         .unwrap();
 }
 
+fn soon() -> tokio::time::Instant {
+    tokio::time::Instant::now() + LIVE_LIMIT
+}
+
 fn ids(hits: &[FusedHit]) -> Vec<&str> {
     hits.iter().map(|h| h.source_id.as_str()).collect()
 }
@@ -174,6 +178,7 @@ async fn arxiv_lane_returns_the_feed_in_feed_order() {
     let (hits, degraded) = run_arxiv_lane_for_synthesize(
         &["bee waggle dance".to_string()],
         7,
+        soon(),
         &r.ctx.arxiv_client,
         &r.ctx.lit_store,
         r.ctx.embedder.as_ref(),
@@ -342,6 +347,7 @@ async fn thin_strict_search_falls_back_to_any_term() {
     let (hits, notice) = run_arxiv_lane_for_synthesize(
         &["bee dance".to_string()],
         10,
+        soon(),
         &r.ctx.arxiv_client,
         &r.ctx.lit_store,
         r.ctx.embedder.as_ref(),
@@ -562,4 +568,30 @@ async fn explorer_starts_from_on_topic_papers_not_famous_ones() {
     );
     // Three starts and "near". "far" resembles only the start that cites it.
     assert_eq!(stats.papers_discovered, 4, "{:?}", stats.notes);
+}
+
+// ── Time limit on live search ──────────────────────────────────────────────
+
+/// arXiv hangs. The search still ends on time, with what the corpus and the
+/// other service gave, and says what it lost.
+#[tokio::test]
+async fn a_hanging_service_costs_the_limit_and_nothing_else() {
+    let mut r = rig(20).await;
+    r.ctx.live_limit = std::time::Duration::from_secs(2);
+    store_paper(&r.ctx, "1001.00001", "bee foraging", "bee foraging").await;
+    mount_arxiv(&r.arxiv, feed(FIVE_PAPERS).set_delay(std::time::Duration::from_secs(30))).await;
+    mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
+
+    let queries = ["bee dance", "honeybee foraging", "bee hive", "bee food"].map(String::from);
+    let started = std::time::Instant::now();
+    let (hits, notice, _) =
+        run_fusion_with_live_queries(&r.ctx, "bees", &queries, 10, RetrievalPolicy::Live).await;
+
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    let mut got = ids(&hits);
+    got.sort();
+    assert_eq!(got, ["arxiv:1001.00001", "s2:abc"]);
+    let notice = notice.unwrap();
+    assert!(notice.contains("arXiv search failed for 4 of 4 queries: no answer"), "{notice}");
+    assert_eq!(r.ctx.gateway.snapshot().await.arxiv_calls, 1, "no slot spent after the limit");
 }

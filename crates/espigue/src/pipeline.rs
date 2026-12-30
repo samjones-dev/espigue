@@ -711,6 +711,7 @@ async fn run_fusion_with_live_queries(
         );
     }
 
+    let deadline = tokio::time::Instant::now() + ctx.live_limit;
     let arxiv_start = std::time::Instant::now();
     let s2_start = std::time::Instant::now();
 
@@ -723,6 +724,7 @@ async fn run_fusion_with_live_queries(
                 run_arxiv_lane_for_synthesize(
                     live_queries,
                     top_k,
+                    deadline,
                     &ctx.arxiv_client,
                     lit_store,
                     embedder.as_ref(),
@@ -741,6 +743,7 @@ async fn run_fusion_with_live_queries(
                 run_s2_lane_for_synthesize(
                     live_queries,
                     top_k,
+                    deadline,
                     s2_client,
                     Some(ctx.lit_pool.as_ref()),
                     Some(lit_store.as_ref()),
@@ -1155,6 +1158,29 @@ fn spawn_fulltext_promotion(
     promotion_handles
 }
 
+/// How long one search may wait for arXiv and Semantic Scholar together. What
+/// has arrived by then is used, and the local search runs whatever happened.
+///
+/// In three logged runs every arXiv search that got an answer had it within 68
+/// seconds, queue included. A gap search is abandoned after 180 seconds with
+/// nothing to show, so this leaves half of that for saving papers and for the
+/// local search.
+pub const LIVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// `search`, unless `deadline` comes first.
+async fn in_time<T>(
+    deadline: tokio::time::Instant,
+    search: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    // A poll after the deadline could still spend a budget slot.
+    if tokio::time::Instant::now() < deadline
+        && let Ok(answer) = tokio::time::timeout_at(deadline, search).await
+    {
+        return answer;
+    }
+    Err("no answer within the time limit".to_string())
+}
+
 /// Fewer distinct arXiv papers than this, and the lane searches again with
 /// looser queries.
 const ARXIV_ENOUGH: usize = 5;
@@ -1187,6 +1213,7 @@ fn live_lane_notice(
 async fn run_arxiv_lane_for_synthesize(
     queries: &[String],
     top_k: usize,
+    deadline: tokio::time::Instant,
     client: &search::ArxivClient,
     lit_store: &search::SqliteVecStore,
     embedder: &dyn base::EmbeddingService,
@@ -1206,14 +1233,10 @@ async fn run_arxiv_lane_for_synthesize(
             .arxiv_searches
             .get_or_fetch(&expression, || {
                 gateway.call(Endpoint::ArxivSearch, || async {
-                    client.search_up_to(&expression, top_k).await.map_err(|e| {
-                        let msg = e.to_string();
-                        if live_lane_error_is_transient(&msg) {
-                            search::RetryAdvice::Retry { error: msg, retry_after: None }
-                        } else {
-                            search::RetryAdvice::Fatal(msg)
-                        }
-                    })
+                    client
+                        .search_up_to(&expression, top_k)
+                        .await
+                        .map_err(|e| e.into_retry_advice())
                 })
             })
             .await
@@ -1224,7 +1247,7 @@ async fn run_arxiv_lane_for_synthesize(
     let mut errors: Vec<String> = Vec::new();
     let mut strict = Vec::new();
     for form in &forms {
-        match ask(form.strict.clone()).await {
+        match in_time(deadline, ask(form.strict.clone())).await {
             Ok(papers) => strict.push(papers),
             Err(e) => errors.push(e),
         }
@@ -1235,7 +1258,7 @@ async fn run_arxiv_lane_for_synthesize(
     if errors.is_empty() && arxiv_results.len() < ARXIV_ENOUGH.min(top_k) {
         let mut broad = Vec::new();
         for expression in forms.iter().filter_map(|f| f.broad.clone()) {
-            match ask(expression).await {
+            match in_time(deadline, ask(expression)).await {
                 Ok(papers) => broad.push(papers),
                 Err(e) => errors.push(e),
             }
@@ -1317,25 +1340,10 @@ async fn run_arxiv_lane_for_synthesize(
 }
 
 /// S2 lane — abstract-first, skip-if-ingested, canonical keying.
-/// Transient-vs-fatal classifier for live-lane search errors (arXiv Atom +
-/// S2 enrich), matched on the lanes' own error message formats.
-///
-/// Transient (retry, paced by the gateway): transport-level send/read
-/// failures — no HTTP exchange completed — plus HTTP 429 and 5xx. Fatal
-/// (surface immediately): everything else — 4xx bad-query/auth errors, and a
-/// complete body that does not parse, that retrying cannot help.
-fn live_lane_error_is_transient(msg: &str) -> bool {
-    let m = msg.to_ascii_lowercase();
-    m.contains("send failed")
-        || m.contains("body read failed")
-        || m.contains("response unreadable")
-        || m.contains("http 429")
-        || m.contains("http 5")
-}
-
 async fn run_s2_lane_for_synthesize(
     queries: &[String],
     top_k: usize,
+    deadline: tokio::time::Instant,
     s2_client: &search::S2Client,
     lit_pool: Option<&sqlx::SqlitePool>,
     lit_store: Option<&search::SqliteVecStore>,
@@ -1353,15 +1361,12 @@ async fn run_s2_lane_for_synthesize(
     let mut errors: Vec<String> = Vec::new();
     let mut answers = Vec::new();
     for query in queries {
-        let answer = gateway
-            .s2_searches
-            .get_or_fetch(query, || {
-                gateway.call(search::Endpoint::S2, || async {
-                    s2_client.search_papers(query, limit).await.map_err(|e| e.into_retry_advice())
-                })
+        let answer = gateway.s2_searches.get_or_fetch(query, || {
+            gateway.call(search::Endpoint::S2, || async {
+                s2_client.search_papers(query, limit).await.map_err(|e| e.into_retry_advice())
             })
-            .await;
-        match answer {
+        });
+        match in_time(deadline, answer).await {
             Ok(papers) => answers.push(papers),
             Err(e) => errors.push(e),
         }
@@ -2339,25 +2344,6 @@ pub async fn finalize_run(ctx: &LitContext, run_id: &str) -> anyhow::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Transient classifier matches the live lanes' own error formats:
-    /// transport send/read failures, 429, and 5xx retry; 4xx surface fatal.
-    #[test]
-    fn live_lane_transient_classifier() {
-        // Transient — the exact live-probe failure classes.
-        assert!(live_lane_error_is_transient(
-            "search error: arxiv send failed: error sending request for url (…)"
-        ));
-        assert!(live_lane_error_is_transient("search error: S2 send failed: connection reset"));
-        assert!(live_lane_error_is_transient("search error: S2 HTTP 429 Too Many Requests: {…}"));
-        assert!(live_lane_error_is_transient("search error: arxiv HTTP 503 Service Unavailable: …"));
-        assert!(live_lane_error_is_transient("arxiv Atom body read failed: timed out"));
-        // Fatal — retrying cannot help.
-        assert!(!live_lane_error_is_transient("S2 response decode failed: invalid type: null"));
-        assert!(!live_lane_error_is_transient("search error: arxiv HTTP 404: not found"));
-        assert!(!live_lane_error_is_transient("search error: S2 HTTP 403: auth failed"));
-        assert!(!live_lane_error_is_transient("arxiv search endpoint not found"));
-    }
 
     #[test]
     fn parse_keep_indices_handles_clean_and_prose_replies() {

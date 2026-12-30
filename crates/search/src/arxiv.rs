@@ -29,6 +29,7 @@
 //! `arxiv_id` path segment derives from upstream Atom data; caller-supplied
 //! full URLs are never accepted.
 
+use crate::s2_enrichment::{parse_retry_after, S2CallError};
 use crate::http_cap::{read_text_capped, API_BODY_MAX_BYTES, LARGE_BODY_MAX_BYTES};
 use base::error::{AlzinaError, AlzinaResult, SearchDetail};
 use quick_xml::events::Event;
@@ -224,19 +225,23 @@ impl ArxivClient {
     ///
     /// On HTTP non-2xx returns `Err(AlzinaError::Search { degraded: true, ... })`.
     pub async fn search(&self, query: &str) -> AlzinaResult<Vec<ArxivResult>> {
-        self.search_up_to(query, self.config.limit).await
+        self.search_up_to(query, self.config.limit)
+            .await
+            .map_err(|e| search_err(e.message.clone(), e.message))
     }
 
-    /// [`search`](Self::search) with a caller-chosen result limit.
+    /// [`search`](Self::search) with a caller-chosen result limit, and an error
+    /// that says whether to retry and how long arXiv asks to be left alone.
     pub async fn search_up_to(
         &self,
         query: &str,
         limit: usize,
-    ) -> AlzinaResult<Vec<ArxivResult>> {
+    ) -> Result<Vec<ArxivResult>, S2CallError> {
         self.rate_limit_gate().await;
 
         let limit_str = limit.to_string();
         let url = format!("{}/query", self.config.base_url.trim_end_matches('/'));
+        let no_exchange = |message| S2CallError { status: None, retry_after: None, message };
 
         let resp = self
             .client
@@ -244,36 +249,31 @@ impl ArxivClient {
             .query(&[("search_query", query), ("max_results", &limit_str)])
             .send()
             .await
-            .map_err(|e| {
-                tracing::warn!(error = %e, "arxiv Atom send failed");
-                search_err(
-                    format!("arxiv send failed: {e}"),
-                    format!("arxiv unreachable: {e}"),
-                )
-            })?;
+            .map_err(|e| no_exchange(format!("arxiv send failed: {e}")))?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
+        let status = resp.status();
+        if !status.is_success() {
+            let retry_after = parse_retry_after(resp.headers());
             let body_text = read_text_capped(resp, API_BODY_MAX_BYTES, "arxiv Atom")
                 .await
                 .unwrap_or_else(|_| "<unreadable>".into());
             tracing::warn!(status = %status, body = %body_text, "arxiv API non-2xx response");
-            let reason = match status.as_u16() {
-                429 => "arxiv rate-limited; retry later".to_string(),
-                404 => "arxiv search endpoint not found".to_string(),
-                _ => format!("arxiv returned {status}"),
-            };
-            return Err(search_err(format!("arxiv HTTP {status}: {body_text}"), reason));
+            return Err(S2CallError {
+                status: Some(status.as_u16()),
+                retry_after,
+                message: format!("arxiv HTTP {status}: {body_text}"),
+            });
         }
 
-        let xml = read_text_capped(resp, API_BODY_MAX_BYTES, "arxiv Atom").await.map_err(|e| {
-            search_err(
-                format!("arxiv Atom body read failed: {e}"),
-                format!("arxiv Atom response unreadable: {e}"),
-            )
-        })?;
+        let xml = read_text_capped(resp, API_BODY_MAX_BYTES, "arxiv Atom")
+            .await
+            .map_err(|e| no_exchange(format!("arxiv Atom body read failed: {e}")))?;
 
-        parse_atom_xml(&xml)
+        parse_atom_xml(&xml).map_err(|e| S2CallError {
+            status: Some(status.as_u16()),
+            retry_after: None,
+            message: e.to_string(),
+        })
     }
 
     /// Fetch metadata for specific arxiv ids in one batched Atom call.
@@ -717,6 +717,20 @@ mod tests {
     }
 
     // ── Test 5: HTTP 500 returns degraded error ────────────────────────────
+
+    /// The wait that arXiv asks for reaches the caller.
+    #[tokio::test]
+    async fn a_refusal_carries_the_wait_arxiv_asked_for() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "7"))
+            .mount(&server)
+            .await;
+        let client = ArxivClient::new(cfg_for(&server)).unwrap();
+        let err = client.search_up_to("bees", 5).await.unwrap_err();
+        assert_eq!(err.status, Some(429));
+        assert_eq!(err.retry_after, Some(std::time::Duration::from_secs(7)));
+    }
 
     #[tokio::test]
     async fn search_returns_degraded_on_http_error() {
