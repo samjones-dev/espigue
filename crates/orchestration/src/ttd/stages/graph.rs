@@ -301,24 +301,33 @@ impl GraphDraftGen {
 
 /// Simple substring-based quote verification.
 ///
-/// Returns "verified" if the quote is found verbatim in the source text,
-/// "paraphrased" if a long common subsequence is found (≥70% overlap),
+/// Runs of whitespace count as one space on both sides: stored text carries
+/// PDF line breaks and doubled spaces that a model tidies when it copies.
+/// Words, digits, order and punctuation must still match exactly.
+///
+/// Returns "verified" if the quote is found in the source text,
+/// "paraphrased" if it matches only when case is ignored,
 /// or "absent" otherwise.
 pub(crate) fn verify_quote_status(quote: &str, source_text: &str) -> String {
-    if source_text.is_empty() || quote.is_empty() {
+    let quote = collapse_whitespace(quote);
+    let source = collapse_whitespace(source_text);
+    if source.is_empty() || quote.is_empty() {
         return "unverified".to_string();
     }
     // Verbatim match (case-sensitive).
-    if source_text.contains(quote.trim()) {
+    if source.contains(&quote) {
         return "verified".to_string();
     }
     // Case-insensitive substring check as paraphrase proxy.
-    let quote_lower = quote.to_lowercase();
-    let source_lower = source_text.to_lowercase();
-    if source_lower.contains(&quote_lower) {
+    if source.to_lowercase().contains(&quote.to_lowercase()) {
         return "paraphrased".to_string();
     }
     "absent".to_string()
+}
+
+/// Trim `text` and turn each run of whitespace into one space.
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Parse an `extraction_single` XML response into an `ArgumentationGraph`.
@@ -1330,6 +1339,28 @@ mod tests {
     /// With 15 experts, no more than 10 extraction spawns run concurrently.
     ///
     /// We verify this by counting max concurrent in-flight tasks.
+    /// Stored text has PDF line breaks and doubled spaces; a model tidies them.
+    /// That alone must not reject a true quote. Any changed word, digit or
+    /// punctuation mark still must.
+    #[test]
+    fn quote_check_ignores_whitespace_runs_and_nothing_else() {
+        use super::verify_quote_status as check;
+        let source = "Here our  first \nresult holds , in 40\u{a0}% of\n\ncases.";
+        assert_eq!(check("our first result holds", source), "verified");
+        assert_eq!(check(" in 40 % of cases.\n", source), "verified");
+        assert_eq!(check("Our first result holds", source), "paraphrased");
+        for changed in [
+            "our second result holds",
+            "result first our holds",
+            "in 41 % of cases.",
+            "our first result holds,",
+            "ourfirst result holds",
+        ] {
+            assert_eq!(check(changed, source), "absent", "{changed:?}");
+        }
+        assert_eq!(check(" \n ", source), "unverified");
+    }
+
     #[tokio::test]
     async fn extraction_concurrency_capped_at_10() {
         use std::sync::atomic::{AtomicUsize, Ordering};

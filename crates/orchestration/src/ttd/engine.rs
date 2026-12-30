@@ -83,6 +83,18 @@ use crate::ttd::{TtdMachine};
 #[async_trait::async_trait]
 pub trait PanelRefresher: Send + Sync {
     async fn refresh(&self, source_ids: &[String]) -> Result<Vec<ExpertResponse>, String>;
+
+    /// Log how much text the store holds for the papers of one step, with the
+    /// source of each quote and whether it verified. The engine has no store of
+    /// its own to ask. A measurement only, so the default does nothing.
+    async fn log_text_held(
+        &self,
+        _run_id: &str,
+        _step: &str,
+        _papers: &[String],
+        _quotes: &[(String, bool)],
+    ) {
+    }
 }
 
 /// Restored stage artifacts for resuming a checkpointed run
@@ -119,6 +131,10 @@ impl std::fmt::Debug for ResumeState {
             .finish()
     }
 }
+
+/// Cap on the stage-2 refreshed panel (one provenance header line per member).
+/// Bounds the prompt only: quote checks load every quoted source.
+const REFRESH_PANEL_CAP: usize = 30;
 
 /// Configuration for the three-stage TTD engine run.
 ///
@@ -483,15 +499,18 @@ pub async fn run_engine_with_bib(
                             .into_iter()
                             .map(|e| (e.expert_id.as_str().to_string(), e.prose))
                             .collect();
-                        let (mut n_verified, mut n_other) = (0usize, 0usize);
+                        let (mut n_verified, mut n_other, mut n_unchecked) =
+                            (0usize, 0usize, 0usize);
                         for node in &mut graph.nodes {
                             if let Some(q) = node.quote.as_deref().filter(|q| !q.trim().is_empty()) {
-                                let status = match texts.get(&node.expert_id) {
-                                    Some(t) => {
-                                        crate::ttd::stages::graph::verify_quote_status(q, t)
-                                    }
-                                    None => "absent".to_string(),
+                                // No stored text means nothing to check against:
+                                // keep the in-machine verdict, never claim "absent".
+                                let Some(t) = texts.get(&node.expert_id) else {
+                                    n_unchecked += 1;
+                                    continue;
                                 };
+                                let status =
+                                    crate::ttd::stages::graph::verify_quote_status(q, t);
                                 if status == "verified" { n_verified += 1 } else { n_other += 1 }
                                 node.verification_status = Some(status);
                             }
@@ -501,6 +520,7 @@ pub async fn run_engine_with_bib(
                             run_id = %config.run_id,
                             n_verified,
                             n_other,
+                            n_unchecked,
                             "ttd_perf: graph quote re-verification (DB-backed)"
                         );
                     }
@@ -513,6 +533,19 @@ pub async fn run_engine_with_bib(
                     }
                 }
             }
+        }
+
+        if let Some(ref refresher) = config.panel_refresher {
+            let papers: Vec<String> = graph.nodes.iter().map(|n| n.expert_id.clone()).collect();
+            let quotes: Vec<(String, bool)> = graph
+                .nodes
+                .iter()
+                .filter(|n| n.quote.as_deref().is_some_and(|q| !q.trim().is_empty()))
+                .map(|n| {
+                    (n.expert_id.clone(), n.verification_status.as_deref() == Some("verified"))
+                })
+                .collect();
+            refresher.log_text_held(&config.run_id, "graph", &papers, &quotes).await;
         }
 
         // B2 checkpoint seam: save AFTER the re-verify block so a resumed run
@@ -547,6 +580,15 @@ pub async fn run_engine_with_bib(
                 }
             }
             ids.retain(|id| !id.trim().is_empty());
+            if ids.len() > REFRESH_PANEL_CAP {
+                tracing::warn!(
+                    run_id = %config.run_id,
+                    requested = ids.len(),
+                    cap = REFRESH_PANEL_CAP,
+                    "stage-2 panel refresh truncated to cap — dropping latest graph-only ids"
+                );
+                ids.truncate(REFRESH_PANEL_CAP);
+            }
             let refresh_start = std::time::Instant::now();
             match refresher.refresh(&ids).await {
                 Ok(p) if !p.is_empty() => {
@@ -2477,6 +2519,73 @@ mod tests {
             "C3: degradation reason must name the bibliography write, got {:?}",
             result.degradations
         );
+    }
+
+    /// Records each request and resolves nothing, as if no text were stored.
+    #[derive(Default)]
+    struct EmptyRefresher(std::sync::Mutex<Vec<usize>>);
+
+    #[async_trait]
+    impl PanelRefresher for EmptyRefresher {
+        async fn refresh(&self, source_ids: &[String]) -> Result<Vec<ExpertResponse>, String> {
+            self.0.lock().unwrap().push(source_ids.len());
+            Ok(Vec::new())
+        }
+    }
+
+    /// Extracts one quoted node from every paper.
+    struct QuotingExecutor;
+
+    #[async_trait]
+    impl AgentExecutor for QuotingExecutor {
+        async fn execute(
+            &self,
+            agent_id: &base::identity::AgentId,
+            instruction: &str,
+            model: &str,
+            task: &str,
+        ) -> base::AlzinaResult<String> {
+            if task == "extract_single" {
+                return Ok("<graph><node id=\"C1\" type=\"claim\">\
+                    <text>Thaw releases methane</text>\
+                    <quote>permafrost thaw releases methane</quote>\
+                    </node></graph>"
+                    .to_string());
+            }
+            ThreeStageStubExecutor.execute(agent_id, instruction, model, task).await
+        }
+    }
+
+    /// A source with no stored text cannot be checked, so the re-check must not
+    /// overturn the verdict the graph stage reached on the panel's own text.
+    /// The prompt panel, unlike the quote check, stays capped.
+    #[tokio::test]
+    async fn quote_recheck_keeps_verdict_when_source_has_no_stored_text() {
+        let mut panel = stub_panel();
+        panel[0].prose = "We show that permafrost thaw releases methane.".into();
+        for i in 0..REFRESH_PANEL_CAP {
+            let mut extra = panel[0].clone();
+            extra.expert_id = SourceId::try_new(format!("arxiv:2501.{i:05}")).unwrap();
+            panel.push(extra);
+        }
+        let refresher = Arc::new(EmptyRefresher::default());
+        let mut config = EngineConfig::new(
+            "test-agent", "google/gemini-2.5-flash", "study", "round-1", "q",
+        )
+        .with_panel_refresher(refresher.clone());
+        config.ttd_config.n_initial_drafts = 1;
+        config.ttd_config.n_denoise_steps = 1;
+
+        let result = run_engine(&panel, &config, Arc::new(QuotingExecutor))
+            .await
+            .expect("run_engine must succeed");
+
+        let quoted: Vec<_> = result.graph.nodes.iter().filter(|n| n.quote.is_some()).collect();
+        assert!(!quoted.is_empty());
+        for n in quoted {
+            assert_eq!(n.verification_status.as_deref(), Some("verified"), "{}", n.expert_id);
+        }
+        assert_eq!(refresher.0.lock().unwrap()[1], REFRESH_PANEL_CAP);
     }
 
     /// C3: a clean engine run reports zero degradations — no false positives.

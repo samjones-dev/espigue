@@ -45,8 +45,6 @@ pub const DEFAULT_MODEL: &str = "anthropic/claude-haiku-5.5";
 pub const DEFAULT_MERGER_MODEL: &str = "anthropic/claude-opus-4.8";
 /// Agent-id stamped on TTD executor spawns.
 const TTD_AGENT_ID: &str = "alzina-ttd";
-/// Cap on the stage-2 refreshed panel (one provenance header line per member).
-const REFRESH_PANEL_CAP: usize = 30;
 /// Ceiling (seconds) on waiting for initial-panel full-text promotion.
 const FULLTEXT_WAIT_SECS: u64 = 180;
 
@@ -517,10 +515,9 @@ fn synthetic_hits_for_ids(ids: &[String]) -> Vec<FusedHit> {
 
 /// Rebuild a panel from recorded source ids — the resume path's panel
 /// restore. Same mechanism as the stage-2 refresher (synthetic hits →
-/// `build_panel`, a pure SQL read) but WITHOUT the [`REFRESH_PANEL_CAP`]
-/// truncation, so the full original panel survives. Ids that resolve to no
-/// local text are dropped with a warning; the caller decides whether an
-/// empty result is fatal.
+/// `build_panel`, a pure SQL read), so the full original panel survives.
+/// Ids that resolve to no local text are dropped with a warning; the caller
+/// decides whether an empty result is fatal.
 async fn panel_from_source_ids(
     pool: &sqlx::SqlitePool,
     ids: &[String],
@@ -546,7 +543,8 @@ async fn panel_from_source_ids(
 
 /// Rebuilds the stage-2 panel via `build_panel` with synthetic hits (a pure SQL
 /// read of locally-indexed gap-fill papers). Ids unknown to the lit DB produce
-/// empty prose and are dropped.
+/// empty prose and are dropped. Uncapped: the quote checks load source text
+/// through it too. The engine caps the ids it asks for when it builds a prompt.
 struct LitPanelRefresher {
     pool: sqlx::SqlitePool,
 }
@@ -562,18 +560,7 @@ impl orchestration::ttd::engine::PanelRefresher for LitPanelRefresher {
             .filter(|id| !id.trim().is_empty())
             .cloned()
             .collect();
-        let ids: &[String] = if source_ids.len() > REFRESH_PANEL_CAP {
-            tracing::warn!(
-                requested = source_ids.len(),
-                cap = REFRESH_PANEL_CAP,
-                "stage-2 panel refresh truncated to cap — dropping latest graph-only ids"
-            );
-            &source_ids[..REFRESH_PANEL_CAP]
-        } else {
-            &source_ids[..]
-        };
-
-        let panel = orchestration::adapter::build_panel(synthetic_hits_for_ids(ids), &self.pool)
+        let panel = orchestration::adapter::build_panel(synthetic_hits_for_ids(&source_ids), &self.pool)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -591,6 +578,79 @@ impl orchestration::ttd::engine::PanelRefresher for LitPanelRefresher {
         }
         Ok(panel)
     }
+
+    async fn log_text_held(
+        &self,
+        run_id: &str,
+        step: &str,
+        papers: &[String],
+        quotes: &[(String, bool)],
+    ) {
+        log_text_held(&self.pool, run_id, step, papers, Some(quotes)).await;
+    }
+}
+
+/// Log how many of a step's papers the store holds in full, as an abstract only,
+/// or not at all, and with `quotes`, how many quotes of each kind verified.
+/// Each paper counts once. A quote is its source and whether it verified.
+async fn log_text_held(
+    pool: &sqlx::SqlitePool,
+    run_id: &str,
+    step: &str,
+    papers: &[String],
+    quotes: Option<&[(String, bool)]>,
+) {
+    let mut held = std::collections::HashMap::new();
+    let quoted = quotes.unwrap_or_default().iter().map(|(id, _)| id);
+    for id in papers.iter().chain(quoted).filter(|id| !id.trim().is_empty()) {
+        if held.contains_key(id) {
+            continue;
+        }
+        match search::text_held(pool, id).await {
+            Ok(kind) => held.insert(id.clone(), kind),
+            Err(e) => {
+                tracing::warn!(run_id = %run_id, step, error = %e, "text held: store read failed");
+                return;
+            }
+        };
+    }
+    let kinds: Vec<_> = held.values().copied().collect();
+    let quotes = quotes.map(|quotes| {
+        quotes
+            .iter()
+            .map(|(id, verified)| (held.get(id).copied().unwrap_or(search::TextHeld::None), *verified))
+            .collect::<Vec<_>>()
+    });
+    emit_text_held(run_id, step, &kinds, quotes.as_deref());
+}
+
+/// The one place that writes the "text held" line, so its fields stay the same.
+/// The quote fields are left out for a step that has no quotes to check.
+fn emit_text_held(
+    run_id: &str,
+    step: &str,
+    papers: &[search::TextHeld],
+    quotes: Option<&[(search::TextHeld, bool)]>,
+) {
+    use search::TextHeld::{AbstractOnly, FullText, None as NoText};
+    let n_papers = |kind| papers.iter().filter(|k| **k == kind).count();
+    let n_quotes = |kind, ok| quotes.map(|q| q.iter().filter(|x| **x == (kind, ok)).count());
+    tracing::info!(
+        target: "ttd_perf",
+        run_id = %run_id,
+        step,
+        papers = papers.len(),
+        abstract_only = n_papers(AbstractOnly),
+        full_text = n_papers(FullText),
+        no_text = n_papers(NoText),
+        abstract_only_quotes_verified = n_quotes(AbstractOnly, true),
+        abstract_only_quotes_rejected = n_quotes(AbstractOnly, false),
+        full_text_quotes_verified = n_quotes(FullText, true),
+        full_text_quotes_rejected = n_quotes(FullText, false),
+        no_text_quotes_verified = n_quotes(NoText, true),
+        no_text_quotes_rejected = n_quotes(NoText, false),
+        "ttd_perf: text held"
+    );
 }
 
 // ── Three-lane fusion ──────────────────────────────────────────────────────
@@ -700,7 +760,7 @@ async fn run_three_lane_fusion(
                                 source_agent: h.metadata.source_agent.clone(),
                                 source_date: h.metadata.source_date.clone(),
                                 domain: h.metadata.domain.clone(),
-                                content: h.metadata.content_preview.clone(),
+                                content: h.content.unwrap_or_else(|| h.metadata.content_preview.clone()),
                                 content_preview: h.metadata.content_preview,
                                 relevance: h.similarity,
                             })
@@ -868,15 +928,7 @@ fn spawn_fulltext_promotion(
                     return;
                 }
 
-                let already_indexed = matches!(
-                    sqlx::query_as::<_, (String,)>(
-                        "SELECT fulltext_status FROM papers WHERE paper_id = ? LIMIT 1",
-                    )
-                    .bind(&s2_paper_id)
-                    .fetch_optional(pool_clone_pdf.as_ref())
-                    .await,
-                    Ok(Some((ref s,))) if s == "indexed"
-                );
+                let already_indexed = search::has_fulltext(pool_clone_pdf.as_ref(), &s2_paper_id).await.unwrap_or(false);
                 if already_indexed {
                     gateway_clone_pdf.end_flight(&flight_key);
                     return;
@@ -979,15 +1031,7 @@ fn spawn_fulltext_promotion(
                 return;
             }
 
-            let already_indexed = matches!(
-                sqlx::query_as::<_, (String,)>(
-                    "SELECT fulltext_status FROM papers WHERE paper_id = ? LIMIT 1",
-                )
-                .bind(&paper_id)
-                .fetch_optional(pool_clone.as_ref())
-                .await,
-                Ok(Some((ref s,))) if s == "indexed"
-            );
+            let already_indexed = search::has_fulltext(pool_clone.as_ref(), &paper_id).await.unwrap_or(false);
             if already_indexed {
                 gateway_clone.end_flight(&flight_key);
                 return;
@@ -1214,7 +1258,7 @@ async fn run_arxiv_lane_for_synthesize(
             arxiv_id: h.metadata.source_id.clone(),
             title: h.metadata.section.clone().unwrap_or_else(|| h.metadata.source_id.clone()),
             section: h.metadata.section.unwrap_or_default(),
-            content: h.metadata.content_preview.clone(),
+            content: h.content.unwrap_or_else(|| h.metadata.content_preview.clone()),
             content_preview: base::truncate_for_preview(&h.metadata.content_preview),
             relevance: h.similarity,
         })
@@ -1911,6 +1955,65 @@ fn unknown_papers_note(ids: &[String]) -> Option<String> {
     })
 }
 
+/// Characters of paper text that one gap search may add to a prompt.
+///
+/// A chunk holds at most 8,000 and a median body chunk 4,400, so the default
+/// search, 10 chunks from fewer papers, nearly always fits whole. The limit is
+/// there for a large `--top-k`.
+const GAP_TEXT_BUDGET: usize = 60_000;
+
+/// Turn the hits for one gap into prompt text: whole chunks, best first, passing
+/// over any that no longer fits. A cut chunk can lose the very passage that
+/// matched, and nothing in the prompt would show it. Also returns how many hits
+/// were left out.
+fn gap_contexts(hits: Vec<FusedHit>) -> (Vec<orchestration::ttd::stages::RetrievedContext>, usize) {
+    let n_hits = hits.len();
+    let mut left = GAP_TEXT_BUDGET;
+    let contexts: Vec<_> = hits
+        .into_iter()
+        .filter(|h| {
+            let n_chars = h.content.chars().count();
+            let fits = n_chars <= left;
+            if fits {
+                left -= n_chars;
+            }
+            fits
+        })
+        .map(|h| orchestration::ttd::stages::RetrievedContext {
+            source_id: h.source_id,
+            content: h.content,
+            section: h.section,
+        })
+        .collect();
+    let n_left_out = n_hits - contexts.len();
+    (contexts, n_left_out)
+}
+
+/// Tell the reader how much of the panel was read in full, when only part was.
+/// A panel with no full text at all is a degradation and has its own notice.
+fn partial_coverage_note(n_fulltext: usize, n_experts: usize) -> Option<String> {
+    (n_fulltext > 0 && n_fulltext < n_experts).then(|| {
+        format!("{n_fulltext} of {n_experts} papers read in full, the rest from their abstracts")
+    })
+}
+
+/// Tell the reader that the gap searches found more than the prompts could hold.
+fn passages_left_out_note(n: usize) -> Option<String> {
+    (n > 0).then(|| {
+        format!("{n} passage(s) found by gap searches did not fit in a prompt and were not read")
+    })
+}
+
+/// Tell the reader about papers that a local search cannot find by abstract.
+fn unsearchable_abstracts_note(n: usize) -> Option<String> {
+    (n > 0).then(|| {
+        format!(
+            "{n} paper(s) in this store cannot be found by their abstract until they are \
+             fetched again, for example with --seed-papers"
+        )
+    })
+}
+
 /// Note for internal ids left in running prose, or `None` when there are none.
 fn leftover_ids_note(ids: &[String]) -> Option<String> {
     (!ids.is_empty()).then(|| {
@@ -1982,27 +2085,29 @@ async fn run_engine_and_finish(
         resumed: resumed_notice,
     } = pre_notices;
 
+    match search::text_held_in_store(ctx.lit_pool.as_ref()).await {
+        Ok(kinds) => emit_text_held(&run_id, "store", &kinds, None),
+        Err(e) => tracing::warn!(run_id = %run_id, error = %e, "text held: store read failed"),
+    }
+    let panel_ids: Vec<String> = panel.iter().map(|e| e.expert_id.as_str().to_string()).collect();
+    log_text_held(ctx.lit_pool.as_ref(), &run_id, "panel", &panel_ids, None).await;
+
     // Full-text coverage accounting (loud, F6).
     let mut n_fulltext = 0usize;
     for expert in &panel {
-        let status: Option<(String,)> = match sqlx::query_as(
-            "SELECT fulltext_status FROM papers WHERE paper_id = ? LIMIT 1",
-        )
-        .bind(expert.expert_id.as_str())
-        .fetch_optional(ctx.lit_pool.as_ref())
-        .await
+        let has_fulltext = match search::has_fulltext(ctx.lit_pool.as_ref(), expert.expert_id.as_str()).await
         {
-            Ok(row) => row,
+            Ok(v) => v,
             Err(e) => {
                 tracing::warn!(
                     paper_id = %expert.expert_id,
                     error = %e,
-                    "synthesize: fulltext_status probe failed (DB fault, NOT abstract-only); counting as not-indexed"
+                    "synthesize: full-text probe failed (DB fault, NOT abstract-only); counting as not-indexed"
                 );
-                None
+                false
             }
         };
-        if status.map(|(s,)| s == "indexed").unwrap_or(false) {
+        if has_fulltext {
             n_fulltext += 1;
         }
     }
@@ -2021,11 +2126,30 @@ async fn run_engine_and_finish(
     } else {
         None
     };
+    let coverage_note = partial_coverage_note(n_fulltext, panel.len());
+    // Runs with web search mend such papers as they find them. This one cannot.
+    let abstracts_note = if opts.scope == Scope::CorpusOnly {
+        match search::count_unsearchable_abstracts(ctx.lit_pool.as_ref()).await {
+            Ok(n) => unsearchable_abstracts_note(n),
+            Err(e) => {
+                tracing::warn!(run_id = %run_id, error = %e, "synthesize: abstract count failed");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // Passages that gap searches found and no prompt had room for.
+    let n_left_out_total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     // Two retrievers: stage-1 (graph) Live, stage-2 (synthesis) LocalOnly.
     let make_callback = |ctx_c: LitContext, top_k_c: usize, policy_c: RetrievalPolicy| {
+        let n_left_out_total = Arc::clone(&n_left_out_total);
+        let run_id = run_id.clone();
         CallbackLitSearch::new(move |query: String, _top_k_inner: usize| {
             let ctx_inner = ctx_c.clone();
+            let n_left_out_total = Arc::clone(&n_left_out_total);
+            let run_id = run_id.clone();
             async move {
                 let fused = tokio::time::timeout(
                     std::time::Duration::from_secs(180),
@@ -2043,14 +2167,19 @@ async fn run_engine_and_finish(
                         (Vec::new(), None, Vec::new())
                     }
                 };
-                let contexts: Vec<orchestration::ttd::stages::RetrievedContext> = hits
-                    .into_iter()
-                    .map(|h| orchestration::ttd::stages::RetrievedContext {
-                        source_id: h.source_id,
-                        content: h.content,
-                        section: h.section,
-                    })
-                    .collect();
+                let found: Vec<String> = hits.iter().map(|h| h.source_id.clone()).collect();
+                log_text_held(ctx_inner.lit_pool.as_ref(), &run_id, "gap", &found, None).await;
+                let (contexts, n_left_out) = gap_contexts(hits);
+                if n_left_out > 0 {
+                    n_left_out_total.fetch_add(n_left_out, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(
+                        query = %query,
+                        n_sent = contexts.len(),
+                        n_left_out,
+                        limit = GAP_TEXT_BUDGET,
+                        "synthesize: gap search found more text than one prompt may carry"
+                    );
+                }
                 Ok(contexts)
             }
         })
@@ -2120,6 +2249,14 @@ async fn run_engine_and_finish(
     let (engine_yaml, graph_markdown, narrative, run_degraded, run_notice) = match engine_result {
         Ok(mut result) => {
             engine_degradations = std::mem::take(&mut result.degradations);
+            let claims = &result.synthesis.claims;
+            let cited: Vec<String> = claims.iter().flat_map(|c| c.sources.clone()).collect();
+            let quotes: Vec<(String, bool)> = claims
+                .iter()
+                .flat_map(|c| &c.quotes)
+                .map(|q| (q.source.clone(), q.status.as_deref() == Some("verified")))
+                .collect();
+            log_text_held(ctx.lit_pool.as_ref(), &run_id, "review", &cited, Some(&quotes)).await;
             let public_ids = public_local_ids(ctx.lit_pool.as_ref()).await?;
             let graph_markdown = replace_ids(&result.graph.to_markdown(), &public_ids);
             let narrative = result.synthesis.narrative.clone();
@@ -2211,6 +2348,11 @@ async fn run_engine_and_finish(
         Some(c) => (degraded, format!("{notice}; {c}")),
         None => (degraded, notice),
     };
+    let left_out_note =
+        passages_left_out_note(n_left_out_total.load(std::sync::atomic::Ordering::Relaxed));
+    let (degraded, notice) = fold_note(degraded, notice, coverage_note);
+    let (degraded, notice) = fold_note(degraded, notice, left_out_note);
+    let (degraded, notice) = fold_note(degraded, notice, abstracts_note);
     let (degraded, notice) = fold_note(degraded, notice, topicality_notice);
     let (degraded, notice) = fold_note(degraded, notice, seed_notice);
     let (degraded, notice) = fold_note(degraded, notice, resumed_notice);
@@ -2486,6 +2628,52 @@ pub async fn finalize_run(ctx: &LitContext, run_id: &str) -> anyhow::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In-memory store with the literature schema applied.
+    async fn lit_pool() -> sqlx::SqlitePool {
+        // sqlite-vec only attaches to connections opened after it registers.
+        assert!(search::schema::register_sqlite_vec_extension());
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        search::lit_schema::migrate(&pool, 4).await.unwrap();
+        pool
+    }
+
+    /// The quote checks load source text through this, so it must return every
+    /// stored source asked for, including the 31st.
+    #[tokio::test]
+    async fn panel_refresher_returns_every_stored_source() {
+        use orchestration::ttd::engine::PanelRefresher;
+        let pool = lit_pool().await;
+        let ids: Vec<String> = (0..31).map(|i| format!("arxiv:2501.{i:05}")).collect();
+        for id in &ids {
+            sqlx::query(
+                "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at) \
+                 VALUES (?, 'arxiv', '', '', '[]', '')",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO lit_chunks \
+                 (source_type, source_id, chunk_index, content_preview, indexed_at, paper_id, content) \
+                 VALUES ('arxiv', ?1, 0, '', '', ?1, 'stored text of ' || ?1)",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let got = LitPanelRefresher { pool }.refresh(&ids).await.unwrap();
+
+        assert_eq!(got.len(), 31);
+        assert!(got.iter().all(|e| e.prose.ends_with(e.expert_id.as_str())));
+    }
 
     /// Transient classifier matches the live lanes' own error formats:
     /// transport send/read failures, 429, and 5xx retry; 4xx surface fatal.
@@ -3127,6 +3315,249 @@ mod tests {
     }
 
     // ── Note-class notices: inform, never degrade ─────────────────────────────
+
+    /// Every text gets the same vector, so any query finds every chunk.
+    struct FlatEmbedder;
+
+    #[async_trait::async_trait]
+    impl base::EmbeddingService for FlatEmbedder {
+        async fn embed(&self, _: &str, _: EmbeddingTask) -> base::AlzinaResult<Vec<f32>> {
+            Ok(vec![1.0, 0.0, 0.0, 0.0])
+        }
+        async fn embed_batch(
+            &self,
+            texts: &[String],
+            _: EmbeddingTask,
+        ) -> base::AlzinaResult<Vec<Vec<f32>>> {
+            Ok(vec![vec![1.0, 0.0, 0.0, 0.0]; texts.len()])
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+    }
+
+    /// A gap search must hand the model the stored chunk, not its preview.
+    #[tokio::test]
+    async fn local_gap_search_returns_the_chunk_not_its_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lit.db");
+        let mut ctx = LitContext::open(crate::context::ContextConfig {
+            embedding_dim: 4,
+            rerank_model: None,
+            ..crate::context::ContextConfig::new(&db, "unused".into())
+        })
+        .await
+        .unwrap();
+        ctx.embedder = Arc::new(FlatEmbedder);
+        let text = format!("{}The finding is here.", "Some words come first. ".repeat(130));
+        assert!(text.len() > 3_000);
+        sqlx::query(
+            "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at) \
+             VALUES ('arxiv:2501.00001', 'arxiv', 'T', '', '[]', '')",
+        )
+        .execute(ctx.lit_pool.as_ref())
+        .await
+        .unwrap();
+        let chunk = search::LitChunk {
+            section: "1 Results".into(),
+            section_id: String::new(),
+            content: text.clone(),
+            chunk_index: 1,
+        };
+        search::persist_chunks_for_paper(
+            &ctx.lit_pool, &ctx.lit_store, &FlatEmbedder, "arxiv:2501.00001", "arxiv", "T",
+            None, &[chunk],
+        )
+        .await
+        .unwrap();
+
+        let (hits, notice, _) =
+            run_three_lane_fusion(&ctx, "query", 10, RetrievalPolicy::LocalOnly).await;
+        assert_eq!(notice, None);
+        assert_eq!(hits[0].content_preview.len(), 200, "the reranker's input is unchanged");
+        let (contexts, _) = gap_contexts(hits);
+
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].content, text);
+    }
+
+    /// Finds a gap in every draft and records the prompts that resolve them.
+    #[derive(Default)]
+    struct GapExecutor(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl orchestration::executor::AgentExecutor for GapExecutor {
+        async fn execute(
+            &self,
+            _: &base::identity::AgentId,
+            instruction: &str,
+            _: &str,
+            task: &str,
+        ) -> base::AlzinaResult<String> {
+            Ok(match task {
+                "extract_single" => {
+                    "<graph><node id=\"C1\" type=\"claim\"><text>A claim</text>\
+                     <quote>The finding is here.</quote></node></graph>"
+                }
+                "synthesis_draft" | "synthesis_merger" => {
+                    "<synthesis><claims><claim id=\"C1\"><text>A claim</text>\
+                     <agreement_level>consensus</agreement_level>\
+                     <sources><source id=\"arxiv:2501.00000\"/><source id=\"arxiv:2501.00001\"/></sources>\
+                     <quotes><quote source=\"arxiv:2501.00000\">The finding is here.</quote>\
+                     <quote source=\"arxiv:2501.00001\">Nobody wrote this.</quote></quotes>\
+                     </claim></claims></synthesis>"
+                }
+                "gap_identify" => {
+                    "<gaps><gap><description>D</description><query>Q</query></gap></gaps>"
+                }
+                "gap_resolve" | "gap_resolve_patch" => {
+                    self.0.lock().unwrap().push(instruction.to_string());
+                    "<graph/>"
+                }
+                _ => "<fitness_evaluation><score>4</score><rationale>r</rationale></fitness_evaluation>",
+            }
+            .to_string())
+        }
+    }
+
+    /// A whole run, with the model stubbed: the gap prompts carry the stored
+    /// text past the preview, the notice reports each loss, and the log says at
+    /// each step how much of each paper the store holds.
+    #[tokio::test]
+    async fn a_run_sends_whole_passages_and_reports_what_it_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lit.db");
+        let mut ctx = LitContext::open(crate::context::ContextConfig {
+            embedding_dim: 4,
+            rerank_model: None,
+            ..crate::context::ContextConfig::new(&db, "unused".into())
+        })
+        .await
+        .unwrap();
+        ctx.embedder = Arc::new(FlatEmbedder);
+        let executor = Arc::new(GapExecutor::default());
+        ctx.executor = executor.clone();
+        // Nine papers of 7,840 characters: more than one gap prompt may hold.
+        let text = format!("{}The finding is here.", "Some words come first. ".repeat(340));
+        for i in 0..9 {
+            let id = format!("arxiv:2501.{i:05}");
+            sqlx::query(
+                "INSERT INTO papers (paper_id, source, title, abstract, url, authors, fetched_at, \
+                     fulltext_status) VALUES (?, 'arxiv', 'T', 'Lost.', '', '[]', '', ?)",
+            )
+            .bind(&id)
+            .bind(if i == 0 { "indexed" } else { "none" })
+            .execute(ctx.lit_pool.as_ref())
+            .await
+            .unwrap();
+            let chunk = search::LitChunk {
+                section: "1 Results".into(),
+                section_id: String::new(),
+                content: text.clone(),
+                chunk_index: 1,
+            };
+            search::persist_chunks_for_paper(
+                &ctx.lit_pool, &ctx.lit_store, &FlatEmbedder, &id, "arxiv", "T", None, &[chunk],
+            )
+            .await
+            .unwrap();
+        }
+        let ids = ["arxiv:2501.00000".to_string(), "arxiv:2501.00001".to_string()];
+        let panel = panel_from_source_ids(&ctx.lit_pool, &ids).await.unwrap();
+        let opts = ReviewOptions { scope: Scope::CorpusOnly, ..ReviewOptions::default() };
+
+        let log = dir.path().join("run.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(std::fs::File::create(&log).unwrap()))
+            .finish();
+
+        let run = run_engine_and_finish(
+            &ctx,
+            "question",
+            &opts,
+            "run-1".into(),
+            "q-1",
+            panel,
+            ResumeState::default(),
+            PreNotices::default(),
+            std::time::Instant::now(),
+        );
+        let result = tracing::instrument::WithSubscriber::with_subscriber(run, subscriber)
+            .await
+            .unwrap();
+
+        let log = std::fs::read_to_string(log).unwrap();
+        let held: std::collections::BTreeSet<&str> = log
+            .lines()
+            .filter(|l| l.contains("ttd_perf: text held"))
+            .map(|l| l.split_once("step=").unwrap().1)
+            .collect();
+        let kinds = "abstract_only=8 full_text=1 no_text=0";
+        let quotes = |abstract_only, full_text| {
+            format!(
+                "abstract_only_quotes_verified={} abstract_only_quotes_rejected={} \
+                 full_text_quotes_verified={full_text} full_text_quotes_rejected=0 \
+                 no_text_quotes_verified=0 no_text_quotes_rejected=0",
+                abstract_only,
+                1 - abstract_only,
+            )
+        };
+        let want = [
+            format!("\"gap\" papers=9 {kinds}"),
+            format!("\"graph\" papers=9 {kinds} {}", quotes(1, 1)),
+            "\"panel\" papers=2 abstract_only=1 full_text=1 no_text=0".to_string(),
+            format!("\"review\" papers=2 abstract_only=1 full_text=1 no_text=0 {}", quotes(0, 1)),
+            format!("\"store\" papers=9 {kinds}"),
+        ];
+        assert_eq!(held.into_iter().collect::<Vec<_>>(), want);
+
+        let prompts = executor.0.lock().unwrap();
+        assert!(!prompts.is_empty(), "the gap must reach a prompt");
+        for prompt in prompts.iter() {
+            assert!(prompt.contains("The finding is here."), "a preview reached the prompt");
+        }
+        for note in [
+            "1 of 2 papers read in full",
+            "found by gap searches did not fit in a prompt",
+            "9 paper(s) in this store cannot be found by their abstract",
+        ] {
+            assert!(result.notice.contains(note), "{note:?} is missing: {}", result.notice);
+        }
+    }
+
+    /// Whole chunks, best first, up to the limit; the rest are counted. The
+    /// limit counts characters, not bytes, and never cuts a text.
+    #[test]
+    fn gap_text_is_whole_chunks_best_first() {
+        let sizes = [8_000; 9].into_iter().chain([4_000, 1]);
+        let hits: Vec<FusedHit> = sizes
+            .enumerate()
+            .map(|(i, n)| FusedHit {
+                content: "字".repeat(n),
+                ..synthetic_hits_for_ids(&[format!("arxiv:{i}")]).remove(0)
+            })
+            .collect();
+
+        let (contexts, n_left_out) = gap_contexts(hits);
+
+        let sent: Vec<_> =
+            contexts.iter().map(|c| (c.source_id.as_str(), c.content.chars().count())).collect();
+        let mut want: Vec<_> = ["arxiv:0", "arxiv:1", "arxiv:2", "arxiv:3", "arxiv:4", "arxiv:5", "arxiv:6"]
+            .map(|id| (id, 8_000))
+            .to_vec();
+        want.push(("arxiv:9", 4_000));
+        assert_eq!(sent, want);
+        assert_eq!(n_left_out, 3);
+    }
+
+    #[test]
+    fn partial_coverage_is_reported_as_a_ratio() {
+        let note = partial_coverage_note(5, 8).unwrap();
+        assert!(note.starts_with("5 of 8 papers read in full"), "{note}");
+        assert_eq!(partial_coverage_note(8, 8), None);
+        assert_eq!(partial_coverage_note(0, 8), None);
+    }
 
     /// Regression: a note alone (topicality gate, seed resolution) must NOT
     /// flip `degraded` — note-only runs are clean and exit 0.

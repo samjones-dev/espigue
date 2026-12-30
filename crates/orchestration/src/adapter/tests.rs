@@ -279,3 +279,34 @@ async fn panel_size_matches_distinct_papers() {
         "distinct expert_id count must equal distinct input paper_id count (== panel_size)"
     );
 }
+
+/// Earlier versions stored full text over the abstract, and stored ar5iv's
+/// error page as text. Quotes from the abstract must still find their source,
+/// without a rewrite of the store.
+#[tokio::test]
+async fn abstract_lost_from_the_chunks_is_read_from_papers() {
+    let pool = make_pool().await;
+    for (id, body, want) in [
+        ("arxiv:2401.06001", "Body one.", "## Abstract\n\nThe abstract.\n\n## S1\n\nBody one."),
+        (
+            "arxiv:2401.06002",
+            "Conversion to HTML had a Fatal error and exited abruptly.",
+            "## Abstract\n\nThe abstract.",
+        ),
+    ] {
+        insert_lit_chunk(&pool, id, 0, Some("S1"), body).await;
+        sqlx::query("UPDATE papers SET abstract = 'The abstract.' WHERE paper_id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let panel = build_panel(vec![make_fused_hit(id)], &pool).await.unwrap();
+        assert_eq!(panel[0].prose, want);
+    }
+
+    // In the current layout the abstract is already chunk 0. Do not add it twice.
+    insert_lit_chunk(&pool, "arxiv:2401.06003", 0, Some("Abstract"), "The abstract.").await;
+    sqlx::query("UPDATE papers SET abstract = 'The abstract.'").execute(&pool).await.unwrap();
+    let panel = build_panel(vec![make_fused_hit("arxiv:2401.06003")], &pool).await.unwrap();
+    assert_eq!(panel[0].prose, "## Abstract\n\nThe abstract.");
+}
