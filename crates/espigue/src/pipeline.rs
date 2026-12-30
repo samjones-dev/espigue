@@ -2331,8 +2331,9 @@ async fn run_engine_and_finish(
                 );
             }
             let notice = format!(
-                "⚠ Synthesis degraded: engine run failed: {e}. Bibliography may be partial. \
-                 Resume with: espigue resume {run_id}"
+                "⚠ Synthesis degraded: engine run failed: {}. Bibliography may be partial. \
+                 Resume with: espigue resume {run_id}",
+                short_reason(&e.to_string())
             );
             tracing::warn!(run_id = %run_id, error = %e, "synthesize: run_engine_with_bib failed");
             (String::new(), String::new(), String::new(), true, notice)
@@ -2371,7 +2372,7 @@ async fn run_engine_and_finish(
 
     // Compose the final notice.
     let (degraded, notice) = if run_degraded {
-        (true, run_notice)
+        (true, run_notice.clone())
     } else if let Some(ref fusion_n) = fusion_notice {
         (true, format!("⚠ Synthesis degraded (partial sources): {fusion_n}"))
     } else {
@@ -2395,6 +2396,10 @@ async fn run_engine_and_finish(
     let (degraded, notice) = fold_note(degraded, notice, resumed_notice);
     let (degraded, notice) = fold_note(degraded, notice, leftover_ids_note(&leftover_ids));
     let (degraded, notice) = fold_note(degraded, notice, unknown_papers_note(&unknown_papers));
+
+    // A failed run publishes nothing, and its losses are saved for the resume,
+    // which reports them. So it gives the cause once, and ends with the command.
+    let notice = if run_degraded { run_notice } else { notice };
 
     let (synthesis_yaml, review_markdown) = match &published {
         None => (engine_yaml, String::new()),
@@ -3722,7 +3727,7 @@ mod tests {
                 Err(if self.refused {
                     AlzinaError::AccountRejected("HTTP 402".into())
                 } else {
-                    AlzinaError::Orchestration("HTTP 503".into())
+                    AlzinaError::Orchestration("HTTP 503: <html>down</html>".into())
                 })
             }
         }
@@ -3761,8 +3766,17 @@ mod tests {
             let store = SqliteCheckpointStore::new((*ctx.lit_pool).clone());
             let recorded = store.load_run(&result.run_id).await.unwrap().is_some();
             assert_eq!(recorded, !refused, "{}", result.notice);
-            let told = if refused { "model account rejected" } else { "all sources kept" };
-            assert!(result.notice.contains(told), "{}", result.notice);
+            if refused {
+                assert!(result.notice.contains("model account rejected"), "{}", result.notice);
+            } else {
+                // The failed run names its own cause. The resume reports this one.
+                let kept = stored_notices(&store, &result.run_id).await.gate_failure.unwrap();
+                assert!(kept.contains("all sources kept"), "{kept}");
+                assert_eq!(result.notice.matches("HTTP 503").count(), 1, "{}", result.notice);
+                assert!(!result.notice.contains("<html>"), "{}", result.notice);
+                let command = format!("Resume with: espigue resume {}", result.run_id);
+                assert!(result.notice.ends_with(&command), "{}", result.notice);
+            }
         }
     }
 
