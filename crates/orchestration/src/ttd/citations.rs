@@ -58,6 +58,8 @@ pub struct Citations {
     pub references: Vec<Reference>,
     /// Internal ids still in the prose, for the caller to report.
     pub leftover_ids: Vec<String>,
+    /// Cited ids that match no stored paper, for the caller to report.
+    pub unknown_papers: Vec<String>,
 }
 
 /// Extract a citation surname from a full author name.
@@ -443,7 +445,8 @@ pub fn apply_author_year_citations(
         synthesis.narrative.push_str("## References\n\n");
         synthesis.narrative.push_str(&render_references(&references));
     }
-    Citations { references, leftover_ids }
+    let unknown_papers = cited.into_iter().filter(|id| !meta.contains_key(id)).collect();
+    Citations { references, leftover_ids, unknown_papers }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

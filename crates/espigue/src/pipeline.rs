@@ -1810,6 +1810,17 @@ fn review_header(
     }
 }
 
+/// Note for cited ids that match no stored paper, or `None` when all match.
+fn unknown_papers_note(ids: &[String]) -> Option<String> {
+    (!ids.is_empty()).then(|| {
+        format!(
+            "these cited ids match no paper in the store, so the paper may be miscounted or \
+             wrongly named: {}",
+            ids.join(", ")
+        )
+    })
+}
+
 /// Note for internal ids left in running prose, or `None` when there are none.
 fn leftover_ids_note(ids: &[String]) -> Option<String> {
     (!ids.is_empty()).then(|| {
@@ -2011,6 +2022,8 @@ async fn run_engine_and_finish(
     let mut engine_degradations: Vec<String> = Vec::new();
     // Internal ids the writer left in running prose: a note for the reader.
     let mut leftover_ids: Vec<String> = Vec::new();
+    // Cited ids with no stored paper: a mistyped id, or a failed lookup.
+    let mut unknown_papers: Vec<String> = Vec::new();
     // The finished review, serialised once the run's notice is known.
     let mut published = None;
     let (engine_yaml, graph_markdown, narrative, run_degraded, run_notice) = match engine_result {
@@ -2029,6 +2042,7 @@ async fn run_engine_and_finish(
             let meta = fetch_paper_meta(ctx.lit_pool.as_ref(), &cited).await;
             let citations = apply_author_year_citations(&mut result.synthesis, &meta);
             leftover_ids = citations.leftover_ids;
+            unknown_papers = citations.unknown_papers;
             published = Some((result.synthesis, citations.references));
             (result.yaml, graph_markdown, narrative, false, String::new())
         }
@@ -2084,6 +2098,7 @@ async fn run_engine_and_finish(
     let (degraded, notice) = fold_note(degraded, notice, seed_notice);
     let (degraded, notice) = fold_note(degraded, notice, resumed_notice);
     let (degraded, notice) = fold_note(degraded, notice, leftover_ids_note(&leftover_ids));
+    let (degraded, notice) = fold_note(degraded, notice, unknown_papers_note(&unknown_papers));
 
     let (synthesis_yaml, review_markdown) = match &published {
         None => (engine_yaml, String::new()),
@@ -2487,6 +2502,16 @@ mod tests {
         for file in [&r.review_markdown, &r.synthesis_yaml] {
             assert!(file.contains("losses from its first search were not kept"), "{file}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_cited_id_with_no_paper_is_reported() {
+        let r = publish(PreNotices::default(), ONE_CLAIM).await;
+        assert!(!r.notice.contains("match no paper"), "{}", r.notice);
+        let typo = ONE_CLAIM.replace("'arxiv:p2'", "'arxiv:p'");
+        let r = publish(PreNotices::default(), &typo).await;
+        assert!(r.notice.contains("match no paper in the store") && r.notice.ends_with(": arxiv:p"));
+        assert!(r.review_markdown.contains(&r.notice), "{}", r.review_markdown);
     }
 
     const ONE_CLAIM: &str = "- text: It helps.
