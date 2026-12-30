@@ -43,8 +43,6 @@ pub const DEFAULT_MODEL: &str = "anthropic/claude-haiku-5.5";
 pub const DEFAULT_MERGER_MODEL: &str = "anthropic/claude-opus-4.8";
 /// Agent-id stamped on TTD executor spawns.
 const TTD_AGENT_ID: &str = "alzina-ttd";
-/// Cap on the stage-2 refreshed panel (one provenance header line per member).
-const REFRESH_PANEL_CAP: usize = 30;
 /// Ceiling (seconds) on waiting for initial-panel full-text promotion.
 const FULLTEXT_WAIT_SECS: u64 = 180;
 
@@ -511,10 +509,9 @@ fn synthetic_hits_for_ids(ids: &[String]) -> Vec<FusedHit> {
 
 /// Rebuild a panel from recorded source ids — the resume path's panel
 /// restore. Same mechanism as the stage-2 refresher (synthetic hits →
-/// `build_panel`, a pure SQL read) but WITHOUT the [`REFRESH_PANEL_CAP`]
-/// truncation, so the full original panel survives. Ids that resolve to no
-/// local text are dropped with a warning; the caller decides whether an
-/// empty result is fatal.
+/// `build_panel`, a pure SQL read), so the full original panel survives.
+/// Ids that resolve to no local text are dropped with a warning; the caller
+/// decides whether an empty result is fatal.
 async fn panel_from_source_ids(
     pool: &sqlx::SqlitePool,
     ids: &[String],
@@ -540,7 +537,8 @@ async fn panel_from_source_ids(
 
 /// Rebuilds the stage-2 panel via `build_panel` with synthetic hits (a pure SQL
 /// read of locally-indexed gap-fill papers). Ids unknown to the lit DB produce
-/// empty prose and are dropped.
+/// empty prose and are dropped. Uncapped: the quote checks load source text
+/// through it too. The engine caps the ids it asks for when it builds a prompt.
 struct LitPanelRefresher {
     pool: sqlx::SqlitePool,
 }
@@ -556,18 +554,7 @@ impl orchestration::ttd::engine::PanelRefresher for LitPanelRefresher {
             .filter(|id| !id.trim().is_empty())
             .cloned()
             .collect();
-        let ids: &[String] = if source_ids.len() > REFRESH_PANEL_CAP {
-            tracing::warn!(
-                requested = source_ids.len(),
-                cap = REFRESH_PANEL_CAP,
-                "stage-2 panel refresh truncated to cap — dropping latest graph-only ids"
-            );
-            &source_ids[..REFRESH_PANEL_CAP]
-        } else {
-            &source_ids[..]
-        };
-
-        let panel = orchestration::adapter::build_panel(synthetic_hits_for_ids(ids), &self.pool)
+        let panel = orchestration::adapter::build_panel(synthetic_hits_for_ids(&source_ids), &self.pool)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -2253,6 +2240,52 @@ pub async fn finalize_run(ctx: &LitContext, run_id: &str) -> anyhow::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In-memory store with the literature schema applied.
+    async fn lit_pool() -> sqlx::SqlitePool {
+        // sqlite-vec only attaches to connections opened after it registers.
+        assert!(search::schema::register_sqlite_vec_extension());
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        search::lit_schema::migrate(&pool, 4).await.unwrap();
+        pool
+    }
+
+    /// The quote checks load source text through this, so it must return every
+    /// stored source asked for, including the 31st.
+    #[tokio::test]
+    async fn panel_refresher_returns_every_stored_source() {
+        use orchestration::ttd::engine::PanelRefresher;
+        let pool = lit_pool().await;
+        let ids: Vec<String> = (0..31).map(|i| format!("arxiv:2501.{i:05}")).collect();
+        for id in &ids {
+            sqlx::query(
+                "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at) \
+                 VALUES (?, 'arxiv', '', '', '[]', '')",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO lit_chunks \
+                 (source_type, source_id, chunk_index, content_preview, indexed_at, paper_id, content) \
+                 VALUES ('arxiv', ?1, 0, '', '', ?1, 'stored text of ' || ?1)",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let got = LitPanelRefresher { pool }.refresh(&ids).await.unwrap();
+
+        assert_eq!(got.len(), 31);
+        assert!(got.iter().all(|e| e.prose.ends_with(e.expert_id.as_str())));
+    }
 
     /// Transient classifier matches the live lanes' own error formats:
     /// transport send/read failures, 429, and 5xx retry; 4xx surface fatal.
