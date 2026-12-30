@@ -194,9 +194,9 @@ fn finding_in_full(n: usize, claim: &Claim, references: &[Reference]) -> String 
         .collect();
     if !cited_only.is_empty() {
         let lead = if cited_only.len() == claim.sources.len() {
-            "**This finding has no checked quote.** It cites"
+            format!("**This finding has no checked quote of {MIN_QUOTE_WORDS} words or more.** It cites")
         } else {
-            "No checked quote from"
+            "No checked quote from".to_string()
         };
         parts.push(format!("{lead}: {}.", cited_only.join("; ")));
     }
@@ -416,7 +416,7 @@ mod tests {
         assert!(second.contains("“Locks are” — [Roy, 2024](https://example.org/p2). Too short"));
         assert!(!review.contains("Invented words"));
         assert!(second.split("## References").next().unwrap().contains(
-            "**This finding has no checked quote.** It cites: [Roy, 2024]"
+            "**This finding has no checked quote of 10 words or more.** It cites: [Roy, 2024]"
         ));
     }
 

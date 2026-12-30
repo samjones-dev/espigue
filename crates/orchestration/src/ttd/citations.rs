@@ -273,9 +273,6 @@ fn figures(text: &str) -> BTreeSet<String> {
 /// Put [`UNQUOTED_FIGURE_MARK`] after the last claim marker of each sentence with
 /// a figure that no checked quote of its claims holds. `text` still has its raw
 /// `[Cx]` markers.
-///
-/// A sentence whose papers all lack a passage is left alone: each of them gets
-/// [`CITED_ONLY_MARK`].
 fn mark_unquoted_figures(text: &str, claims: &[Claim]) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
@@ -318,9 +315,6 @@ fn unquoted_figure_position(sentence: &str, claims: &[Claim]) -> Option<usize> {
         from = close + 1;
     }
     prose.push_str(&sentence[from..]);
-    if !cited.iter().any(|c| c.sources.iter().any(|s| is_quoted(c, s))) {
-        return None;
-    }
     let quoted: BTreeSet<String> = cited
         .iter()
         .flat_map(|c| &c.quotes)
@@ -756,7 +750,7 @@ mod tests {
         assert_eq!(
             art.narrative.split("\n\n## References").next().unwrap(),
             "It rose 45.70% (Smith, 2020). It worked in 252 of 270 tries (Smith, 2020)‡, they say.\n\n\
-             It rose (Smith, 2020). It fell 9% (Jones, 2020†)."
+             It rose (Smith, 2020). It fell 9% (Jones, 2020†)‡."
         );
     }
 

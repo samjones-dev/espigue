@@ -2788,6 +2788,7 @@ mod tests {
             "[{id: n1, claim: A node., expert_id: 'local:Secret/a.pdf'}]",
         )
         .unwrap();
+        #[allow(clippy::needless_update)] // the type may gain fields
         let resume = ResumeState {
             graph: Some(graph),
             synthesis: Some(done),
