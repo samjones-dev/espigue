@@ -555,6 +555,10 @@ fn ranking_text(paper: &S2PaperFull) -> String {
 /// settle a tie (equal to two decimal places). Without scores the search order
 /// stands. Each query gives one seed before any gives a second, so one facet
 /// cannot fill every place.
+///
+/// With two places or more, one is held for the most cited paper above the
+/// floor. The closest papers are often too new to be cited, and then the
+/// "cited by" half of the walk finds nothing.
 fn choose_seeds(
     candidates: Vec<(usize, S2PaperFull)>,
     scores: Option<&[f32]>,
@@ -567,10 +571,19 @@ fn choose_seeds(
         ranked.retain(|&i| scores[i] >= min_relevance);
         ranked.sort_by_key(|&i| std::cmp::Reverse(key(i)));
     }
+    let most_cited = ranked.iter().rev().copied().max_by_key(|&i| candidates[i].1.citation_count);
     let mut queries = HashSet::new();
     let (first, rest): (Vec<usize>, Vec<usize>) =
         ranked.into_iter().partition(|&i| queries.insert(candidates[i].0));
-    first.into_iter().chain(rest).take(num_seeds).map(|i| candidates[i].1.clone()).collect()
+    let mut chosen: Vec<usize> = first.into_iter().chain(rest).take(num_seeds).collect();
+    if let Some(most_cited) = most_cited
+        && chosen.len() > 1
+        && !chosen.contains(&most_cited)
+    {
+        chosen.pop();
+        chosen.push(most_cited);
+    }
+    chosen.into_iter().map(|i| candidates[i].1.clone()).collect()
 }
 
 // ── Public entry point ─────────────────────────────────────────────────────────
@@ -1319,5 +1332,26 @@ mod tests {
         assert_eq!(seed_ids(choose_seeds(papers(), Some(&scores), 3, 0.3)), ["a1", "b1", "a2"]);
         // No scores: search order, still one per query first.
         assert_eq!(seed_ids(choose_seeds(papers(), None, 2, 0.3)), ["a1", "b1"]);
+    }
+
+    /// New papers nobody has cited yet leave a place for an older, much cited
+    /// one. A famous paper under the floor still gets none.
+    #[test]
+    fn one_seed_is_the_most_cited_above_the_floor() {
+        let papers = || {
+            vec![
+                candidate(0, "new-a", 0),
+                candidate(1, "new-b", 0),
+                candidate(2, "new-c", 8),
+                candidate(3, "classic", 1373),
+                candidate(4, "famous-off-topic", 5000),
+            ]
+        };
+        let scores = [0.8, 0.7, 0.6, 0.4, 0.2];
+        assert_eq!(
+            seed_ids(choose_seeds(papers(), Some(&scores), 3, 0.3)),
+            ["new-a", "new-b", "classic"]
+        );
+        assert_eq!(seed_ids(choose_seeds(papers(), Some(&scores), 1, 0.3)), ["new-a"]);
     }
 }
