@@ -2577,6 +2577,60 @@ mod tests {
             assert!(lost[0].contains("trajectory 2 final re-score"), "{lost:?}");
         }
 
+        /// The judges turn an ordinary failure into "no score". A refused account
+        /// must come up typed instead, after one call, in every stage and dialect.
+        #[tokio::test]
+        async fn every_judge_reports_a_refused_account() {
+            use crate::ttd::artifact::{ArgumentationGraph, SynthesisArtifact};
+            use crate::ttd::stages::{graph::*, narrative::*, synthesis::*};
+            use crate::ttd::term_sheet::PromptProfile;
+
+            struct Refuses(Arc<AtomicUsize>);
+            #[async_trait]
+            impl AgentExecutor for Refuses {
+                async fn execute(
+                    &self,
+                    _a: &base::identity::AgentId,
+                    _i: &str,
+                    _m: &str,
+                    _t: &str,
+                ) -> base::AlzinaResult<String> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Err(AlzinaError::AccountRejected("HTTP 402".into()))
+                }
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let ex: Arc<dyn AgentExecutor> = Arc::new(Refuses(calls.clone()));
+            let c = TtdConfig::default();
+            let graph = ArgumentationGraph::new("s", "r", "q", "m", "v");
+            let synthesis = SynthesisArtifact::new("s", "r", "q", "m", "v");
+            let text = "draft".to_string();
+            for profile in [PromptProfile::V1Delphi, PromptProfile::V3LitReviewLong] {
+                let (agent_id, model) = ("a".to_string(), "m".to_string());
+                let graph_judge = GraphEvalFitness {
+                    agent_id, model, profile, panel_ids: Default::default(),
+                };
+                let mut synthesis_judge = SynthesisEvalFitness::new("a", "m");
+                synthesis_judge.profile = profile;
+                let mut narrative_judge = NarrativeEvalFitness::new("a", "m");
+                narrative_judge.profile = profile;
+                calls.store(0, Ordering::SeqCst);
+                let results = [
+                    graph_judge.evaluate(&graph, &ex, &c).await,
+                    synthesis_judge.evaluate(&synthesis, &ex, &c).await,
+                    narrative_judge.evaluate(&text, &ex, &c).await,
+                ];
+                for (i, result) in results.iter().enumerate() {
+                    assert!(
+                        matches!(result, Err(e) if e.is_account_rejected()),
+                        "{profile:?} stage {}: {result:?}",
+                        i + 1
+                    );
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), 3, "one call per judge");
+            }
+        }
+
         /// Every real refinement step must hand the refusal up typed and after
         /// one call, or the machine cannot tell it from an ordinary failure.
         #[tokio::test]

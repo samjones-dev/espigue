@@ -1104,6 +1104,7 @@ impl EvalFitness<SynthesisArtifact> for SynthesisEvalFitness {
                             }
                             parsed.score
                         }
+                        Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                         Err(e) => {
                             tracing::debug!(
                                 dimension = dim.name,
@@ -1161,6 +1162,7 @@ impl EvalFitness<SynthesisArtifact> for SynthesisEvalFitness {
 
                     let score = match result {
                         Ok(output) => parse_fitness_score(&output),
+                        Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                         Err(e) => {
                             tracing::debug!(
                                 dimension = *dim_name,

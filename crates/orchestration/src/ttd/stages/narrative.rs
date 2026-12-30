@@ -745,6 +745,7 @@ impl EvalFitness<String> for NarrativeEvalFitness {
                                 }
                                 parsed.score
                             }
+                            Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                             Err(e) => {
                                 tracing::debug!(
                                     dimension = dim.name,
@@ -778,6 +779,7 @@ impl EvalFitness<String> for NarrativeEvalFitness {
                             }
                             parsed.score
                         }
+                        Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                         Err(e) => {
                             tracing::debug!(
                                 dimension = "plan_conformance",
@@ -878,6 +880,7 @@ impl EvalFitness<String> for NarrativeEvalFitness {
                     let score =
                         match executor.execute(&agent_id, &prompt, &self.model, dim_name).await {
                             Ok(output) => parse_fitness_score(&output),
+                            Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                             Err(e) => {
                                 tracing::debug!(
                                     dimension = dim_name,
@@ -1590,6 +1593,32 @@ mod tests {
     }
 
     // ── Rubric-encoding Phase 1: planned-path tests (W-e714abb4) ─────────────
+
+    /// #11: the plan judge is a separate call, so it needs its own check.
+    #[tokio::test]
+    async fn plan_judge_reports_a_refused_account() {
+        struct RefusesPlanJudge;
+        #[async_trait]
+        impl AgentExecutor for RefusesPlanJudge {
+            async fn execute(
+                &self,
+                _a: &base::identity::AgentId,
+                _i: &str,
+                _m: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                if task == "plan_conformance" {
+                    return Err(base::error::AlzinaError::AccountRejected("HTTP 402".into()));
+                }
+                Ok("<fitness_evaluation><score>4</score></fitness_evaluation>".into())
+            }
+        }
+        let mut judge = NarrativeEvalFitness::new("a", "m").with_plan(Some(Arc::new(fixture_plan())));
+        judge.profile = PromptProfile::V3LitReviewLong;
+        let executor: Arc<dyn AgentExecutor> = Arc::new(RefusesPlanJudge);
+        let result = judge.evaluate(&"draft".to_string(), &executor, &TtdConfig::default()).await;
+        assert!(matches!(&result, Err(e) if e.is_account_rejected()), "{result:?}");
+    }
 
     /// Build a sectioned fixture plan for the planned-path tests.
     fn fixture_plan() -> crate::ttd::plan::ReviewPlan {

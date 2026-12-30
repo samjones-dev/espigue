@@ -615,6 +615,8 @@ impl DraftGen<ArgumentationGraph> for GraphDraftGen {
                 Ok((_expert_id, Ok(graph))) => {
                     expert_graphs.push(graph);
                 }
+                // Dropping the JoinSet stops the other extractions.
+                Ok((_, Err(e))) if e.is_account_rejected() => return Err(e),
                 Ok((expert_id, Err(e))) => {
                     tracing::debug!(
                         expert_id = expert_id.as_str(),
@@ -1202,6 +1204,7 @@ impl EvalFitness<ArgumentationGraph> for GraphEvalFitness {
                             }
                             parsed.score
                         }
+                        Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                         Err(e) => {
                             tracing::debug!(
                                 dimension = dim.name,
@@ -1251,6 +1254,7 @@ impl EvalFitness<ArgumentationGraph> for GraphEvalFitness {
 
                     let score = match executor.execute(&agent_id, &prompt, &self.model, dim).await {
                         Ok(raw) => parse_fitness_score(&raw),
+                        Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                         Err(e) => {
                             tracing::debug!(
                                 dimension = *dim,

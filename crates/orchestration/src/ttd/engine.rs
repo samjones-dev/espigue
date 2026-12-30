@@ -2291,6 +2291,55 @@ mod tests {
         }
     }
 
+    /// #11: the account can be refused at any call. Stage 1 must then end with
+    /// that error and save nothing: at the final re-score a swallowed refusal
+    /// would save a graph that no judge ranked.
+    #[tokio::test]
+    async fn refused_account_in_stage1_saves_no_graph() {
+        /// Every call is refused from the first `from` task on, or after it.
+        struct RefusedFrom {
+            from: &'static str,
+            after: bool,
+            refused: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl AgentExecutor for RefusedFrom {
+            async fn execute(
+                &self,
+                agent_id: &base::identity::AgentId,
+                instruction: &str,
+                model: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                let refused = self.refused.load(Ordering::SeqCst);
+                if task == self.from {
+                    self.refused.store(true, Ordering::SeqCst);
+                }
+                if refused || (task == self.from && !self.after) {
+                    return Err(base::error::AlzinaError::AccountRejected("HTTP 402".into()));
+                }
+                if task == "gap_identify" {
+                    return Ok("<gaps></gaps>".into());
+                }
+                ThreeStageStubExecutor.execute(agent_id, instruction, model, task).await
+            }
+        }
+
+        // One trajectory, one step: after `gap_identify` comes the final re-score.
+        for (from, after) in [("extract_single", false), ("gap_identify", true)] {
+            let store = Arc::new(RecordingCheckpointStore::new());
+            let saves = store.saves.clone();
+            let config = checkpoint_test_config("weave-cp-refused").with_checkpoint_store(store);
+            let executor = RefusedFrom { from, after, refused: Default::default() };
+            let err = run_engine(&stub_panel(), &config, Arc::new(executor))
+                .await
+                .err()
+                .expect("a refused account ends the run");
+            assert!(err.is_account_rejected(), "{from}: {err:?}");
+            assert!(saves.lock().unwrap().is_empty(), "{from}: a graph was saved");
+        }
+    }
+
     /// B2: with all three stages restored, the engine makes ZERO LLM calls —
     /// an always-erroring executor cannot fail the run. Plan mode stays at
     /// the Disabled default, so the tournament never fires either.
