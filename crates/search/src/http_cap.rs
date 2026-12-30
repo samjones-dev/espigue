@@ -101,6 +101,27 @@ pub(crate) async fn read_text_capped(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Serve one page of `total` pieces, one every 400 ms, but send only the first
+/// `sent` of them. Then say nothing and keep the line open. Returns the address.
+#[cfg(test)]
+pub(crate) async fn slow_server(total: usize, sent: usize) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = socket.read(&mut [0u8; 4096]).await;
+        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", total * 5);
+        let _ = socket.write_all(head.as_bytes()).await;
+        for _ in 0..sent {
+            let _ = socket.write_all(b"piece").await;
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
+        std::future::pending::<()>().await;
+    });
+    address
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
