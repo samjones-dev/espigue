@@ -1619,7 +1619,7 @@ pub async fn run_review(
                 s2_calls = stats.s2_calls,
                 cache_hits = stats.s2_cache_hits,
                 budget_exhausted = stats.budget_exhausted,
-                n_seeds = stats.seeds.len(),
+                seeds = ?stats.seeds,
                 seeds_without_references = stats.seeds_without_references,
                 duration_ms = stage0_start.elapsed().as_millis() as u64,
                 "ttd_perf: stage-0 smart_explore"

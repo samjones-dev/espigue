@@ -517,3 +517,49 @@ async fn one_kept_paper_does_not_make_a_panel_of_one() {
     let notice = notice.unwrap();
     assert!(notice.contains("only 1 of 10 sources on topic"), "{notice}");
 }
+
+// ── #41: exploration starts on topic ───────────────────────────────────────
+
+#[tokio::test]
+async fn explorer_starts_from_on_topic_papers_not_famous_ones() {
+    let r = rig(20).await;
+    let paper = |id: &str, title: &str, cited: i64| {
+        json!({"paperId": id, "title": title, "citationCount": cited, "authors": []})
+    };
+    let mut angle = paper("s1", "bee waggle dance", 50);
+    angle["abstract"] = json!("angle angle angle angle");
+    let search = ResponseTemplate::new(200).set_body_json(json!({"data": [
+        paper("famous", "robot arm control", 5000),
+        angle,
+        paper("s2", "bee waggle dance speed", 50),
+        paper("s3", "bee waggle dance noise", 50),
+    ]}));
+    mount_s2(&r.s2, search).await;
+    // One seed's neighbours: one on topic, one that resembles only the seed.
+    Mock::given(method("GET"))
+        .and(path("/paper/s1/references"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+            {"citedPaper": paper("near", "waggle dance of the bee", 1)},
+            {"citedPaper": paper("far", "angle angle angle", 1)},
+        ]})))
+        .mount(&r.s2)
+        .await;
+    let stats = search::explore_from_queries(
+        "bee waggle dance",
+        &["bee dance".to_string()],
+        &search::ExploreConfig::default(),
+        &r.ctx.s2_client,
+        &r.ctx.gateway,
+        &r.ctx.lit_pool,
+        &r.ctx.lit_store,
+        r.ctx.embedder.as_ref(),
+    )
+    .await;
+
+    assert_eq!(
+        stats.seeds,
+        ["bee waggle dance speed", "bee waggle dance noise", "bee waggle dance"]
+    );
+    // Three starts and "near". "far" resembles only the start that cites it.
+    assert_eq!(stats.papers_discovered, 4, "{:?}", stats.notes);
+}

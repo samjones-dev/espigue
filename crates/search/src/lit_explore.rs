@@ -48,7 +48,8 @@ pub struct ExploreConfig {
     pub max_depth: usize,
     /// Papers to keep per depth level after ranking. Default 10.
     pub papers_per_level: usize,
-    /// Minimum cosine similarity to include a candidate. Default 0.3.
+    /// Minimum cosine similarity to the question, for a seed or a neighbour.
+    /// Default 0.3.
     pub min_relevance: f32,
     /// Max citations/references to fetch per edge (candidates_per_edge). Default 100.
     pub candidates_per_edge: usize,
@@ -533,6 +534,45 @@ async fn ingest_paper(
     ingested
 }
 
+// ── Seed choice ────────────────────────────────────────────────────────────────
+
+/// The text that stands for a paper when it is ranked by similarity.
+fn ranking_text(paper: &S2PaperFull) -> String {
+    match &paper.abstract_text {
+        Some(text) => {
+            let preview: String = text.chars().take(300).collect();
+            format!("{}. {preview}", paper.title)
+        }
+        None => paper.title.clone(),
+    }
+}
+
+/// Choose the papers to explore from.
+///
+/// `candidates` are `(index of the query that found it, paper)` in search
+/// order. `scores` are their similarities to the question: papers under
+/// `min_relevance` are out, the most similar come first, and citations only
+/// settle a tie (equal to two decimal places). Without scores the search order
+/// stands. Each query gives one seed before any gives a second, so one facet
+/// cannot fill every place.
+fn choose_seeds(
+    candidates: Vec<(usize, S2PaperFull)>,
+    scores: Option<&[f32]>,
+    num_seeds: usize,
+    min_relevance: f32,
+) -> Vec<S2PaperFull> {
+    let mut ranked: Vec<usize> = (0..candidates.len()).collect();
+    if let Some(scores) = scores {
+        let key = |i: usize| ((scores[i] * 100.0).round() as i32, candidates[i].1.citation_count);
+        ranked.retain(|&i| scores[i] >= min_relevance);
+        ranked.sort_by_key(|&i| std::cmp::Reverse(key(i)));
+    }
+    let mut queries = HashSet::new();
+    let (first, rest): (Vec<usize>, Vec<usize>) =
+        ranked.into_iter().partition(|&i| queries.insert(candidates[i].0));
+    first.into_iter().chain(rest).take(num_seeds).map(|i| candidates[i].1.clone()).collect()
+}
+
 // ── Public entry point ─────────────────────────────────────────────────────────
 
 /// Stage 0 corpus-building exploration (single-query convenience wrapper).
@@ -590,9 +630,9 @@ pub async fn explore_from_queries(
 
     // ── Step 1: Discover seeds via S2 search, one search per query ───────────
     // Union by s2_id, first-seen order (earlier queries take precedence).
-    let mut candidates: Vec<S2PaperFull> = Vec::new();
+    let mut candidates: Vec<(usize, S2PaperFull)> = Vec::new();
     let mut seen_seed_ids: HashSet<String> = HashSet::new();
-    for query in queries {
+    for (query_index, query) in queries.iter().enumerate() {
         if stats.budget_exhausted {
             break;
         }
@@ -607,7 +647,7 @@ pub async fn explore_from_queries(
         .await;
         for p in found {
             if !p.s2_id.is_empty() && seen_seed_ids.insert(p.s2_id.clone()) {
-                candidates.push(p);
+                candidates.push((query_index, p));
             }
         }
     }
@@ -619,9 +659,34 @@ pub async fn explore_from_queries(
         return stats;
     }
 
-    // Sort by citation_count descending; take num_seeds.
-    candidates.sort_by(|a, b| b.citation_count.cmp(&a.citation_count));
-    let seeds: Vec<S2PaperFull> = candidates.into_iter().take(config.num_seeds).collect();
+    // The question alone ranks everything below. A seed's own abstract must not:
+    // it would pull an off-topic seed's neighbours in after it.
+    let query_embedding = match embedder.embed(question, EmbeddingTask::Query).await {
+        Ok(v) => v,
+        Err(e) => {
+            stats.notes.push(format!("question embedding failed — nothing explored: {e}"));
+            return stats;
+        }
+    };
+    let texts: Vec<String> = candidates.iter().map(|(_, p)| ranking_text(p)).collect();
+    let scores = match embedder.embed_batch(&texts, EmbeddingTask::Passage).await {
+        Ok(v) => Some(v.iter().map(|e| cosine(&query_embedding, e)).collect::<Vec<f32>>()),
+        Err(e) => {
+            stats
+                .notes
+                .push(format!("seed embedding failed — seeds follow the search order: {e}"));
+            None
+        }
+    };
+    let n_candidates = candidates.len();
+    let seeds =
+        choose_seeds(candidates, scores.as_deref(), config.num_seeds, config.min_relevance);
+    if seeds.is_empty() {
+        stats.notes.push(format!(
+            "None of {n_candidates} search results is close enough to the question to explore from"
+        ));
+        return stats;
+    }
 
     stats.seeds = seeds.iter().map(|s| s.title.clone()).collect();
 
@@ -633,17 +698,6 @@ pub async fn explore_from_queries(
         if stats.budget_exhausted {
             break;
         }
-
-        // Query embedding = embed("{question}. {seed_abstract_or_title}") (clawd :649-652).
-        let seed_text = seed.abstract_text.as_deref().unwrap_or(&seed.title);
-        let query_text = format!("{question}. {seed_text}");
-        let query_embedding = match embedder.embed(&query_text, EmbeddingTask::Query).await {
-            Ok(v) => v,
-            Err(e) => {
-                stats.notes.push(format!("query embedding failed for seed '{}': {e}", seed.title));
-                continue;
-            }
-        };
 
         // Ingest the seed.
         stats.papers_discovered += 1;
@@ -727,17 +781,7 @@ pub async fn explore_from_queries(
 
             // Rank ALL new candidates by cosine similarity to query embedding.
             // embed_batch owns batching (divergence 1 — no Jina sub-batch re-impl).
-            let texts: Vec<String> = all_candidates
-                .iter()
-                .map(|c| {
-                    if let Some(ref abs) = c.abstract_text {
-                        let preview: String = abs.chars().take(300).collect();
-                        format!("{}. {preview}", c.title)
-                    } else {
-                        c.title.clone()
-                    }
-                })
-                .collect();
+            let texts: Vec<String> = all_candidates.iter().map(ranking_text).collect();
 
             let embeddings =
                 match embedder.embed_batch(&texts, EmbeddingTask::Passage).await {
@@ -934,7 +978,7 @@ mod tests {
 
         let server = MockServer::start().await;
 
-        // Search response: 2 candidates (seeds = 1 after sort by citations).
+        // Search response: 2 candidates, one seed wanted.
         let search_resp = json!({
             "data": [
                 paper_json("seed001", "Top Cited Seed Paper", None, 500),
@@ -1230,5 +1274,50 @@ mod tests {
         assert_eq!(stats.seeds_without_references, 1);
         assert_eq!(stats.papers_discovered, 2, "seed + citing paper");
         assert!(stats.notes.is_empty(), "no failure to report: {:?}", stats.notes);
+    }
+
+    fn candidate(query: usize, id: &str, citations: i64) -> (usize, S2PaperFull) {
+        let paper = serde_json::from_value(json!({
+            "s2_id": id, "arxiv_id": null, "title": id, "abstract_text": null, "year": null,
+            "citation_count": citations, "influential_citation_count": 0, "reference_count": 0,
+            "authors": [], "venue": null, "doi": null
+        }))
+        .expect("S2PaperFull");
+        (query, paper)
+    }
+
+    fn seed_ids(seeds: Vec<S2PaperFull>) -> Vec<String> {
+        seeds.into_iter().map(|p| p.s2_id).collect()
+    }
+
+    /// Similarity decides, citations settle ties, and the floor holds even when
+    /// places stay empty.
+    #[test]
+    fn seeds_are_chosen_by_similarity_then_citations() {
+        let papers = vec![
+            candidate(0, "famous-off-topic", 5000),
+            candidate(1, "close", 1),
+            candidate(2, "tied-less-cited", 5),
+            candidate(3, "tied-more-cited", 50),
+        ];
+        let scores = [0.1, 0.8, 0.601, 0.6];
+        assert_eq!(
+            seed_ids(choose_seeds(papers, Some(&scores), 9, 0.3)),
+            ["close", "tied-more-cited", "tied-less-cited"]
+        );
+    }
+
+    /// One query's results cannot fill every place while another has a paper
+    /// that qualifies. They do fill places nobody else wants.
+    #[test]
+    fn seeds_come_from_different_queries_first() {
+        let papers = || {
+            vec![candidate(0, "a1", 0), candidate(0, "a2", 0), candidate(1, "b1", 0)]
+        };
+        let scores = [0.9, 0.8, 0.5];
+        assert_eq!(seed_ids(choose_seeds(papers(), Some(&scores), 2, 0.3)), ["a1", "b1"]);
+        assert_eq!(seed_ids(choose_seeds(papers(), Some(&scores), 3, 0.3)), ["a1", "b1", "a2"]);
+        // No scores: search order, still one per query first.
+        assert_eq!(seed_ids(choose_seeds(papers(), None, 2, 0.3)), ["a1", "b1"]);
     }
 }
