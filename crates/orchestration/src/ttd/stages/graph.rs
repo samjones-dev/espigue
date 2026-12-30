@@ -854,6 +854,7 @@ impl GapResolve<ArgumentationGraph> for GraphGapResolve {
                          falling through to full regeneration"
                     );
                 }
+                Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                 Err(e) => {
                     tracing::debug!(
                         error = %e,
@@ -912,6 +913,7 @@ impl GapResolve<ArgumentationGraph> for GraphGapResolve {
                     }
                 }
             }
+            Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
             Err(e) => {
                 tracing::debug!(
                     error = %e,

@@ -111,6 +111,10 @@ impl OpenRouterExecutor {
             PostFailure::Transport(e) => {
                 AlzinaError::Orchestration(format!("OpenRouter chat request failed: {e}"))
             }
+            // 403 is left out: OpenRouter also uses it for one moderated prompt.
+            PostFailure::Http { status, body } if matches!(status.as_u16(), 401 | 402) => {
+                AlzinaError::AccountRejected(format!("OpenRouter chat HTTP {status}: {body}"))
+            }
             PostFailure::Http { status, body } => {
                 AlzinaError::Orchestration(format!("OpenRouter chat HTTP {status}: {body}"))
             }
@@ -366,6 +370,33 @@ mod tests {
             .await
             .expect("one 503 then 200 must succeed");
         assert_eq!(out, "recovered");
+    }
+
+    /// #11: a bad key or an empty account is typed, so the engine can stop the
+    /// run. A 403 can be about one prompt, so it stays an ordinary failure.
+    #[tokio::test]
+    async fn only_401_and_402_are_account_rejections() {
+        for (status, rejected) in [(401, true), (402, true), (403, false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("refused"))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let exec = OpenRouterExecutor::with_base_url("k", server.uri()).unwrap();
+            let err = exec
+                .execute(&agent(), "p", "m", "graph_draft")
+                .await
+                .expect_err("a refused call must error");
+            assert_eq!(
+                matches!(err, AlzinaError::AccountRejected(_)),
+                rejected,
+                "HTTP {status} gave {err:?}"
+            );
+            assert!(err.to_string().contains(&status.to_string()), "got {err}");
+        }
     }
 
     #[tokio::test]
