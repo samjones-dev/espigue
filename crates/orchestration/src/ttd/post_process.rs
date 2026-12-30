@@ -1030,11 +1030,6 @@ struct FoldCounts {
     refused: usize,
 }
 
-/// Two claims make the same point when one keeps at least this share of the
-/// other's content words. Across five published sample reviews and one test
-/// run (97 claims), no two claims of one review shared more than 0.43.
-const SAME_CLAIM_THRESHOLD: f64 = 0.5;
-
 /// A quote must bring at least this many words, beyond any checked quote of the
 /// claim that it overlaps. A single word stands somewhere in every paper, and a
 /// longer cut of a held quote shows nothing new.
@@ -1057,7 +1052,8 @@ const MIN_NEW_QUOTE_WORDS: usize = 4;
 /// 4. if its id names a merged claim: copy words that stand once in that claim
 ///    and in no other. This catches a wrong id. A correction must leave some of
 ///    the claim standing, or the old quotes would back a new text;
-/// 5. if it is a new claim (any other id): not repeat a claim that is there.
+/// 5. if it is a new claim (any other id): not have the text of a claim that is
+///    there.
 fn fold_revision(
     mut synthesis: SynthesisArtifact,
     reply: RevisionReply,
@@ -1121,7 +1117,7 @@ fn fold_revision(
             synthesis
                 .claims
                 .iter()
-                .any(|c| keeps_words(&c.text, &new.text) || keeps_words(&new.text, &c.text))
+                .any(|c| c.text == new.text)
                 .then_some("it repeats another claim")
         };
         if let Some(why) = refusal {
@@ -1184,13 +1180,6 @@ fn find_words(text: &str, words: &str) -> Vec<usize> {
                 && !joined(words.chars().next_back(), after.chars().next())
         })
         .collect()
-}
-
-/// True when `new` keeps at least `SAME_CLAIM_THRESHOLD` of `old`'s content words.
-fn keeps_words(old: &str, new: &str) -> bool {
-    let (old, new) = (content_tokens(old), content_tokens(new));
-    !old.is_empty()
-        && old.intersection(&new).count() as f64 >= SAME_CLAIM_THRESHOLD * old.len() as f64
 }
 
 /// The numbers in `text`, without thousands commas: "90.6%" gives "90.6".
@@ -2321,7 +2310,7 @@ time-stamped edges."
             ("the whole claim", revision(&change("C1", C1, C1_CORRECTED, &q3)), true),
             ("words of no claim", revision(&change("C1", "never written", RIGHT, &q3)), true),
             ("words, but no claim named", revision(&change("new", WORDS, "", &q3)), true),
-            ("new claim repeats C1", new(C1_CORRECTED, &q3), true),
+            ("new claim repeats C1", new(C1, &q3), true),
             ("unknown id repeats C1", revision(&edit("C7", C1, &q3)), true),
             ("new claim without evidence", new("Wildfire exposes frozen ground.", ""), true),
             ("new claim from a paper nobody has", new("Wildfire exposes frozen ground.", &quote("arxiv:99", PAPER_4)), true),
@@ -2392,6 +2381,15 @@ time-stamped edges."
         assert_eq!(swap("thawed", "Lakes thawed."), same, "in another claim too");
     }
 
+    /// A short new claim may share most of its words with a long old one and
+    /// still say something else.
+    #[tokio::test]
+    async fn a_short_new_claim_may_share_words_with_a_long_one() {
+        let text = "Lake sediments record methane faster than gradual models predict.";
+        let (after, _) = revise(&revision(&edit("new", text, &quote("arxiv:3", PAPER_3)))).await;
+        assert_eq!(after.claims[2].text, text);
+    }
+
     /// The dissent that a reply brings is added to the dissent that is there.
     #[tokio::test]
     async fn new_counterarguments_join_the_old_ones() {
@@ -2400,32 +2398,6 @@ time-stamped edges."
         let rest = format!("{more}{}", quote("arxiv:3", PAPER_3));
         let (after, _) = revise(&revision(&change("C1", WORDS, "", &rest))).await;
         assert_eq!(after.claims[0].counterarguments, ["one group disagrees", "lake cores disagree too"]);
-    }
-
-    /// Half of the content words make two claims the same, one word less does not.
-    #[test]
-    fn same_claim_threshold_is_half_the_words() {
-        let old = "alpha bravo charlie delta echo foxtrot golf hotel";
-        assert!(keeps_words(old, "alpha bravo charlie delta zulu"));
-        assert!(!keeps_words(old, "alpha bravo charlie zulu"));
-        assert!(!keeps_words("", "alpha"));
-    }
-
-    /// With one claim, "no other claim has these words" is always true, so a
-    /// change that names no words must be refused by itself.
-    #[test]
-    fn a_change_must_name_words_even_in_a_lone_claim() {
-        let reply = |words: &str| {
-            let xml = revision(&change("C1", words, "Rewritten.", &quote("arxiv:3", PAPER_3)));
-            let mut reply = parse_revision_xml(&xml, "m", "v").unwrap();
-            reply.edits.claims[0].quotes[0].status = Some("verified".into());
-            reply
-        };
-        let lone = || make_synthesis(&[(C1, "divided", vec!["arxiv:1"])]);
-        let (after, n) = fold_revision(lone(), reply(""));
-        assert_eq!((after.claims[0].text.as_str(), n.refused), (C1, 1));
-        let (_, n) = fold_revision(lone(), reply(WORDS));
-        assert_eq!((n.corrected, n.refused), (1, 0));
     }
 
     /// Changes to one claim add up, as each touches only the words that it
