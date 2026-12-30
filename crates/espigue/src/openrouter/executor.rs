@@ -18,7 +18,7 @@ use base::AlzinaResult;
 use orchestration::{AgentExecutor, SamplingParams};
 
 use super::DEFAULT_BASE_URL;
-use super::retry::{PostFailure, RetryPolicy, post_json_with_retry};
+use super::retry::{PostFailure, RetryPolicy, is_in_flight_budget, post_json_with_retry};
 
 /// HTTP timeout. Synthesis stages can be slow on large prompts, so this is
 /// generous.
@@ -112,7 +112,9 @@ impl OpenRouterExecutor {
                 AlzinaError::Orchestration(format!("OpenRouter chat request failed: {e}"))
             }
             // 403 is left out: OpenRouter also uses it for one moderated prompt.
-            PostFailure::Http { status, body } if matches!(status.as_u16(), 401 | 402) => {
+            PostFailure::Http { status, body }
+                if matches!(status.as_u16(), 401 | 402) && !is_in_flight_budget(status, &body) =>
+            {
                 AlzinaError::AccountRejected(format!("OpenRouter chat HTTP {status}: {body}"))
             }
             PostFailure::Http { status, body } => {
@@ -380,7 +382,9 @@ mod tests {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/chat/completions"))
-                .respond_with(ResponseTemplate::new(status).set_body_string("refused"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(
+                    r#"{"error":{"message":"refused","metadata":{"limit_source":"openrouter_key_limit"}}}"#,
+                ))
                 .expect(1)
                 .mount(&server)
                 .await;
@@ -397,6 +401,58 @@ mod tests {
             );
             assert!(err.to_string().contains(&status.to_string()), "got {err}");
         }
+    }
+
+    const IN_FLIGHT_402: &str = r#"{"error":{"code":402,"message":"This request would exceed your available credits given your current in-flight requests.","metadata":{"limit_source":"openrouter_in_flight_budget"}}}"#;
+
+    /// #11: this 402 clears when other calls finish, so it retries like a 429.
+    #[tokio::test]
+    async fn in_flight_budget_402_recovers_on_retry() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(402)
+                    .insert_header("retry-after", "0")
+                    .set_body_string(IN_FLIGHT_402),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"content": "recovered"}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let exec = OpenRouterExecutor::with_base_url("k", server.uri()).unwrap();
+        let out = exec.execute(&agent(), "p", "m", "graph_draft").await.unwrap();
+        assert_eq!(out, "recovered");
+    }
+
+    /// #11: it has the 429 retry limit, and then it is an ordinary failure:
+    /// it costs one trajectory, not the run.
+    #[tokio::test]
+    async fn persistent_in_flight_budget_402_is_not_an_account_rejection() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(402)
+                    .insert_header("retry-after", "0")
+                    .set_body_string(IN_FLIGHT_402),
+            )
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let exec = OpenRouterExecutor::with_base_url("k", server.uri()).unwrap();
+        let err = exec.execute(&agent(), "p", "m", "graph_draft").await.unwrap_err();
+        assert!(matches!(err, AlzinaError::Orchestration(_)), "got {err:?}");
     }
 
     #[tokio::test]

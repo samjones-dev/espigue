@@ -3,7 +3,7 @@
 //! Generation is the most expensive surface in a run: by the time Stage 3
 //! fires, retrieval and every earlier LLM call have already been paid for, so
 //! a single transient 429/5xx must not discard the run. Bounded attempts,
-//! server `Retry-After` honoured, exponential backoff otherwise. Non-429 4xx
+//! server `Retry-After` honoured, exponential backoff otherwise. Other 4xx
 //! (auth, bad request) surface immediately — retrying those cannot succeed.
 //!
 //! Billing note: a non-streaming generation that times out client-side may
@@ -94,7 +94,7 @@ const DECODE_BODY_SNIPPET: usize = 500;
 /// POST `body` to `url` with OpenRouter auth + attribution headers, retrying
 /// transient failures per `policy`, and decoding the 2xx body into `T`.
 ///
-/// Transient = HTTP 429, any 5xx, a connect-phase transport error, a 2xx body
+/// Transient = HTTP 429, any 5xx, an in-flight-budget 402, a connect-phase transport error, a 2xx body
 /// that fails to read or decode (when `policy.retry_body_decode`), or any
 /// transport error (when `policy.retry_post_send`). Anything else is fatal on
 /// first sight. The body decode runs inside the retry loop so a transient
@@ -157,10 +157,12 @@ pub(crate) async fn post_json_with_retry<T: serde::de::DeserializeOwned>(
             }
             Ok(resp) => {
                 let status = resp.status();
-                let transient = status.as_u16() == 429 || status.is_server_error();
                 wait_hint = parse_retry_after(&resp);
+                let body_text = resp.text().await.unwrap_or_else(|_| "<unreadable>".into());
+                let transient = status.as_u16() == 429
+                    || status.is_server_error()
+                    || is_in_flight_budget(status, &body_text);
                 if !transient || attempt >= policy.max_attempts {
-                    let body_text = resp.text().await.unwrap_or_else(|_| "<unreadable>".into());
                     tracing::warn!(
                         status = %status,
                         attempt,
@@ -192,6 +194,17 @@ pub(crate) async fn post_json_with_retry<T: serde::de::DeserializeOwned>(
         sleep_backoff(policy, wait_hint, attempt).await;
         attempt += 1;
     }
+}
+
+/// True for the one 402 that OpenRouter documents as temporary: the calls now
+/// in flight have reserved the remaining credit. It clears when they finish,
+/// so it is handled like a 429. Every other 402 means the credit is spent.
+pub(crate) fn is_in_flight_budget(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::PAYMENT_REQUIRED
+        && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| {
+            v.pointer("/error/metadata/limit_source").and_then(|s| s.as_str())
+                == Some("openrouter_in_flight_budget")
+        })
 }
 
 /// Sleep before the next attempt: honour a server `Retry-After` (`wait_hint`)
