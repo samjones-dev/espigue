@@ -89,23 +89,68 @@ fn render_author_year(meta: &PaperMeta) -> Option<String> {
     Some(format!("{author_part}, {year}"))
 }
 
-/// Render the inner citation text for one source (no surrounding parentheses).
-/// Falls back to the raw source id when no usable metadata exists.
-fn cite_one(source_id: &str, meta: &BTreeMap<String, PaperMeta>) -> String {
-    meta.get(source_id)
-        .and_then(render_author_year)
-        .unwrap_or_else(|| source_id.to_string())
+/// The papers a review cites: the union of `claim.sources` in first-seen order.
+/// This is the order of the reference list.
+fn cited_sources(synthesis: &SynthesisArtifact) -> Vec<String> {
+    let mut cited: Vec<String> = Vec::new();
+    for source in synthesis.claims.iter().flat_map(|c| &c.sources) {
+        if !cited.contains(source) {
+            cited.push(source.clone());
+        }
+    }
+    cited
+}
+
+/// Give each cited paper one label for the whole review, keyed by paper id.
+///
+/// Papers that share an author-year label get "a", "b" and so on, in
+/// reference-list order. A paper with no usable metadata keeps its raw id, so
+/// the citation stays traceable.
+fn assign_labels(
+    cited: &[String],
+    meta: &BTreeMap<String, PaperMeta>,
+) -> BTreeMap<String, String> {
+    let mut by_label: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+    let mut labels = BTreeMap::new();
+    for sid in cited {
+        match meta.get(sid).and_then(render_author_year) {
+            Some(label) => by_label.entry(label).or_default().push(sid),
+            None => {
+                labels.insert(sid.clone(), sid.clone());
+            }
+        }
+    }
+    for (label, sids) in by_label {
+        for (i, sid) in sids.iter().enumerate() {
+            let label = match sids.len() {
+                1 => label.clone(),
+                _ => format!("{label}{}", letter_suffix(i)),
+            };
+            labels.insert((*sid).clone(), label);
+        }
+    }
+    labels
+}
+
+/// 0 → "a", 25 → "z", 26 → "aa".
+fn letter_suffix(i: usize) -> String {
+    let last = char::from(b'a' + (i % 26) as u8);
+    match i / 26 {
+        0 => last.to_string(),
+        n => format!("{}{last}", letter_suffix(n - 1)),
+    }
 }
 
 /// Render a parenthesised citation group for a set of source ids, e.g.
 /// `"(Smith et al., 2021; Jones, 2020)"`. Order follows `source_ids`; duplicate
 /// ids are dropped. Returns `None` when `source_ids` is empty.
-fn cite_group(source_ids: &[String], meta: &BTreeMap<String, PaperMeta>) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
+fn cite_group(source_ids: &[String], labels: &BTreeMap<String, String>) -> Option<String> {
+    let mut seen: Vec<&String> = Vec::new();
+    let mut parts: Vec<&str> = Vec::new();
     for sid in source_ids {
-        let rendered = cite_one(sid, meta);
-        if !parts.contains(&rendered) {
-            parts.push(rendered);
+        if !seen.contains(&sid) {
+            seen.push(sid);
+            parts.push(labels.get(sid).unwrap_or(sid));
         }
     }
     if parts.is_empty() {
@@ -121,7 +166,7 @@ fn cite_group(source_ids: &[String], meta: &BTreeMap<String, PaperMeta>) -> Opti
 fn render_marker(
     bracket: &str,
     claim_sources: &[Vec<String>],
-    meta: &BTreeMap<String, PaperMeta>,
+    labels: &BTreeMap<String, String>,
 ) -> Option<String> {
     let mut sources: Vec<String> = Vec::new();
     for id in bracket.split(',') {
@@ -136,7 +181,7 @@ fn render_marker(
             }
         }
     }
-    cite_group(&sources, meta)
+    cite_group(&sources, labels)
 }
 
 /// Replace every `[Cx]`/`[C1, C3]` marker in `text` with its author-year group.
@@ -146,7 +191,7 @@ fn render_marker(
 fn replace_markers(
     text: &str,
     claim_sources: &[Vec<String>],
-    meta: &BTreeMap<String, PaperMeta>,
+    labels: &BTreeMap<String, String>,
 ) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -160,7 +205,7 @@ fn replace_markers(
             }
             if j < chars.len() {
                 let bracket: String = chars[i + 1..j].iter().collect();
-                if let Some(citation) = render_marker(&bracket, claim_sources, meta) {
+                if let Some(citation) = render_marker(&bracket, claim_sources, labels) {
                     out.push_str(&citation);
                     i = j + 1;
                     continue;
@@ -183,24 +228,20 @@ fn replace_markers(
 /// Entries follow the union of `claim.sources` across all claims, in first-seen
 /// order. Each entry: `- {author-year}. {title}. {url}` with missing parts
 /// gracefully omitted; sources without metadata render their raw id.
-fn render_references(synthesis: &SynthesisArtifact, meta: &BTreeMap<String, PaperMeta>) -> String {
-    let mut cited: Vec<String> = Vec::new();
-    for claim in &synthesis.claims {
-        for s in &claim.sources {
-            if !cited.contains(s) {
-                cited.push(s.clone());
-            }
-        }
-    }
+fn render_references(
+    cited: &[String],
+    labels: &BTreeMap<String, String>,
+    meta: &BTreeMap<String, PaperMeta>,
+) -> String {
     if cited.is_empty() {
         return String::new();
     }
 
     let mut lines: Vec<String> = Vec::new();
-    for sid in &cited {
+    for sid in cited {
         let line = match meta.get(sid) {
             Some(m) => {
-                let head = render_author_year(m).unwrap_or_else(|| sid.clone());
+                let head = labels.get(sid).unwrap_or(sid);
                 let mut entry = format!("- {head}");
                 if let Some(title) = m.title.as_deref().filter(|t| !t.trim().is_empty()) {
                     entry.push_str(&format!(". {}", title.trim()));
@@ -230,9 +271,13 @@ pub fn apply_author_year_citations(
     synthesis: &mut SynthesisArtifact,
     meta: &BTreeMap<String, PaperMeta>,
 ) {
+    // One label per paper, shared by claims, prose and references.
+    let cited = cited_sources(synthesis);
+    let labels = assign_labels(&cited, meta);
+
     // 1. Per-claim citation string (fork 3).
     for claim in &mut synthesis.claims {
-        if let Some(citation) = cite_group(&claim.sources, meta) {
+        if let Some(citation) = cite_group(&claim.sources, &labels) {
             claim.citation = Some(citation);
         }
     }
@@ -242,13 +287,13 @@ pub fn apply_author_year_citations(
         synthesis.claims.iter().map(|c| c.sources.clone()).collect();
 
     // 2. Replace inline markers in the narrative and its parsed statements (fork 1).
-    synthesis.narrative = replace_markers(&synthesis.narrative, &claim_sources, meta);
+    synthesis.narrative = replace_markers(&synthesis.narrative, &claim_sources, &labels);
     for stmt in &mut synthesis.narrative_statements {
-        stmt.text = replace_markers(&stmt.text, &claim_sources, meta);
+        stmt.text = replace_markers(&stmt.text, &claim_sources, &labels);
     }
 
     // 3. Append a References section (fork 2).
-    let references = render_references(synthesis, meta);
+    let references = render_references(&cited, &labels, meta);
     if !references.is_empty() {
         if !synthesis.narrative.is_empty() {
             synthesis.narrative.push_str("\n\n");
@@ -327,6 +372,35 @@ mod tests {
         );
         // No authors → None (caller falls back to source id).
         assert_eq!(render_author_year(&meta(&[], Some(2021))), None);
+    }
+
+    /// Two papers with the same first author and year stay two papers, in one
+    /// citation, across the prose and in the reference list.
+    #[test]
+    fn papers_that_share_a_label_get_letters() {
+        let mut m = BTreeMap::new();
+        m.insert("arxiv:s1".to_string(), meta(&["A Wang", "B", "C"], Some(2026)));
+        m.insert("arxiv:s2".to_string(), meta(&["D Wang", "E", "F"], Some(2026)));
+        m.insert("arxiv:s3".to_string(), meta(&["Bob Jones"], Some(2020)));
+        let mut art = artifact_with(
+            // s2 comes first in the reference list, so it takes the "a".
+            vec![claim("one", &["arxiv:s2", "arxiv:s1"]), claim("two", &["arxiv:s1", "arxiv:s3"])],
+            "Both [C1]. One [C2].",
+        );
+        apply_author_year_citations(&mut art, &m);
+        assert_eq!(
+            art.claims[0].citation.as_deref(),
+            Some("(Wang et al., 2026a; Wang et al., 2026b)")
+        );
+        let (prose, refs) = art.narrative.split_once("## References").unwrap();
+        assert!(prose.contains("One (Wang et al., 2026b; Jones, 2020)."), "{prose}");
+        assert_eq!(refs.matches("- Wang et al., 2026a.").count(), 1, "{refs}");
+        assert_eq!(refs.matches("- Wang et al., 2026b.").count(), 1, "{refs}");
+    }
+
+    #[test]
+    fn letter_suffixes_run_past_z() {
+        assert_eq!([0, 25, 26, 27].map(letter_suffix), ["a", "z", "aa", "ab"]);
     }
 
     #[test]
