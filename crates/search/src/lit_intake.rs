@@ -300,32 +300,41 @@ pub async fn persist_arxiv_abstract(
     meta: &ArxivResult,
 ) -> base::error::AlzinaResult<()> {
     let paper_id = format!("arxiv:{}", meta.arxiv_id);
-    let mut content = meta.abstract_text.clone();
-    if content.trim().is_empty() {
-        // Semantic Scholar withholds some abstracts. Keep the one we have.
-        let stored: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT abstract FROM papers WHERE paper_id = ?")
-                .bind(&paper_id)
-                .fetch_optional(lit_pool)
-                .await
-                .map_err(|e| {
-                    AlzinaError::Search(SearchDetail {
-                        message: format!("persist_arxiv_abstract: {e}"),
-                        degraded: true,
-                        degradation_reason: Some(format!("could not read the abstract of {paper_id}: {e}")),
-                    })
-                })?;
-        content = stored.and_then(|(a,)| a).unwrap_or(content);
-    }
+    let content = abstract_or_stored(lit_pool, &paper_id, Some(&meta.abstract_text)).await?;
     let abstract_chunk = LitChunk {
         section: "Abstract".to_string(),
         section_id: "".to_string(),
-        content,
+        content: content.unwrap_or_default(),
         chunk_index: 0,
     };
     let chunks = vec![abstract_chunk];
     // persist_arxiv handles upsert_paper + lit_chunks dedup.
     persist_arxiv(lit_pool, lit_store, embedder, meta, &chunks).await
+}
+
+/// The abstract to save. Semantic Scholar withholds some, so fall back to the
+/// one the store already has.
+async fn abstract_or_stored(
+    lit_pool: &SqlitePool,
+    paper_id: &str,
+    given: Option<&str>,
+) -> AlzinaResult<Option<String>> {
+    if let Some(text) = given.filter(|t| !t.trim().is_empty()) {
+        return Ok(Some(text.to_string()));
+    }
+    let stored: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT abstract FROM papers WHERE paper_id = ?")
+            .bind(paper_id)
+            .fetch_optional(lit_pool)
+            .await
+            .map_err(|e| {
+                AlzinaError::Search(SearchDetail {
+                    message: format!("abstract_or_stored: {e}"),
+                    degraded: true,
+                    degradation_reason: Some(format!("could not read the abstract of {paper_id}: {e}")),
+                })
+            })?;
+    Ok(stored.and_then(|(a,)| a).or_else(|| given.map(str::to_string)))
 }
 
 /// Persist abstract-only for one S2-native paper (no arxiv id).
@@ -339,7 +348,8 @@ pub async fn persist_arxiv_abstract(
 /// When `abstract_text` is Some: embeds ONE chunk (section "Abstract",
 /// chunk_index 0) using the locked prefix `chunk_embedding_input(title, "Abstract", abstract)`,
 /// inserts into lit_store with `source_type = "s2"` and a lit_chunks sidecar row.
-/// When None: papers row only (provenance survives; no chunk written — mirrors
+/// When None, the stored abstract is used, if the paper has one.
+/// Otherwise: papers row only (provenance survives; no chunk written — mirrors
 /// clawd `_index_paper` returning False for abstract-less papers, :420-421).
 ///
 /// Idempotent: calling twice for the same s2_id yields exactly one papers row and
@@ -410,7 +420,8 @@ pub async fn persist_s2_abstract(
     }
 
     // Embed and store a single Abstract chunk when abstract is present.
-    if let Some(abstract_text) = &p.abstract_text {
+    let abstract_text = abstract_or_stored(lit_pool, &paper_id, p.abstract_text.as_deref()).await?;
+    if let Some(abstract_text) = &abstract_text {
         let embed_input = chunk_embedding_input(&p.title, "Abstract", abstract_text);
 
         let vector = embedder
@@ -1799,6 +1810,51 @@ mod promote_pdf {
         super::persist_arxiv_abstract(&pool, &store, &StubEmbedder, &meta).await.unwrap();
         let text = text_of(&pool, "arxiv:2501.00077").await;
         assert_eq!(text, ["The abstract says so.", "Body one."]);
+    }
+
+    /// The same for a paper known only to Semantic Scholar, stored from a PDF
+    /// by an earlier version: with or without the abstract, a save mends it.
+    #[tokio::test]
+    async fn saving_an_s2_paper_again_mends_the_old_layout() {
+        for sent in [None, Some("The abstract.".to_string())] {
+            let (pool, store) = make_pool_and_store().await;
+            crate::lit_schema::upsert_paper(
+                &pool, "s2:abc", "s2", None, None, Some("abc"), "T", Some("The abstract."), "",
+                None, "[]", None, "",
+            )
+            .await
+            .unwrap();
+            let page = crate::lit_chunking::LitChunk {
+                section: "PDF page 1".into(),
+                section_id: String::new(),
+                content: "Body one.".into(),
+                chunk_index: 0,
+            };
+            super::persist_chunks_for_paper(
+                &pool, &store, &StubEmbedder, "s2:abc", "s2", "T", None, &[page],
+            )
+            .await
+            .unwrap();
+
+            let paper = crate::s2_enrichment::S2PaperFull {
+                s2_id: "abc".into(),
+                arxiv_id: None,
+                title: "T".into(),
+                abstract_text: sent.clone(),
+                year: None,
+                citation_count: 0,
+                influential_citation_count: 0,
+                reference_count: 0,
+                authors: vec![],
+                venue: None,
+                doi: None,
+                open_access_pdf_url: None,
+            };
+            super::persist_s2_abstract(&pool, &store, &StubEmbedder, &paper).await.unwrap();
+
+            assert_eq!(text_of(&pool, "s2:abc").await, ["The abstract.", "Body one."], "{sent:?}");
+            assert!(crate::lit_schema::paper_is_ingested(&pool, "s2:abc").await.unwrap());
+        }
     }
 
     #[tokio::test]
