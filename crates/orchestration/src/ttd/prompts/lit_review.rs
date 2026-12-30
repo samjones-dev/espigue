@@ -125,7 +125,8 @@ and record the dispute's history in <lineage> (who claimed, who contradicted, wh
 
 // ── Re-weave instruction (D-7, §5) ───────────────────────────────────────────
 
-/// Re-weave instruction for every v2 refinement/revision prompt.
+/// Re-weave instruction for the v2 refinement and merge prompts. The revision
+/// leaves it out: it must not replace the whole synthesis (#31).
 ///
 /// Core wording from §5; synthesis verbs only — no "add", "include", "mention".
 /// Anti-agreement guard from §4 appended (prompts that receive fitness feedback).
@@ -244,6 +245,51 @@ Do NOT invent quotes or node ids; if no evidence passage supports the claim, omi
 - The gap description is the element body — do NOT use a `<description>` child.
 - Do NOT add any vote-count or ballot element to claims.
 - Do NOT wrap the XML in a markdown code block."#;
+
+/// Revision-stage output schema (#31): claims to change or add, never the whole
+/// synthesis. Its parser is `parse_revision_xml`, and `fold_revision` in
+/// `post_process.rs` applies the rules that it states.
+pub const V2_REVISION_SCHEMA: &str = r#"## Required output structure
+
+Return ONLY the claims that you change and the claims that are new. Every claim that you
+leave out stays exactly as it is. Output the XML block below and nothing else: no preamble,
+no commentary, no markdown code fences.
+
+```xml
+<revision>
+  <claim id="C3">
+    <text>The full new wording of claim C3, with the uncovered paper woven in</text>
+    <support_level>established|converging|contested|emerging|single-source</support_level>
+    <quotes><quote source="arxiv:2304.07620" node="arxiv:2304.07620_C1">EXACT verbatim substring copied from that node's quote evidence</quote></quotes>
+  </claim>
+  <claim id="new">
+    <text>One atomic claim that no current claim makes</text>
+    <support_level>established|converging|contested|emerging|single-source</support_level>
+    <evidence_grade>strong|moderate|weak|anecdotal</evidence_grade>
+    <method>brief note on how the evidence was produced</method>
+    <year>2021</year>
+    <lineage>first shown by {paper} ({year}); challenged by {paper} ({year})</lineage>
+    <quotes><quote source="arxiv:2308.06046" node="arxiv:2308.06046_C2">EXACT verbatim substring copied from that node's quote evidence</quote></quotes>
+    <counterarguments><counterargument>published disagreement, with its source named</counterargument></counterarguments>
+  </claim>
+</revision>
+```
+
+CRITICAL CONSTRAINTS:
+- `id` is the id of the claim that you change, exactly as listed, or `new`. Change a claim at most once.
+- A changed claim keeps its sources, quotes and counterarguments automatically. Do not repeat
+them. Your new wording must still say what those quotes support.
+- Every returned claim MUST bring at least one new `<quote>`, and one from EVERY paper that it
+adds. The quoted papers become its sources. A claim that names a paper without a quote from it
+is refused.
+- Each `<quote>` MUST be copied character-for-character from the '## Quote evidence' section,
+with `source` (the paper id) and `node` (the node id). Do NOT invent quotes or node ids.
+- In a changed claim, leave out `evidence_grade`, `method`, `year` and `lineage` unless the new
+paper changes them. Check `support_level` each time: it must fit all the sources together.
+- Leave out `<counterarguments>` when there is no published disagreement.
+- support_level MUST be exactly one of: established, converging, contested, emerging, single-source.
+- evidence_grade MUST be exactly one of: strong, moderate, weak, anecdotal.
+- If no uncovered paper bears on this review, return `<revision></revision>`."#;
 
 /// F14 draft-stage output schema. Identical to `V2_OUTPUT_SCHEMA` except claims
 /// cite the supporting **graph node ids** (`<node_refs>`) instead of authoring
@@ -1058,22 +1104,16 @@ pub fn render_synthesis_merger_v2(
 /// Render v2 revision prompt (D-8) — replaces aggregator_revision on the v2 path.
 ///
 /// Reframed from "incorporate missing expert voices" to "weave uncovered papers into
-/// the review". Lists missing paper_ids with title/year/authors, instructs re-weave,
-/// full v2 schema so support_level/lineage/gaps survive wholesale replacement.
+/// the review". Lists missing paper_ids with title/year/authors, shows each claim with
+/// the evidence it holds, and asks only for the claims that change (#31).
 /// No corroboration_count, no agreement attribute, no minority_reports (v1 ballot artifacts).
 pub fn render_revision_v2(
     synthesis: &SynthesisArtifact,
     panel: &[ExpertResponse],
     missing_paper_ids: &[String],
-    target_length: &str,
     node_evidence: &str,
 ) -> String {
     let vocab = render_vocabulary_block();
-    // F14 (option B, probe-24): the revision REPLACES the synthesis wholesale, so
-    // it must author node-grounded verbatim quotes like the merger — otherwise it
-    // strips them (V2_OUTPUT_SCHEMA carries no node attribution). Use the merger
-    // schema and feed it the same full-graph evidence.
-    let schema = V2_MERGER_SCHEMA.replace("{target_length}", target_length);
 
     // Stage-2 soft-filter: source_id -> tier from panel provenance, so the
     // revision sees credibility next to each source it re-weaves over — same
@@ -1124,7 +1164,24 @@ pub fn render_revision_v2(
                 format!(" [sources: {}]", render_sources_with_tier(&c.sources, &tier_map))
             };
             let support = c.support_level.as_deref().unwrap_or("unknown");
-            format!("C{n}: ({support}) {text}{sources}", n = i + 1, text = c.text)
+            let mut block = format!("C{n}: ({support}) {text}{sources}", n = i + 1, text = c.text);
+            for (name, value) in [
+                ("evidence_grade", &c.evidence_grade),
+                ("method", &c.method),
+                ("year", &c.year),
+                ("lineage", &c.lineage),
+            ] {
+                if let Some(value) = value {
+                    block.push_str(&format!("\n  {name}: {value}"));
+                }
+            }
+            for q in c.quotes.iter().filter(|q| q.is_verified()) {
+                block.push_str(&format!("\n  quote from {}: \"{}\"", q.source, q.text));
+            }
+            for counter in &c.counterarguments {
+                block.push_str(&format!("\n  counterargument: {counter}"));
+            }
+            block
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -1132,18 +1189,19 @@ pub fn render_revision_v2(
     // Prong 1 (Fix B): source-vocabulary prohibition.
     // "Candidate N" labels are the engine's internal presentation labels for
     // working drafts. They are never valid source ids — using one as a
-    // <source id> in the output launders a working label into provenance.
+    // source in the output launders a working label into provenance.
     let source_id_rule = "\n## Source ID rule\n\n\
         The paper ids in the provenance headers above are the ONLY valid source ids \
         (arxiv:/s2:/doi namespaces). \"Candidate 1\", \"Candidate 2\", and similar labels \
         are presentation labels for internal drafts and are never valid source ids. \
-        Every <source id> in your output must be a paper id — not a candidate label.\n";
+        Every quote source in your output must be a paper id — not a candidate label.\n";
 
     format!(
         r#"You are weaving uncovered papers into an existing literature review.
 
-The papers listed below were not incorporated in the current synthesis. \
-Integrate them where they bear on existing claims — do NOT append a separate section.
+The papers listed below were not incorporated in the current synthesis.
+Integrate them where they bear on existing claims, by rewording those claims.
+Write a new claim only for a genuinely new proposition. Return only what you change.
 
 ## Uncovered papers
 
@@ -1151,18 +1209,18 @@ Integrate them where they bear on existing claims — do NOT append a separate s
 
 ## Current synthesis claims
 
+Each claim is listed with the evidence that it already holds.
+
 {claims}
 
 ## Quote evidence (verified verbatim passages from the argumentation graph)
 
 Below are the graph's DB-verified quotes, grouped by source paper, each tagged
-with its node id. For every claim in the revised synthesis, look up the claim's
-cited source(s), find the node(s) under those source(s) whose quote best
-supports the claim, and copy ONE verbatim quote into the claim, tagging it with
-that node id: `<quote source="PAPER_ID" node="NODE_ID">copied text</quote>`.
-Copy character-for-character — quotes are checked mechanically. Set the claim's
-`<node_refs>` to the node id(s) you quoted from. Do NOT invent quotes. If no
-node under the claim's sources supports it, omit the quote — never fabricate one.
+with its node id. When a claim adds a paper, find the node under that paper whose
+quote best supports the claim and copy it into the claim, tagged with that node id:
+`<quote source="PAPER_ID" node="NODE_ID">copied text</quote>`. Copy
+character-for-character: quotes are checked mechanically. If no node under a paper
+supports the claim, do not add that paper to it. Never fabricate a quote.
 
 {node_evidence}
 
@@ -1171,8 +1229,6 @@ node under the claim's sources supports it, omit the quote — never fabricate o
 {vocab}
 
 {guards}
-
-{reweave}
 
 {conflict_path}
 
@@ -1190,10 +1246,9 @@ node under the claim's sources supports it, omit the quote — never fabricate o
         depth = MECHANISM_DEPTH_BLOCK,
         vocab = vocab,
         guards = GUARDS_BLOCK,
-        reweave = REWEAVE_BLOCK,
         conflict_path = CONFLICT_PATH,
         source_id_rule = source_id_rule,
-        schema = schema,
+        schema = V2_REVISION_SCHEMA,
     )
 }
 
@@ -2349,19 +2404,22 @@ mod tests {
         assert!(synth_prompt.contains("<query>"), "synthesis gap_identify_v2 missing <query>");
     }
 
-    // Test: render_revision_v2 contains re-weave block, missing papers titles/years,
-    // full v2 schema, and no "corroboration_count"/"minority_reports".
+    // Test: render_revision_v2 asks for edits only, lists missing papers titles/years,
+    // and has no "corroboration_count"/"minority_reports".
     #[test]
-    fn revision_v2_contains_reweave_and_no_v1_ballot_artifacts() {
+    fn revision_v2_asks_for_edits_and_no_v1_ballot_artifacts() {
         use crate::ttd::artifact::SynthesisArtifact;
         let synthesis = SynthesisArtifact::new("", "", "", "test", "v2");
         let panel = sample_responses();
         let missing = vec!["arxiv:2304.07620".to_string()];
 
-        let prompt = render_revision_v2(&synthesis, &panel, &missing, "400", "");
+        let prompt = render_revision_v2(&synthesis, &panel, &missing, "");
 
-        // Re-weave block present
-        assert!(prompt.contains("rewriting, not appending"), "missing re-weave instruction");
+        // Edits only: the re-weave block asks for a shorter full replacement,
+        // which is how quotes were lost (#31).
+        assert!(prompt.contains("<revision>"), "missing edit schema");
+        assert!(!prompt.contains("self-contained replacement"), "must not ask for a full rewrite");
+        assert!(!prompt.contains("<synthesis>"), "must not show the full-synthesis schema");
         // Missing paper title/year present
         assert!(prompt.contains("Methane from permafrost"), "missing missing paper title");
         assert!(prompt.contains("2023"), "missing missing paper year");
@@ -2404,7 +2462,7 @@ mod tests {
         });
         let missing = vec!["arxiv:9999".to_string()];
 
-        let prompt = render_revision_v2(&synthesis, &panel, &missing, "400", "");
+        let prompt = render_revision_v2(&synthesis, &panel, &missing, "");
 
         assert!(
             prompt.contains("- **arxiv:9999** [low credibility]:"),
@@ -2414,6 +2472,48 @@ mod tests {
             prompt.contains("[sources: arxiv:9999 [low credibility]]"),
             "claim source must carry its tier tag"
         );
+    }
+
+    /// The example that the prompt shows must be one that the parser reads.
+    #[test]
+    fn revision_schema_example_parses() {
+        let reply =
+            crate::ttd::stages::synthesis::parse_revision_xml(V2_REVISION_SCHEMA, "m", "v").unwrap();
+        assert_eq!(reply.ids, ["C3", "new"]);
+        assert_eq!(reply.n_unreadable, 0);
+        assert_eq!(reply.edits.claims[1].quotes[0].node_id.as_deref(), Some("arxiv:2308.06046_C2"));
+    }
+
+    /// #31: the model sees the evidence that a claim holds before it rewords it.
+    #[test]
+    fn revision_v2_shows_the_evidence_each_claim_holds() {
+        use crate::ttd::stages::synthesis::parse_synthesis_xml;
+        let mut synthesis = parse_synthesis_xml(
+            r#"<synthesis><claim id="C1"><text>A claim.</text><evidence_grade>strong</evidence_grade>
+               <method>field survey</method><year>2020</year><lineage>first shown in 2020</lineage>
+               <sources><source id="arxiv:1"/></sources>
+               <quotes><quote source="arxiv:1">checked words</quote><quote source="arxiv:1">made-up words</quote></quotes>
+               <counterarguments><counterargument>one group disagrees</counterargument></counterarguments>
+               </claim></synthesis>"#,
+            "m", "v", crate::ttd::term_sheet::PromptProfile::V2LitReview,
+        )
+        .unwrap();
+        synthesis.claims[0].quotes[0].status = Some("verified".into());
+        synthesis.claims[0].quotes[1].status = Some("absent".into());
+
+        let prompt = render_revision_v2(&synthesis, &[], &[], "");
+
+        for held in [
+            "evidence_grade: strong",
+            "method: field survey",
+            "year: 2020",
+            "lineage: first shown in 2020",
+            "quote from arxiv:1: \"checked words\"",
+            "counterargument: one group disagrees",
+        ] {
+            assert!(prompt.contains(held), "missing {held:?}");
+        }
+        assert!(!prompt.contains("made-up words"), "a failed quote is not evidence");
     }
 
     /// Optional Stage-2 point: the provenance-only `## Sources` header (first
@@ -2857,7 +2957,7 @@ Notable: The use of "converging" for the permafrost claim is appropriate given i
         }];
         let missing = vec!["arxiv:2105.14103".to_string()];
 
-        let prompt = render_revision_v2(&synthesis, &panel, &missing, "400-600", "");
+        let prompt = render_revision_v2(&synthesis, &panel, &missing, "");
 
         assert!(
             prompt.contains("never valid source"),

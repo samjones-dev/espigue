@@ -43,9 +43,10 @@ use std::sync::Arc;
 
 use crate::adapter::ExpertResponse;
 use crate::executor::AgentExecutor;
-use crate::ttd::artifact::{MinorityReport, SynthesisArtifact};
+use crate::ttd::artifact::{ClaimQuote, MinorityReport, SynthesisArtifact};
 use crate::ttd::config::DegradationSink;
 use crate::ttd::mod_types::TtdError;
+use crate::ttd::stages::synthesis::{parse_revision_xml, parse_synthesis_xml, RevisionReply};
 use crate::ttd::term_sheet::{is_valid_source_id, PromptProfile};
 
 // ── Public entry point ────────────────────────────────────────────────────────
@@ -229,51 +230,40 @@ pub async fn post_process_synthesis_with_graph(
         }
     };
 
-    let synthesis = if let Some(revised) = revised {
-        // The revision output is a fresh parse — its sources were normalised
-        // pre-revision but its agreement labels come from the model/parser.
-        // V1: Re-run the deterministic steps so hard thresholds override any LLM
-        //     judgment in the FINAL artifact too (T-23-08 holds post-revision).
-        // V2: Skip vote taxonomy (same reason as step 3).
-        let revised = normalise_source_ids(revised, panel);
-        // F13: strip invalid source ids from the revised output too (same gate).
-        let revised = match profile {
-            PromptProfile::V2LitReview | PromptProfile::V3LitReviewLong => {
-                strip_invalid_sources(revised, panel)
-            }
-            PromptProfile::V1Delphi => revised,
-        };
-        let revised = match profile {
-            PromptProfile::V1Delphi => compute_agreement_levels(revised, panel_size),
-            PromptProfile::V2LitReview | PromptProfile::V3LitReviewLong => revised,
-        };
-        // Fix A (probe-17 cause 3): re-run verify_synthesis_quotes on the
-        // revised output. The revision is a fresh parse — all quote statuses
-        // are None until re-stamped here. taxonomy-neutral; a no-op when
-        // quotes are empty (v1 claims carry no quotes), matching the step-5
-        // precedent. resolver is already in scope as a function parameter.
-        let revised = verify_synthesis_quotes(revised, panel, resolver).await;
-        // Fix C (post-revision): inherit graph quotes on the revised path too
-        // (same gate as step-5 path above).
-        // Decision 0: v3 = v2 (same if-let caveat as the step-5 gate above).
-        if let (
-            PromptProfile::V2LitReview | PromptProfile::V3LitReviewLong,
-            Some(g),
-        ) = (profile, graph)
-        {
-            // F14 floor first, then token-containment backstop (same as step-5).
-            let (revised, n_floor) = attach_node_ref_quotes(revised, g);
-            let (revised, n_inherited) = inherit_graph_quotes(revised, g);
-            if n_floor + n_inherited > 0 {
-                verify_synthesis_quotes(revised, panel, resolver).await
-            } else {
-                revised
-            }
-        } else {
-            revised
+    let synthesis = match revised {
+        None => synthesis,
+        Some(Revised::Whole(revised)) => {
+            // V1: the revision is a fresh parse, so re-run the deterministic
+            // steps: hard thresholds override any LLM judgment in the FINAL
+            // artifact too (T-23-08 holds post-revision).
+            let revised = normalise_source_ids(revised, panel);
+            let revised = compute_agreement_levels(revised, panel_size);
+            verify_synthesis_quotes(revised, panel, resolver).await
         }
-    } else {
-        synthesis
+        Some(Revised::Edits(mut reply)) => {
+            // The reply is a fresh parse too: check its quotes against the
+            // stored text before any of it touches the synthesis.
+            reply.edits = normalise_source_ids(reply.edits, panel);
+            reply.edits = verify_synthesis_quotes(reply.edits, panel, resolver).await;
+            let (synthesis, n) = fold_revision(synthesis, reply);
+            tracing::info!(
+                target: "ttd_perf",
+                n_uncovered = missing_experts.len(),
+                n_reworded = n.reworded,
+                n_added = n.added,
+                n_refused = n.refused,
+                "ttd_perf: revision folded into the merged synthesis"
+            );
+            if n.refused > 0 && n.reworded + n.added == 0 {
+                sink.push(format!(
+                    "stage synthesis revision gave nothing usable: {} of its claims refused; \
+                     merged synthesis kept, {} papers stay uncovered",
+                    n.refused,
+                    missing_experts.len(),
+                ));
+            }
+            synthesis
+        }
     };
 
     // Also logged when no revision ran, so every run has both numbers.
@@ -1003,12 +993,143 @@ pub fn check_expert_coverage(
     (missing, coverage)
 }
 
+/// What the revision call gave back.
+enum Revised {
+    /// V1: a complete replacement synthesis.
+    Whole(SynthesisArtifact),
+    /// V2/V3: claims to change or add; `fold_revision` applies them.
+    Edits(RevisionReply),
+}
+
+/// How many claims of a revision reply were used.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FoldCounts {
+    reworded: usize,
+    added: usize,
+    refused: usize,
+}
+
+/// Two claims make the same point when one keeps at least this share of the
+/// other's content words. Across five published sample reviews and one test
+/// run (97 claims), no two claims of one review shared more than 0.43.
+const SAME_CLAIM_THRESHOLD: f64 = 0.5;
+
+/// Fold a revision reply, with its quotes already checked, into the merged
+/// synthesis (#31).
+///
+/// The model changes the words and code carries the evidence, so nothing is
+/// ever removed here: a claim that the reply leaves out stays as it was, and a
+/// changed claim keeps its sources, quotes, node refs and counterarguments.
+///
+/// Each returned claim is used whole or refused whole, because its text may
+/// lean on every paper that it names. It must:
+/// 1. bring a verified quote that the claim does not have yet. New words
+///    without new evidence are the way a claim drifts from its quotes;
+/// 2. have a verified quote from every paper that it adds;
+/// 3. as a change (its id names a merged claim): still make that claim's
+///    point, and be the first change to it. This catches a wrong id;
+/// 4. as a new claim (any other id): not repeat a claim that is there.
+fn fold_revision(
+    mut synthesis: SynthesisArtifact,
+    reply: RevisionReply,
+) -> (SynthesisArtifact, FoldCounts) {
+    let n_merged = synthesis.claims.len();
+    let mut changed: HashSet<usize> = HashSet::new();
+    let mut n = FoldCounts { refused: reply.n_unreadable, ..FoldCounts::default() };
+
+    for (mut new, id) in reply.edits.claims.into_iter().zip(reply.ids) {
+        let named = (0..n_merged).find(|i| id == format!("C{}", i + 1));
+        let old = named.map(|i| &synthesis.claims[i]);
+
+        // Every paper the reply leans on, whether it lists it or only quotes it.
+        for q in &new.quotes {
+            if !new.sources.contains(&q.source) {
+                new.sources.push(q.source.clone());
+            }
+        }
+        let held = old.map_or(&[][..], |c| &c.quotes);
+        let mut fresh: Vec<ClaimQuote> = Vec::new();
+        for q in std::mem::take(&mut new.quotes) {
+            let repeats = |o: &ClaimQuote| o.source == q.source && o.text.contains(&q.text);
+            if q.is_verified() && !held.iter().chain(&fresh).any(repeats) {
+                fresh.push(q);
+            }
+        }
+        new.quotes = fresh;
+        let unsupported = new.sources.iter().find(|s| {
+            !old.is_some_and(|c| c.sources.contains(s)) && !new.quotes.iter().any(|q| q.source == **s)
+        });
+
+        let refusal = if new.quotes.is_empty() {
+            Some("no new verified quote")
+        } else if unsupported.is_some() {
+            Some("a paper it adds has no verified quote")
+        } else {
+            match named {
+                Some(i) if changed.contains(&i) => Some("this claim was already changed"),
+                Some(i) if !keeps_words(&synthesis.claims[i].text, &new.text) => {
+                    Some("its text does not make the point of the claim it names")
+                }
+                None if synthesis.claims.iter().any(|c| {
+                    keeps_words(&c.text, &new.text) || keeps_words(&new.text, &c.text)
+                }) =>
+                {
+                    Some("it repeats another claim")
+                }
+                _ => None,
+            }
+        };
+        if let Some(why) = refusal {
+            tracing::warn!(id = %id, why, text = %new.text, "revision claim refused");
+            n.refused += 1;
+            continue;
+        }
+
+        new.node_refs = new.quotes.iter().filter_map(|q| q.node_id.clone()).collect();
+        let Some(i) = named else {
+            synthesis.claims.push(new);
+            n.added += 1;
+            continue;
+        };
+        changed.insert(i);
+        n.reworded += 1;
+        let claim = &mut synthesis.claims[i];
+        claim.text = new.text;
+        claim.support_level = new.support_level.or(claim.support_level.take());
+        claim.evidence_grade = new.evidence_grade.or(claim.evidence_grade.take());
+        claim.method = new.method.or(claim.method.take());
+        claim.year = new.year.or(claim.year.take());
+        claim.lineage = new.lineage.or(claim.lineage.take());
+        claim.quotes.extend(new.quotes);
+        extend_unique(&mut claim.sources, new.sources);
+        extend_unique(&mut claim.node_refs, new.node_refs);
+        extend_unique(&mut claim.counterarguments, new.counterarguments);
+    }
+
+    (synthesis, n)
+}
+
+/// True when `new` keeps at least `SAME_CLAIM_THRESHOLD` of `old`'s content words.
+fn keeps_words(old: &str, new: &str) -> bool {
+    let (old, new) = (content_tokens(old), content_tokens(new));
+    !old.is_empty()
+        && old.intersection(&new).count() as f64 >= SAME_CLAIM_THRESHOLD * old.len() as f64
+}
+
+fn extend_unique(into: &mut Vec<String>, from: Vec<String>) {
+    for item in from {
+        if !into.contains(&item) {
+            into.push(item);
+        }
+    }
+}
+
 /// Run the optional revision spawn when missing experts are detected.
 ///
-/// Uses `committee/aggregator_revision.mustache` (versioned `v1/committee`).
-/// One governed dispatch. Returns the revised synthesis, or an error when there
-/// is no usable one: the call failed, the reply does not parse, or it lost every
-/// claim or every source. The caller then keeps `synthesis`.
+/// V1 uses `committee/aggregator_revision.mustache` (versioned `v1/committee`).
+/// One governed dispatch. Returns an error when there is no usable revision: the
+/// call failed, the reply does not parse, or (V1) it lost every claim or every
+/// source. The caller then keeps `synthesis`.
 async fn run_revision(
     synthesis: &SynthesisArtifact,
     panel: &[ExpertResponse],
@@ -1016,7 +1137,7 @@ async fn run_revision(
     executor: &Arc<dyn AgentExecutor>,
     profile: PromptProfile,
     graph: Option<&crate::ttd::artifact::ArgumentationGraph>,
-) -> Result<SynthesisArtifact, TtdError> {
+) -> Result<Revised, TtdError> {
     use crate::ttd::prompts::synthesis::{render_aggregator_revision, AggregatorRevisionInput};
     use base::identity::AgentId;
 
@@ -1025,12 +1146,8 @@ async fn run_revision(
     // Stage-3 narrative — the 500-800 target is untouched by Phase 0).
     let prompt = match profile {
         PromptProfile::V2LitReview | PromptProfile::V3LitReviewLong => {
-            // F14 (option B): the revision replaces the synthesis wholesale, so it
-            // must author node-grounded quotes from the same full-graph evidence
-            // the merger used — else it strips them (probe 24).
-            // Depth-probe B: the revision gets the SAME section-widened evidence
-            // as the merger, so coverage re-authoring keeps the mechanism depth
-            // instead of flattening claims back to field-level (probe-24 lesson).
+            // The revision gets the SAME section-widened evidence as the merger,
+            // so that it can quote what it weaves in and keep mechanism depth.
             let panel_prose: Vec<(String, String)> = panel
                 .iter()
                 .map(|r| (r.expert_id.as_str().to_string(), r.prose.clone()))
@@ -1060,7 +1177,6 @@ async fn run_revision(
                 synthesis,
                 panel,
                 missing_expert_ids,
-                "500-800",
                 &node_evidence,
             )
         }
@@ -1124,7 +1240,11 @@ async fn run_revision(
         .await
         .map_err(TtdError::Executor)?;
 
-    let revised = crate::ttd::stages::synthesis::parse_synthesis_xml(
+    if profile != PromptProfile::V1Delphi {
+        return parse_revision_xml(&output, &synthesis.model, &synthesis.prompt_version)
+            .map(Revised::Edits);
+    }
+    let revised = parse_synthesis_xml(
         &output,
         &synthesis.model,
         &synthesis.prompt_version,
@@ -1142,7 +1262,7 @@ async fn run_revision(
     if original_had_sources && revised_lost_sources {
         return Err(TtdError::ParseFailed("the revision lost all claim sources".into()));
     }
-    Ok(revised)
+    Ok(Revised::Whole(revised))
 }
 
 // ── Step 7: Enrich citations + minority reports ────────────────────────────
@@ -1632,19 +1752,7 @@ mod tests {
                 _task: &str,
             ) -> base::AlzinaResult<String> {
                 self.prompts.lock().unwrap().push(instruction.to_string());
-                // Return minimal valid v2 synthesis XML
-                Ok(r#"<synthesis>
-  <claims>
-    <claim id="C1">
-      <text>Permafrost thaw releases methane</text>
-      <support_level>converging</support_level>
-      <sources><source id="arxiv:2105.14103"/></sources>
-    </claim>
-  </claims>
-  <areas_of_agreement><area>Thaw occurs</area></areas_of_agreement>
-  <areas_of_disagreement></areas_of_disagreement>
-  <uncertainties></uncertainties>
-</synthesis>"#.to_string())
+                Ok("<revision></revision>".to_string())
             }
         }
 
@@ -1880,156 +1988,167 @@ time-stamped edges."
 
     // ── Fix A (probe-17 cause 3): re-verify after revision ───────────────────
 
-    /// Under V2LitReview, when the coverage gate triggers a revision and the
-    /// mocked executor returns v2 synthesis XML with a claim quote whose text IS
-    /// a verbatim substring of a panel member's prose, the final artifact's quote
-    /// must carry status Some("verified") — not None.
-    ///
-    /// Before Fix A: verify_synthesis_quotes was NOT called after the revision
-    /// pass, so revised quotes shipped with status None.
-    #[tokio::test]
-    async fn fix_a_revision_quote_status_verified_when_verbatim() {
-        use crate::ttd::term_sheet::PromptProfile;
+    // Under V2 the revision reply is folded into the merged synthesis (#31), so
+    // these tests run on that path: the reply's quotes are checked first.
 
-        // Panel prose contains a known verbatim sentence.
-        let known_sentence =
-            "Permafrost thaw releases methane at measurable flux rates.";
-        let panel_prose = format!("{known_sentence} More context follows.");
+    const PAPER_1: &str = "Abrupt thaw released methane at twice the modelled rate.";
+    const PAPER_2: &str = "Soil carbon stocks were mapped to three metres depth.";
+    const PAPER_3: &str = "Lake sediment cores record sharp methane pulses after abrupt thaw.";
+    const PAPER_4: &str = "Wildfire removes the insulating moss layer above frozen ground.";
+    const C1: &str = "Abrupt permafrost thaw releases methane faster than gradual models predict.";
+    const C1_REWORDED: &str = "Abrupt permafrost thaw releases methane faster than gradual models \
+         predict, and lake sediments record the same pulses.";
 
-        // Panel: two experts — s1 (cited) and s2 (missing, triggers revision).
-        let mut panel = make_panel(&["arxiv:s1.001", "arxiv:s2.002"]);
-        panel[0].prose = panel_prose.clone();
-        panel[1].prose = "Other paper prose content.".to_string();
+    /// Two merged claims with evidence, and a panel with two uncovered papers.
+    /// The verified quotes are checked by post-process itself.
+    async fn revise(reply: &str) -> (SynthesisArtifact, Vec<String>) {
+        let mut panel = make_panel(&["arxiv:1", "arxiv:2", "arxiv:3", "arxiv:4"]);
+        for (paper, prose) in panel.iter_mut().zip([PAPER_1, PAPER_2, PAPER_3, PAPER_4]) {
+            paper.prose = format!("{prose} More text follows.");
+        }
+        let mut merged = parse_synthesis_xml(
+            &format!(
+                r#"<synthesis><claims>
+                <claim id="C1"><text>{C1}</text><support_level>single-source</support_level>
+                  <evidence_grade>strong</evidence_grade><method>field survey</method><year>2020</year>
+                  <lineage>first shown in 2020</lineage>
+                  <sources><source id="arxiv:1"/></sources><node_refs><ref>arxiv:1_C1</ref></node_refs>
+                  <quotes><quote source="arxiv:1" node="arxiv:1_C1">{PAPER_1}</quote></quotes>
+                  <counterarguments><counterargument>one group disagrees</counterargument></counterarguments></claim>
+                <claim id="C2"><text>Deep soil carbon stocks are now mapped across the Arctic.</text>
+                  <sources><source id="arxiv:2"/></sources>
+                  <quotes><quote source="arxiv:2">{PAPER_2}</quote></quotes></claim>
+                </claims>
+                <areas_of_disagreement><area>C1 is disputed</area></areas_of_disagreement>
+                <gaps><gap type="empirical">no winter data</gap></gaps></synthesis>"#
+            ),
+            "m", "v2/lit-review", PromptProfile::V2LitReview,
+        )
+        .unwrap();
+        merged.generated_at = Default::default(); // so that two results compare equal
 
-        // Synthesis only cites s1 — s2 is missing, triggering revision.
-        let synthesis = make_synthesis(&[(
-            "Permafrost thaw releases methane.",
-            "converging",
-            vec!["arxiv:s1.001"],
-        )]);
-
-        // Revision XML: v2 with a quote that is a verbatim substring of s1's prose.
-        let revision_xml = format!(
-            r#"<synthesis>
-  <claims>
-    <claim id="C1">
-      <text>Permafrost thaw releases methane.</text>
-      <support_level>converging</support_level>
-      <sources><source id="arxiv:s1.001"/><source id="arxiv:s2.002"/></sources>
-      <quotes>
-        <quote source="arxiv:s1.001">{}</quote>
-      </quotes>
-    </claim>
-  </claims>
-  <areas_of_agreement><area>Thaw occurs</area></areas_of_agreement>
-  <areas_of_disagreement></areas_of_disagreement>
-  <uncertainties></uncertainties>
-</synthesis>"#,
-            known_sentence
-        );
-
-        let executor: Arc<dyn crate::executor::AgentExecutor> =
-            Arc::new(RecordingExecutor {
-                invocations: Arc::new(std::sync::Mutex::new(vec![])),
-                response: revision_xml,
-            });
-
-        let result = post_process_synthesis(
-            synthesis,
-            &panel,
-            &executor,
-            PromptProfile::V2LitReview,
-            None,
+        let executor: Arc<dyn crate::executor::AgentExecutor> = Arc::new(RecordingExecutor {
+            invocations: Arc::default(),
+            response: reply.to_string(),
+        });
+        let sink = DegradationSink::new();
+        let result = post_process_synthesis_with_graph(
+            merged, &panel, &executor, PromptProfile::V2LitReview, None, None, &sink,
         )
         .await
-        .expect("post_process must succeed");
-
-        assert_eq!(result.claims.len(), 1);
-        let quotes = &result.claims[0].quotes;
-        assert!(
-            !quotes.is_empty(),
-            "revised claim must carry quotes after post-process"
-        );
-        // Fix A: the verbatim quote must be stamped "verified", not left as None.
-        assert_eq!(
-            quotes[0].status.as_deref(),
-            Some("verified"),
-            "verbatim quote in revised output must carry status 'verified' — \
-             Fix A: re-verify after revision"
-        );
+        .unwrap();
+        (result, sink.drain())
     }
 
-    /// Same setup with an absent quote — final status must be Some("absent"),
-    /// text untouched, snapped false.
+    fn quote(source: &str, text: &str) -> String {
+        format!(r#"<quote source="{source}" node="{source}_C1">{text}</quote>"#)
+    }
+
+    fn edit(id: &str, text: &str, rest: &str) -> String {
+        format!(r#"<claim id="{id}"><text>{text}</text>{rest}</claim>"#)
+    }
+
     #[tokio::test]
-    async fn fix_a_revision_quote_status_absent_when_unrelated() {
-        use crate::ttd::term_sheet::PromptProfile;
+    async fn a_reworded_claim_keeps_all_its_evidence() {
+        let (before, _) = revise("<revision></revision>").await;
+        let rest = format!("<support_level>converging</support_level>{}", quote("arxiv:3", PAPER_3));
+        let (after, reasons) =
+            revise(&format!("<revision>{}</revision>", edit("C1", C1_REWORDED, &rest))).await;
 
-        let mut panel = make_panel(&["arxiv:s1.001", "arxiv:s2.002"]);
-        panel[0].prose = "Known source prose about permafrost thaw.".to_string();
-        panel[1].prose = "Second paper about unrelated topics.".to_string();
+        let c1 = &after.claims[0];
+        assert_eq!(c1.text, C1_REWORDED);
+        assert_eq!(c1.support_level.as_deref(), Some("converging"));
+        assert_eq!(c1.sources, ["arxiv:1", "arxiv:3"]);
+        assert_eq!(c1.node_refs, ["arxiv:1_C1", "arxiv:3_C1"]);
+        assert_eq!(c1.quotes.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(), [PAPER_1, PAPER_3]);
+        assert!(c1.quotes.iter().all(ClaimQuote::is_verified));
+        // The reply says nothing about these, so they stay.
+        assert_eq!(c1.lineage.as_deref(), Some("first shown in 2020"));
+        assert_eq!(c1.method.as_deref(), Some("field survey"));
+        assert_eq!(c1.year.as_deref(), Some("2020"));
+        assert_eq!(c1.evidence_grade.as_deref(), Some("strong"));
+        assert_eq!(c1.counterarguments, ["one group disagrees"]);
+        // Everything that the reply left out is untouched.
+        assert_eq!(after.claims[1..], before.claims[1..]);
+        assert_eq!(after.areas_of_disagreement, before.areas_of_disagreement);
+        assert_eq!(after.gaps, before.gaps);
+        assert!(reasons.is_empty(), "{reasons:?}");
+    }
 
-        let synthesis = make_synthesis(&[(
-            "Permafrost thaw releases methane.",
-            "converging",
-            vec!["arxiv:s1.001"],
-        )]);
+    #[tokio::test]
+    async fn a_new_claim_takes_its_sources_from_its_quotes() {
+        let text = "Wildfire strips insulating moss and so exposes frozen ground.";
+        // A model may also number a new claim itself: C9 is not in the list.
+        for id in ["new", "C9", ""] {
+            let new = edit(id, text, &quote("arxiv:4", PAPER_4));
+            let (after, reasons) = revise(&format!("<revision>{new}</revision>")).await;
+            assert_eq!(after.claims.len(), 3, "id {id:?}");
+            assert_eq!(after.claims[0].text, C1);
+            assert_eq!(after.claims[2].text, text);
+            assert_eq!(after.claims[2].sources, ["arxiv:4"]);
+            assert!(after.claims[2].quotes[0].is_verified());
+            assert!(reasons.is_empty(), "{reasons:?}");
+        }
+    }
 
-        let unrelated_quote = "Completely unrelated sentence about something else entirely.";
-        let revision_xml = format!(
-            r#"<synthesis>
-  <claims>
-    <claim id="C1">
-      <text>Permafrost thaw releases methane.</text>
-      <support_level>converging</support_level>
-      <sources><source id="arxiv:s1.001"/><source id="arxiv:s2.002"/></sources>
-      <quotes>
-        <quote source="arxiv:s1.001">{}</quote>
-      </quotes>
-    </claim>
-  </claims>
-  <areas_of_agreement></areas_of_agreement>
-  <areas_of_disagreement></areas_of_disagreement>
-  <uncertainties></uncertainties>
-</synthesis>"#,
-            unrelated_quote
-        );
+    /// None of these replies may change anything, and all but the last three
+    /// must be reported.
+    #[tokio::test]
+    async fn an_unusable_reply_changes_nothing() {
+        let (before, _) = revise("<revision></revision>").await;
+        let q3 = quote("arxiv:3", PAPER_3);
+        let block = |claims: &str| format!("<revision>{claims}</revision>");
+        let c2_text = before.claims[1].text.clone();
+        let cases = [
+            ("blank reply", String::new(), true),
+            // A good edit, but the ids of a whole synthesis are not to be trusted.
+            ("old full format", format!("<synthesis><claims>{}</claims></synthesis>", edit("C1", C1_REWORDED, &q3)), true),
+            ("cut off", format!("<revision>{}", edit("C1", C1_REWORDED, &q3)), true),
+            ("no text", block(&edit("C1", "", &q3)), true),
+            ("new words without evidence", block(&edit("C1", C1_REWORDED, "")), true),
+            ("evidence it already has", block(&edit("C1", C1_REWORDED, &quote("arxiv:1", "methane at twice"))), true),
+            ("made-up quote", block(&edit("C1", C1_REWORDED, &quote("arxiv:3", "Nobody wrote this."))), true),
+            (
+                "one of two added papers has no quote",
+                block(&edit("C1", C1_REWORDED, &format!(r#"<sources><source id="arxiv:4"/></sources>{q3}"#))),
+                true,
+            ),
+            (
+                "one of two added papers has a made-up quote",
+                block(&edit("C1", C1_REWORDED, &format!("{q3}{}", quote("arxiv:4", "Nobody wrote this.")))),
+                true,
+            ),
+            ("text of another claim", block(&edit("C1", &c2_text, &q3)), true),
+            ("new claim repeats C1", block(&edit("new", C1_REWORDED, &q3)), true),
+            ("unknown id repeats C1", block(&edit("C7", C1_REWORDED, &q3)), true),
+            ("new claim without evidence", block(&edit("new", "Wildfire exposes frozen ground.", "")), true),
+            ("new claim from a paper nobody has", block(&edit("new", "Wildfire exposes frozen ground.", &quote("arxiv:99", PAPER_4))), true),
+            ("nothing to change", block(""), false),
+            ("nothing to change, short form", "<revision/>".into(), false),
+            ("nothing to change, with a comment", format!("I found none. {}", block("")), false),
+        ];
+        for (name, reply, reported) in cases {
+            let (after, reasons) = revise(&reply).await;
+            assert_eq!(after, before, "{name}");
+            assert_eq!(reasons.len(), usize::from(reported), "{name}: {reasons:?}");
+        }
+    }
 
-        let executor: Arc<dyn crate::executor::AgentExecutor> =
-            Arc::new(RecordingExecutor {
-                invocations: Arc::new(std::sync::Mutex::new(vec![])),
-                response: revision_xml,
-            });
+    /// A second change to one claim would drop the words of the first and keep
+    /// its quote. Bad edits do not stop the good ones beside them.
+    #[tokio::test]
+    async fn a_claim_changes_once_and_good_edits_survive_bad_ones() {
+        let first = edit("C1", C1_REWORDED, &quote("arxiv:3", PAPER_3));
+        let second = edit("C1", &format!("{C1} Wildfire adds to it."), &quote("arxiv:4", PAPER_4));
+        let (after, reasons) = revise(&format!("<revision>{first}{second}</revision>")).await;
+        assert_eq!(after.claims[0].text, C1_REWORDED);
+        assert_eq!(after.claims[0].sources, ["arxiv:1", "arxiv:3"]);
+        assert_eq!(after.claims.len(), 2);
+        assert!(reasons.is_empty(), "something was used: {reasons:?}");
 
-        let result = post_process_synthesis(
-            synthesis,
-            &panel,
-            &executor,
-            PromptProfile::V2LitReview,
-            None,
-        )
-        .await
-        .expect("post_process must succeed");
-
-        let quotes = &result.claims[0].quotes;
-        assert!(
-            !quotes.is_empty(),
-            "revised claim must carry quotes after post-process"
-        );
-        // Fix A: unrelated quote must be stamped "absent", text unchanged, not snapped.
-        assert_eq!(
-            quotes[0].status.as_deref(),
-            Some("absent"),
-            "unrelated quote in revised output must carry status 'absent' — Fix A"
-        );
-        assert!(
-            !quotes[0].snapped,
-            "unrelated quote must not be snapped"
-        );
-        assert!(
-            quotes[0].text.contains("Completely unrelated"),
-            "absent quote text must be unchanged"
-        );
+        let bad = edit("C1", C1_REWORDED, "");
+        let (after, _) = revise(&format!("<revision>{bad}{second}</revision>")).await;
+        assert_eq!(after.claims[0].sources, ["arxiv:1", "arxiv:4"], "a refused edit does not use up the id");
     }
 
     // ── Fix B (probe-17 cause 1): candidate source strip ─────────────────────

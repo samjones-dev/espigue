@@ -1233,15 +1233,70 @@ pub(crate) fn parse_synthesis_xml(
     prompt_version: &str,
     profile: PromptProfile,
 ) -> Result<SynthesisArtifact, TtdError> {
-    use quick_xml::events::Event;
-    use quick_xml::Reader;
-
     // Extract the <synthesis> block from noisy LLM output.
     let xml_block = extract_xml_block(output, "synthesis").ok_or_else(|| {
         TtdError::ParseFailed("no <synthesis> block in LLM output".into())
     })?;
+    let (artifact, _ids) = parse_synthesis_block(&xml_block, model, prompt_version, profile);
 
-    let mut reader = Reader::from_str(&xml_block);
+    // Provenance drift guard: claims without ANY sources mean the model's
+    // XML shape diverged from what this parser captures (or the model omitted
+    // sources). Downstream this silently degrades agreement levels and kills
+    // traceability — make it loud.
+    if !artifact.claims.is_empty()
+        && artifact.claims.iter().all(|c| c.sources.is_empty())
+    {
+        tracing::warn!(
+            n_claims = artifact.claims.len(),
+            "parse_synthesis_xml: ALL claims parsed with empty sources — \
+             provenance lost (model output shape drift or sources omitted)"
+        );
+    }
+
+    Ok(artifact)
+}
+
+/// A revision reply: claims to change or add, not a whole synthesis (#31).
+pub(crate) struct RevisionReply {
+    /// Holds the returned claims only.
+    pub edits: SynthesisArtifact,
+    /// The `id` of each claim in `edits`, in the same order; empty when absent.
+    pub ids: Vec<String>,
+    /// Claims in the reply that did not parse or had no text.
+    pub n_unreadable: usize,
+}
+
+/// Parse the `<revision>` block that `V2_REVISION_SCHEMA` asks for.
+///
+/// A reply in any other shape is an error. A whole `<synthesis>` in particular
+/// may number its claims afresh, so its ids cannot be trusted as claim names.
+/// An empty block is valid: the model found nothing to change.
+pub(crate) fn parse_revision_xml(
+    output: &str,
+    model: &str,
+    prompt_version: &str,
+) -> Result<RevisionReply, TtdError> {
+    let xml_block = extract_xml_block(output, "revision")
+        .or_else(|| output.contains("<revision/>").then(String::new))
+        .ok_or_else(|| TtdError::ParseFailed("no <revision> block in LLM output".into()))?;
+    let (edits, ids) =
+        parse_synthesis_block(&xml_block, model, prompt_version, PromptProfile::V2LitReview);
+    let n_unreadable = xml_block.matches("</claim>").count().saturating_sub(ids.len());
+    Ok(RevisionReply { edits, ids, n_unreadable })
+}
+
+/// Parse the claims and sections inside one XML block. Also returns the `id`
+/// attribute of each claim, in claim order.
+fn parse_synthesis_block(
+    xml_block: &str,
+    model: &str,
+    prompt_version: &str,
+    profile: PromptProfile,
+) -> (SynthesisArtifact, Vec<String>) {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+
+    let mut reader = Reader::from_str(xml_block);
     reader.trim_text(true);
 
     let mut artifact = SynthesisArtifact {
@@ -1268,6 +1323,8 @@ pub(crate) fn parse_synthesis_xml(
     let mut current_text = String::new();
     let mut in_narrative = false;
     let mut in_claim = false;
+    let mut claim_id = String::new();
+    let mut claim_ids: Vec<String> = vec![];
     // V1: pre-initialised to "divided" (existing mechanism preserved).
     // V2: None initially; set only on explicit child/attribute.
     let mut claim_agreement: Option<String> = None;
@@ -1328,6 +1385,7 @@ pub(crate) fn parse_synthesis_xml(
                         claim_method = None;
                         claim_year = None;
                         claim_lineage = None;
+                        claim_id.clear();
                         // The aggregator_revision format carries agreement as a
                         // `<claim agreement="...">` ATTRIBUTE (not the
                         // `<agreement_level>` child the diffusion format uses).
@@ -1338,6 +1396,8 @@ pub(crate) fn parse_synthesis_xml(
                                 if let Ok(v) = std::str::from_utf8(&attr.value) {
                                     claim_agreement = Some(v.trim().to_string());
                                 }
+                            } else if attr.key.as_ref() == b"id" {
+                                claim_id = String::from_utf8_lossy(&attr.value).trim().to_string();
                             }
                         }
                     }
@@ -1557,6 +1617,7 @@ pub(crate) fn parse_synthesis_xml(
                             } else {
                                 None
                             };
+                            claim_ids.push(std::mem::take(&mut claim_id));
                             artifact.claims.push(Claim {
                                 text: claim_text.trim().to_string(),
                                 agreement_level,
@@ -1675,21 +1736,7 @@ pub(crate) fn parse_synthesis_xml(
         buf.clear();
     }
 
-    // Provenance drift guard: claims without ANY sources mean the model's
-    // XML shape diverged from what this parser captures (or the model omitted
-    // sources). Downstream this silently degrades agreement levels and kills
-    // traceability — make it loud.
-    if !artifact.claims.is_empty()
-        && artifact.claims.iter().all(|c| c.sources.is_empty())
-    {
-        tracing::warn!(
-            n_claims = artifact.claims.len(),
-            "parse_synthesis_xml: ALL claims parsed with empty sources — \
-             provenance lost (model output shape drift or sources omitted)"
-        );
-    }
-
-    Ok(artifact)
+    (artifact, claim_ids)
 }
 
 /// Extract the first occurrence of `<tag>...</tag>` from noisy LLM output.
