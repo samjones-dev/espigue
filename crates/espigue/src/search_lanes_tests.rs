@@ -516,7 +516,7 @@ async fn one_kept_paper_does_not_make_a_panel_of_one() {
         topicality_gate(&executor, "bees?", hits, "m", r.ctx.lit_pool.as_ref()).await.unwrap();
     // The paper the gate chose, plus the two best-ranked of the rest.
     assert_eq!(ids(&kept), ["arxiv:1001.00000", "arxiv:1001.00001", "arxiv:1001.00007"]);
-    let notice = notice.unwrap();
+    let Some(GateNotice::Screened(notice)) = notice else { panic!("{notice:?}") };
     assert!(notice.contains("only 1 of 10 sources on topic"), "{notice}");
 }
 
@@ -859,4 +859,21 @@ async fn one_outage_is_told_once() {
     assert!(losses[0].contains("2 of 2 arXiv look-ups got no answer"), "{losses:?}");
     assert!(review.review_markdown.contains(&losses[0]), "{}", review.review_markdown);
     assert!(!review.review_markdown.contains("account of"), "{}", review.review_markdown);
+}
+
+/// Three papers and one of them on topic: the gate brings the other two back, to
+/// make a panel. It worked, so the review has a note and no loss.
+#[tokio::test]
+async fn a_gate_that_brings_every_paper_back_has_not_failed() {
+    let mut r = rig(0).await;
+    r.ctx.executor = Arc::new(WholeRun { gate: "0" });
+    for i in 1..4 {
+        store_paper(&r.ctx, &format!("2401.0000{i}"), &format!("Waggle dance {i}"), "Bees dance.").await;
+    }
+    let opts = ReviewOptions { scope: Scope::CorpusOnly, ..ReviewOptions::default() };
+    let review = run_review("How do bees dance?", &opts, &r.ctx).await.unwrap();
+
+    assert_eq!(told(&review, "check for off-topic papers"), (vec![], vec![]), "{}", review.notice);
+    let (losses, notes) = told(&review, "only 1 of 3 sources on topic");
+    assert_eq!((losses.len(), notes.len()), (0, 1), "{}", review.notice);
 }

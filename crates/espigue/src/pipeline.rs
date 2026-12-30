@@ -433,12 +433,22 @@ fn parse_keep_indices(raw: &str, n: usize) -> std::collections::BTreeSet<usize> 
         .collect()
 }
 
+/// What the topicality gate has to say about its work.
+#[derive(Debug, PartialEq)]
+enum GateNotice {
+    /// It gave no usable verdict, so off-topic papers may have come through.
+    Failed(String),
+    /// It judged the papers. Says what it did with the off-topic ones.
+    Screened(String),
+}
+
 /// LLM topicality gate over the fused candidates (binary drop).
 ///
 /// Loud-degrade: a spawn failure, an unparseable reply, or a verdict that would
-/// empty the panel keeps EVERY candidate and returns a notice. A verdict that
-/// names fewer than [`MIN_PANEL`] papers is topped up with the best-ranked of
-/// the rest, and the notice says so. Returns `(survivors, Option<notice>)`.
+/// empty the panel keeps EVERY candidate and returns [`GateNotice::Failed`]. A
+/// verdict that names fewer than [`MIN_PANEL`] papers is topped up with the
+/// best-ranked of the rest, and the notice says so. The gate then worked, even
+/// when that brings every paper back. Returns `(survivors, Option<notice>)`.
 ///
 /// A refused account is the only error (#11). No later call can succeed, so the
 /// run must end before it records a panel that this gate never screened.
@@ -448,7 +458,7 @@ async fn topicality_gate(
     hits: Vec<FusedHit>,
     model: &str,
     pool: &sqlx::SqlitePool,
-) -> base::AlzinaResult<(Vec<FusedHit>, Option<String>)> {
+) -> base::AlzinaResult<(Vec<FusedHit>, Option<GateNotice>)> {
     use base::identity::AgentId;
 
     if hits.len() < 2 {
@@ -502,7 +512,9 @@ async fn topicality_gate(
             tracing::warn!(error = %e, "topicality gate spawn failed — keeping all candidates");
             return Ok((
                 hits,
-                Some(format!("topicality gate unavailable: {e} — all sources kept")),
+                Some(GateNotice::Failed(format!(
+                    "topicality gate unavailable: {e} — all sources kept"
+                ))),
             ));
         }
     };
@@ -518,10 +530,10 @@ async fn topicality_gate(
         );
         return Ok((
             hits,
-            Some(format!(
+            Some(GateNotice::Failed(format!(
                 "topicality gate flagged all {n} candidates off-topic or did not parse \
                  — kept all (retrieval may be off-target)"
-            )),
+            ))),
         ));
     }
     if keep.len() == n {
@@ -566,7 +578,7 @@ async fn topicality_gate(
     } else {
         format!("topicality gate dropped {dropped} off-topic source(s)")
     };
-    Ok((kept_hits, Some(notice)))
+    Ok((kept_hits, Some(GateNotice::Screened(notice))))
 }
 
 // ── Stage-2 panel refresher ────────────────────────────────────────────────
@@ -1958,8 +1970,7 @@ pub async fn run_review(
         await_promotions(promotion_handles, &run_id).await;
 
         // Lever A: topicality gate (LLM, binary drop).
-        let n_found = fused_hits.len();
-        let (fused_hits, topicality_notice) = if topicality_enabled() {
+        let (fused_hits, gate_notice) = if topicality_enabled() {
             match topicality_gate(&executor, &trimmed, fused_hits, model, ctx.lit_pool.as_ref())
                 .await {
                 Ok(screened) => screened,
@@ -1969,16 +1980,20 @@ pub async fn run_review(
             (fused_hits, None)
         };
 
-        // The gate speaks when it drops papers. When it speaks and dropped none, it
-        // failed, and off-topic papers may have come through: that is a loss.
-        if fused_hits.len() == n_found {
-            gate_failure = topicality_notice.map(|raw| {
-                lost("the check for off-topic papers did not work", &raw, "with all sources kept")
-            });
-            (fused_hits, fusion_notice, None, None)
-        } else {
-            (fused_hits, fusion_notice, topicality_notice, None)
-        }
+        // A gate that failed is a loss. What a working one did is a note.
+        let topicality_notice = match gate_notice {
+            Some(GateNotice::Failed(raw)) => {
+                gate_failure = Some(lost(
+                    "the check for off-topic papers did not work",
+                    &raw,
+                    "with all sources kept",
+                ));
+                None
+            }
+            Some(GateNotice::Screened(notice)) => Some(notice),
+            None => None,
+        };
+        (fused_hits, fusion_notice, topicality_notice, None)
     };
 
     let build_panel_start = std::time::Instant::now();
