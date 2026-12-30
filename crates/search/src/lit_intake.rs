@@ -35,7 +35,7 @@ use sqlx::sqlite::SqlitePool;
 use crate::arxiv::{ArxivClient, ArxivResult};
 use crate::lit_chunking::{LitChunk, LitChunkConfig, chunk_ar5iv_html, chunk_plain_text};
 use crate::lit_schema::{
-    set_fulltext_status, set_open_access_pdf_url, update_paper_credibility, upsert_paper,
+    has_fulltext, set_fulltext_status, set_open_access_pdf_url, update_paper_credibility, upsert_paper,
 };
 use crate::pdf_fetch::{PdfFetchConfig, fetch_pdf_bytes, pdftotext_extract};
 use crate::s2_enrichment::{S2Client, S2Config, S2PaperFull, S2Result};
@@ -568,15 +568,7 @@ pub async fn promote_arxiv_fulltext(
     let paper_id = format!("arxiv:{}", meta.arxiv_id);
 
     // Skip if already indexed.
-    let status_row: Option<(String,)> =
-        sqlx::query_as("SELECT fulltext_status FROM papers WHERE paper_id = ? LIMIT 1")
-            .bind(&paper_id)
-            .fetch_optional(lit_pool)
-            .await
-            .ok()
-            .flatten();
-
-    if status_row.as_ref().map(|(s,)| s.as_str()) == Some("indexed") {
+    if has_fulltext(lit_pool, &paper_id).await.unwrap_or(false) {
         return Ok(());
     }
 
@@ -676,15 +668,7 @@ pub async fn promote_pdf_fulltext(
     chunk_cfg: &LitChunkConfig,
 ) -> base::error::AlzinaResult<()> {
     // 1. Skip if already indexed.
-    let status_row: Option<(String,)> =
-        sqlx::query_as("SELECT fulltext_status FROM papers WHERE paper_id = ? LIMIT 1")
-            .bind(paper_id)
-            .fetch_optional(lit_pool)
-            .await
-            .ok()
-            .flatten();
-
-    if status_row.as_ref().map(|(s,)| s.as_str()) == Some("indexed") {
+    if has_fulltext(lit_pool, paper_id).await.unwrap_or(false) {
         return Ok(());
     }
 
@@ -1688,6 +1672,34 @@ mod promote_pdf {
         }
     }
 
+    /// Earlier versions marked these papers "indexed". The coverage count and
+    /// the skip before a fetch must go by the text itself.
+    #[tokio::test]
+    async fn full_text_means_text_beyond_the_abstract() {
+        let error = "Conversion to HTML had a Fatal error and exited abruptly.";
+        for (body, want) in [
+            (&["Body one."][..], true),
+            (&[error][..], false),
+            (&["{internallinenumbers*}", error][..], false),
+            (&[][..], false),
+        ] {
+            let (pool, store) = make_pool_and_store().await;
+            store_old_layout(&pool, &store, body).await;
+            let has = || crate::lit_schema::has_fulltext(&pool, "arxiv:2501.00077");
+            assert_eq!(has().await.unwrap(), want, "{body:?}");
+            crate::lit_schema::set_fulltext_status(&pool, "arxiv:2501.00077", "failed")
+                .await
+                .unwrap();
+            assert!(!has().await.unwrap(), "a failed fetch may leave part of the text");
+        }
+
+        // Only the abstract stored, in the current layout.
+        let (pool, store) = make_pool_and_store().await;
+        store_old_layout(&pool, &store, &["The abstract says so."]).await;
+        sqlx::query("UPDATE lit_chunks SET section = 'Abstract'").execute(&pool).await.unwrap();
+        assert!(!crate::lit_schema::has_fulltext(&pool, "arxiv:2501.00077").await.unwrap());
+    }
+
     /// Semantic Scholar may find the paper but withhold its abstract.
     #[tokio::test]
     async fn saving_with_no_abstract_keeps_the_stored_one() {
@@ -1799,6 +1811,15 @@ mod promote_pdf {
         insert_s2_abstract_paper(&pool, paper_id).await;
 
         // Pre-set status to 'indexed'.
+        let body = crate::lit_chunking::LitChunk {
+            section: "PDF page 1".into(),
+            section_id: String::new(),
+            content: "Body.".into(),
+            chunk_index: 1,
+        };
+        super::persist_chunks_for_paper(&pool, &store, &StubEmbedder, paper_id, "s2", "T", None, &[body])
+            .await
+            .unwrap();
         crate::lit_schema::set_fulltext_status(&pool, paper_id, "indexed")
             .await
             .unwrap();

@@ -596,6 +596,26 @@ pub async fn set_open_access_pdf_url(
     Ok(())
 }
 
+/// Return `true` iff the store holds a paper's text beyond its abstract.
+///
+/// `fulltext_status` alone is not enough: earlier versions also set `indexed`
+/// on papers that gained no text, or only an ar5iv error page.
+pub async fn has_fulltext(pool: &SqlitePool, paper_id: &str) -> AlzinaResult<bool> {
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT 1 FROM papers p WHERE paper_id = ?1 AND fulltext_status = 'indexed' \
+           AND EXISTS (SELECT 1 FROM lit_chunks c WHERE c.paper_id = ?1 \
+                       AND NOT (c.chunk_index = 0 AND coalesce(c.section, '') = 'Abstract')) \
+           AND NOT EXISTS (SELECT 1 FROM lit_chunks c WHERE c.paper_id = ?1 \
+                           AND c.content LIKE ?2)",
+    )
+    .bind(paper_id)
+    .bind(format!("{}%", crate::lit_intake::AR5IV_FATAL_ERROR))
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| search_err(format!("has_fulltext: {e}"), format!("full text check: {e}")))?;
+    Ok(row.is_some())
+}
+
 /// Return `true` iff `paper_id` is stored and needs no re-save (skip-if-ingested predicate).
 ///
 /// A paper whose abstract was replaced by its full text, as earlier versions

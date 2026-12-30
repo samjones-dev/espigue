@@ -849,15 +849,7 @@ fn spawn_fulltext_promotion(
                     return;
                 }
 
-                let already_indexed = matches!(
-                    sqlx::query_as::<_, (String,)>(
-                        "SELECT fulltext_status FROM papers WHERE paper_id = ? LIMIT 1",
-                    )
-                    .bind(&s2_paper_id)
-                    .fetch_optional(pool_clone_pdf.as_ref())
-                    .await,
-                    Ok(Some((ref s,))) if s == "indexed"
-                );
+                let already_indexed = search::has_fulltext(pool_clone_pdf.as_ref(), &s2_paper_id).await.unwrap_or(false);
                 if already_indexed {
                     gateway_clone_pdf.end_flight(&flight_key);
                     return;
@@ -960,15 +952,7 @@ fn spawn_fulltext_promotion(
                 return;
             }
 
-            let already_indexed = matches!(
-                sqlx::query_as::<_, (String,)>(
-                    "SELECT fulltext_status FROM papers WHERE paper_id = ? LIMIT 1",
-                )
-                .bind(&paper_id)
-                .fetch_optional(pool_clone.as_ref())
-                .await,
-                Ok(Some((ref s,))) if s == "indexed"
-            );
+            let already_indexed = search::has_fulltext(pool_clone.as_ref(), &paper_id).await.unwrap_or(false);
             if already_indexed {
                 gateway_clone.end_flight(&flight_key);
                 return;
@@ -1817,24 +1801,19 @@ async fn run_engine_and_finish(
     // Full-text coverage accounting (loud, F6).
     let mut n_fulltext = 0usize;
     for expert in &panel {
-        let status: Option<(String,)> = match sqlx::query_as(
-            "SELECT fulltext_status FROM papers WHERE paper_id = ? LIMIT 1",
-        )
-        .bind(expert.expert_id.as_str())
-        .fetch_optional(ctx.lit_pool.as_ref())
-        .await
+        let has_fulltext = match search::has_fulltext(ctx.lit_pool.as_ref(), expert.expert_id.as_str()).await
         {
-            Ok(row) => row,
+            Ok(v) => v,
             Err(e) => {
                 tracing::warn!(
                     paper_id = %expert.expert_id,
                     error = %e,
-                    "synthesize: fulltext_status probe failed (DB fault, NOT abstract-only); counting as not-indexed"
+                    "synthesize: full-text probe failed (DB fault, NOT abstract-only); counting as not-indexed"
                 );
-                None
+                false
             }
         };
-        if status.map(|(s,)| s == "indexed").unwrap_or(false) {
+        if has_fulltext {
             n_fulltext += 1;
         }
     }
