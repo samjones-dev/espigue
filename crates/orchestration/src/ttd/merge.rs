@@ -150,10 +150,11 @@ pub(crate) fn parse_merge_reply(output: &str) -> Option<(MergeReply, bool)> {
 ///
 /// Refused, and logged: a group with an id that does not exist or that another
 /// group has, whose members then stand alone; a drop without a reason; a relation
-/// or conflict without two claims that are kept.
+/// or conflict without two claims that are kept. A group of more than two claims
+/// is not joined either: its claims are treated as related.
 pub(crate) fn fold_merge(
     drafts: &[SynthesisArtifact],
-    reply: MergeReply,
+    mut reply: MergeReply,
     mut merged: SynthesisArtifact,
 ) -> (SynthesisArtifact, MergeCounts) {
     let draft_claims: Vec<(String, &Claim)> = drafts
@@ -182,6 +183,15 @@ pub(crate) fn fold_merge(
             n.refused += 1;
             continue;
         };
+
+        // A reply written in haste joins whole topics. Of 32 groups of three or
+        // more that readers judged, none stated one finding.
+        if members.len() > 2 {
+            tracing::warn!(from = ?group.from, "merge group of more than two claims: put side by side, not joined");
+            n.refused += 1;
+            reply.related.push(group.from);
+            continue;
+        }
 
         let mut claim = draft_claims[members[0]].1.clone();
         for other in members[1..].iter().map(|i| draft_claims[*i].1) {
@@ -359,6 +369,14 @@ mod tests {
         assert_eq!((group.support_level.as_deref(), group.year.as_deref()), (Some("converging"), Some("p3")));
         assert_eq!((n.grouped, n.kept_alone, n.refused), (2, 3, 0));
 
+        // Also when the reply names a later member first.
+        let (claims, _) = merge(r#"<claim from="D2.2 D1.1"/>"#);
+        assert_eq!(texts(&claims), ["Lakes never drain.", "Lakes drain fast.", "Lakes empty quickly.", "Birds sing."]);
+
+        // A wrapper with a longer name is no claim.
+        let (_, n) = merge(r#"<claims><claim from="D1.2 D2.1"/></claims>"#);
+        assert_eq!((n.grouped, n.refused), (2, 0));
+
         // Without a level in the reply, "single-source" is false for two papers.
         let (claims, _) = merge(r#"<claim from="D1.2 D2.1"/>"#);
         assert_eq!((claims[1].text.as_str(), claims[1].support_level.as_deref()), ("Lakes drain fast.", None));
@@ -369,6 +387,17 @@ mod tests {
     fn a_group_takes_no_new_text() {
         let (claims, n) = merge(r#"<claim from="D1.2 D2.1"><text>All lakes drain fast.</text></claim>"#);
         assert_eq!((claims[1].text.as_str(), n.refused), ("Lakes drain fast.", 0));
+    }
+
+    /// Three claims are never joined. They stay whole, side by side.
+    #[test]
+    fn a_group_of_three_is_only_related() {
+        let (claims, n) = merge(r#"<claim from="D2.3 D1.1 D2.1"/>"#);
+        assert_eq!(texts(&claims), ["Moss dries.", "Lakes empty quickly.", "Birds sing.", "Lakes drain fast.", "Lakes never drain."]);
+        assert!(claims.iter().all(|c| c.sources.len() == 1 && c.quotes.len() == 1));
+        assert_eq!((n.grouped, n.related, n.refused, n.kept_alone), (0, 3, 1, 5));
+        // An id that is given twice does not make a pair larger.
+        assert_eq!(merge(r#"<claim from="D1.2 D2.1 D1.2"/>"#).1.grouped, 2);
     }
 
     /// Related claims keep their own text and quotes, and only move together.
