@@ -55,7 +55,8 @@ pub use checkpoint_store::{
 pub mod lit_schema;
 pub use lit_schema::{
     migrate as lit_migrate, paper_is_ingested, s2_cache_get, s2_cache_put, s2_cache_put_if_absent,
-    set_fulltext_status, set_open_access_pdf_url, update_paper_credibility, upsert_paper,
+    count_unsearchable_abstracts, has_fulltext, set_fulltext_status, set_open_access_pdf_url, update_paper_credibility, upsert_paper,
+    text_held, text_held_in_store, TextHeld,
 };
 
 pub mod credibility;
@@ -106,7 +107,7 @@ pub mod lit_intake;
 pub use lit_intake::{
     chunk_embedding_input, persist_arxiv, persist_arxiv_abstract, persist_chunks_for_paper,
     persist_s2_abstract, persist_s2_result, promote_arxiv_fulltext, promote_pdf_fulltext,
-    s2_client_for_lit,
+    s2_client_for_lit, AR5IV_FATAL_ERROR,
 };
 
 // ── Capped HTTP body reads (T-lq4-02 extension) ──────────────────────────────

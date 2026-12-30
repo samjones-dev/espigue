@@ -305,12 +305,10 @@ impl VectorStore for SqliteVecStore {
             top_k
         };
 
-        // Build SQL with optional filter clauses inline.
+        // Build SQL with optional filter clauses inline. `vi.*` because only
+        // the literature sidecar has a `content` column.
         let mut sql = format!(
-            "SELECT v.rowid, v.distance, \
-                vi.source_type, vi.source_id, vi.chunk_index, vi.content_preview, \
-                vi.source_agent, vi.source_date, vi.weave_id, vi.section, vi.domain, \
-                vi.indexed_at \
+            "SELECT v.distance, vi.* \
              FROM {vt} v \
              JOIN {it} vi ON vi.rowid = v.rowid \
              WHERE v.embedding MATCH ? AND k = ?",
@@ -393,6 +391,7 @@ impl VectorStore for SqliteVecStore {
                 rowid,
                 similarity: distance_to_similarity(distance),
                 metadata,
+                content: row.try_get("content").ok().flatten(),
             });
         }
 

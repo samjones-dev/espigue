@@ -57,6 +57,8 @@ pub struct VectorHit {
     pub rowid: i64,
     pub similarity: f32,
     pub metadata: VectorMetadata,
+    /// The full chunk text. `None` when the store keeps only the preview.
+    pub content: Option<String>,
 }
 
 /// Filters applied to vector / hybrid search. Mirrors `SearchFilters` in
