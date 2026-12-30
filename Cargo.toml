@@ -5,6 +5,7 @@ members = [
     "crates/search",
     "crates/orchestration",
     "crates/espigue",
+    "crates/score",
 ]
 
 [workspace.package]
