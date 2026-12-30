@@ -168,7 +168,7 @@ pub async fn persist_chunks_for_paper(
         vectors.push(vector);
     }
 
-    free_abstract_slot(lit_pool, lit_store, source_type, paper_id).await?;
+    free_abstract_slot(lit_pool, paper_id).await?;
 
     for (chunk, vector) in chunks.iter().zip(vectors) {
         let metadata = VectorMetadata {
@@ -186,26 +186,14 @@ pub async fn persist_chunks_for_paper(
         let rowid = lit_store.insert(&vector, metadata).await?;
 
         sqlx::query(
-            "INSERT INTO lit_chunks (\
-                rowid, source_type, source_id, chunk_index, content_preview,\
-                source_date, indexed_at, paper_id, section, content\
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\
-             ON CONFLICT(rowid) DO UPDATE SET \
-                content    = excluded.content,\
-                section    = excluded.section,\
-                paper_id   = excluded.paper_id,\
-                indexed_at = excluded.indexed_at",
+            "UPDATE lit_chunks SET content = ?, paper_id = ? \
+             WHERE rowid = ? AND source_id = ? AND chunk_index = ?",
         )
+        .bind(&chunk.content)
+        .bind(paper_id)
         .bind(rowid)
-        .bind(source_type)
         .bind(paper_id)
         .bind(chunk.chunk_index as i64)
-        .bind(chunk.content.chars().take(200).collect::<String>())
-        .bind(source_date)
-        .bind(&fetched_at)
-        .bind(paper_id)
-        .bind(&chunk.section)
-        .bind(&chunk.content)
         .execute(lit_pool)
         .await
         .map_err(|e| {
@@ -439,7 +427,7 @@ pub async fn persist_s2_abstract(
                 })
             })?;
         // After the embed: a failed one must not cost the paper its text.
-        free_abstract_slot(lit_pool, lit_store, "s2", &paper_id).await?;
+        free_abstract_slot(lit_pool, &paper_id).await?;
 
         let metadata = VectorMetadata {
             source_type: "s2".to_string(),
@@ -457,26 +445,14 @@ pub async fn persist_s2_abstract(
 
         // lit_chunks sidecar row.
         sqlx::query(
-            "INSERT INTO lit_chunks (\
-                rowid, source_type, source_id, chunk_index, content_preview,\
-                source_date, indexed_at, paper_id, section, content\
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\
-             ON CONFLICT(rowid) DO UPDATE SET \
-                content    = excluded.content,\
-                section    = excluded.section,\
-                paper_id   = excluded.paper_id,\
-                indexed_at = excluded.indexed_at",
+            "UPDATE lit_chunks SET content = ?, paper_id = ? \
+             WHERE rowid = ? AND source_id = ? AND chunk_index = ?",
         )
+        .bind(abstract_text)
+        .bind(&paper_id)
         .bind(rowid)
-        .bind("s2")
         .bind(&paper_id)
         .bind(0i64)
-        .bind(abstract_text.chars().take(200).collect::<String>())
-        .bind(p.year.map(|y| format!("{y}-01-01T00:00:00Z")))
-        .bind(&fetched_at)
-        .bind(&paper_id)
-        .bind("Abstract")
-        .bind(abstract_text)
         .execute(lit_pool)
         .await
         .map_err(|e| {
@@ -511,14 +487,7 @@ fn number_after_abstract(chunks: &mut [LitChunk]) {
 /// section. Moves such a body up by one, or drops it, with its vectors, when it
 /// is an ar5iv error page. Does nothing to a paper in the current layout, or to
 /// one with no abstract, such as a local document.
-async fn free_abstract_slot(
-    lit_pool: &SqlitePool,
-    lit_store: &SqliteVecStore,
-    source_type: &str,
-    paper_id: &str,
-) -> AlzinaResult<()> {
-    use base::search::VectorStore;
-
+async fn free_abstract_slot(lit_pool: &SqlitePool, paper_id: &str) -> AlzinaResult<()> {
     let err = |e: sqlx::Error| {
         AlzinaError::Search(SearchDetail {
             message: format!("free_abstract_slot: {e}"),
@@ -526,17 +495,23 @@ async fn free_abstract_slot(
             degradation_reason: Some(format!("could not make room for the abstract of {paper_id}: {e}")),
         })
     };
-    let error_page: Option<(i64,)> =
-        sqlx::query_as("SELECT 1 FROM lit_chunks WHERE paper_id = ? AND content LIKE ? LIMIT 1")
+    // Another run may save the same paper at the same time. The transaction
+    // starts with a write, so it holds the lock while it looks for the error
+    // page: once one run has replaced that page, the next finds none and
+    // deletes nothing.
+    let error_page_chunks = "SELECT rowid FROM lit_chunks WHERE paper_id = ?1 \
+         AND NOT (chunk_index = 0 AND coalesce(section, '') = 'Abstract') \
+         AND EXISTS (SELECT 1 FROM lit_chunks WHERE paper_id = ?1 AND content LIKE ?2)";
+    let mut tx = lit_pool.begin().await.map_err(err)?;
+    for table in ["lit_vec0", "lit_chunks"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE rowid IN ({error_page_chunks})"))
             .bind(paper_id)
             .bind(format!("{AR5IV_FATAL_ERROR}%"))
-            .fetch_optional(lit_pool)
+            .execute(&mut *tx)
             .await
             .map_err(err)?;
-    if error_page.is_some() {
-        lit_store.delete_by_source(source_type, paper_id).await?;
-        return Ok(());
     }
+    tx.commit().await.map_err(err)?;
     // One statement, so two runs that save the same paper cannot both move it.
     sqlx::query(
         "UPDATE lit_chunks SET chunk_index = chunk_index + 1 \
@@ -1754,6 +1729,58 @@ mod promote_pdf {
                 !crate::lit_schema::paper_is_ingested(&pool, "arxiv:2501.00077").await.unwrap(),
                 "{old:?}"
             );
+        }
+    }
+
+    /// Two runs may save the abstract of an old error-page paper while a third
+    /// stores its new full text. None may delete or double what another wrote.
+    #[tokio::test]
+    async fn savers_of_one_paper_do_not_undo_each_other() {
+        assert!(crate::schema::register_sqlite_vec_extension());
+        let dir = tempfile::tempdir().unwrap();
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.path().join("lit.db"))
+            .create_if_missing(true);
+        let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        crate::lit_schema::migrate(&pool, 1024).await.unwrap();
+        let store = SqliteVecStore::with_table_names(pool.clone(), 1024, "lit_vec0", "lit_chunks")
+            .await
+            .unwrap();
+        let meta = crate::arxiv::ArxivResult {
+            arxiv_id: "2501.00077".into(),
+            title: "T".into(),
+            abstract_text: "The abstract says so.".into(),
+            authors: vec![],
+            published: "2025-01-01T00:00:00Z".into(),
+        };
+        let body = ["New one.", "New two."].map(|text| crate::lit_chunking::LitChunk {
+            section: "S".into(),
+            section_id: String::new(),
+            content: text.into(),
+            chunk_index: if text == "New one." { 1 } else { 2 },
+        });
+
+        for round in 0..60 {
+            for table in ["lit_vec0", "lit_chunks"] {
+                sqlx::query(&format!("DELETE FROM {table}")).execute(&pool).await.unwrap();
+            }
+            store_old_layout(&pool, &store, &["Conversion to HTML had a Fatal error."]).await;
+
+            let save = || super::persist_arxiv_abstract(&pool, &store, &StubEmbedder, &meta);
+            let (a, b, c) = tokio::join!(
+                save(),
+                super::persist_arxiv(&pool, &store, &StubEmbedder, &meta, &body),
+                save()
+            );
+            a.and(b).and(c).unwrap();
+
+            let text = text_of(&pool, "arxiv:2501.00077").await;
+            assert_eq!(text, ["The abstract says so.", "New one.", "New two."], "round {round}");
+            let vectors: i64 = sqlx::query_scalar("SELECT count(*) FROM lit_vec0")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(vectors, 3, "round {round}");
         }
     }
 
