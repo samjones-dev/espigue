@@ -91,9 +91,20 @@ pub struct S2Client {
 
 // ── Private wire-shape helpers ────────────────────────────────────────
 
+/// Read a JSON `null` as an empty list. Semantic Scholar sends
+/// `{"data": null}` when a publisher hides a paper's references;
+/// `#[serde(default)]` alone covers only a missing field.
+fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 struct WireS2Response {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     data: Vec<WireS2Paper>,
 }
 
@@ -115,7 +126,7 @@ struct WireS2Paper {
     #[serde(rename = "abstract")]
     abstract_text: Option<String>,
     year: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     authors: Vec<WireS2Author>,
     #[serde(rename = "citationCount")]
     citation_count: Option<i64>,
@@ -358,7 +369,7 @@ struct WireS2FullPaper {
     influential_citation_count: Option<i64>,
     #[serde(rename = "referenceCount")]
     reference_count: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     authors: Vec<WireS2Author>,
     venue: Option<String>,
     #[serde(rename = "externalIds", default)]
@@ -429,12 +440,13 @@ impl S2CallError {
     /// Gateway retry classification for this error.
     ///
     /// Transient (retry, paced by the gateway): `status == None` — a
-    /// transport send failure or truncated-body decode, i.e. no complete
+    /// transport send failure or a body cut short in transit, i.e. no complete
     /// HTTP exchange (live probes 2026-07-02/03: exactly the failure class
     /// that killed both A/B runs' live lanes, and the old classifiers
     /// treated it as fatal) — plus 429 and 5xx, honouring Retry-After.
     /// Fatal: any other HTTP status (4xx bad-query/auth — retrying cannot
-    /// help).
+    /// help), and a complete 2xx body that does not parse: the same bytes
+    /// would come back.
     pub fn into_retry_advice(self) -> crate::lit_gateway::RetryAdvice {
         let transient = self.status.map_or(true, |s| s == 429 || s >= 500);
         if transient {
@@ -542,7 +554,7 @@ impl S2Client {
                 message: format!("get_paper body read: {e}"),
             })?;
         let wire: WireS2FullPaper = serde_json::from_slice(&raw_body).map_err(|e| S2CallError {
-            status: None,
+            status: Some(status.as_u16()),
             retry_after: None,
             message: format!("get_paper decode: {e}"),
         })?;
@@ -599,7 +611,7 @@ impl S2Client {
 
         #[derive(Deserialize)]
         struct CitationsResponse {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "null_as_empty")]
             data: Vec<CitationItem>,
         }
         #[derive(Deserialize)]
@@ -616,7 +628,7 @@ impl S2Client {
                 message: format!("get_citations body read: {e}"),
             })?;
         let body: CitationsResponse = serde_json::from_slice(&raw_body).map_err(|e| S2CallError {
-            status: None,
+            status: Some(status.as_u16()),
             retry_after: None,
             message: format!("get_citations decode: {e}"),
         })?;
@@ -678,7 +690,7 @@ impl S2Client {
 
         #[derive(Deserialize)]
         struct ReferencesResponse {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "null_as_empty")]
             data: Vec<ReferenceItem>,
         }
         #[derive(Deserialize)]
@@ -695,7 +707,7 @@ impl S2Client {
                 message: format!("get_references body read: {e}"),
             })?;
         let body: ReferencesResponse = serde_json::from_slice(&raw_body).map_err(|e| S2CallError {
-            status: None,
+            status: Some(status.as_u16()),
             retry_after: None,
             message: format!("get_references decode: {e}"),
         })?;
@@ -772,7 +784,7 @@ impl S2Client {
         // Response is a JSON array, one entry per input id (may be null for not-found).
         let raw: Vec<Option<WireS2FullPaper>> =
             serde_json::from_slice(&raw_body).map_err(|e| S2CallError {
-                status: None,
+                status: Some(status.as_u16()),
                 retry_after: None,
                 message: format!("get_papers_batch decode: {e}"),
             })?;
@@ -838,7 +850,7 @@ impl S2Client {
 
         #[derive(Deserialize)]
         struct SearchResponse {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "null_as_empty")]
             data: Vec<WireS2FullPaper>,
         }
 
@@ -850,7 +862,7 @@ impl S2Client {
                 message: format!("search_papers body read: {e}"),
             })?;
         let body: SearchResponse = serde_json::from_slice(&raw_body).map_err(|e| S2CallError {
-            status: None,
+            status: Some(status.as_u16()),
             retry_after: None,
             message: format!("search_papers decode: {e}"),
         })?;
@@ -1493,5 +1505,55 @@ mod tests {
             results[0].open_access_pdf_url.is_none(),
             "null openAccessPdf must yield None"
         );
+    }
+
+    // ── Hidden lists and unreadable bodies (#43) ──────────────────────────
+
+    /// A publisher that hides its lists answers `{"data": null}`. Every list
+    /// endpoint reads that as empty.
+    #[tokio::test]
+    async fn null_data_reads_as_an_empty_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": null})))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let client = S2Client::with_config(cfg_for(&server), true).unwrap();
+
+        assert!(client.get_references("p1", 10).await.unwrap().is_empty());
+        assert!(client.get_citations("p1", 10).await.unwrap().is_empty());
+        assert!(client.search_papers("q", 10).await.unwrap().is_empty());
+        assert!(client.enrich("q").await.unwrap().is_empty());
+    }
+
+    /// One paper with `"authors": null` must not lose the whole list.
+    #[tokio::test]
+    async fn null_authors_do_not_lose_the_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"citedPaper": {"paperId": "a", "title": "A", "authors": null}}]
+            })))
+            .mount(&server)
+            .await;
+        let client = S2Client::with_config(cfg_for(&server), true).unwrap();
+        assert_eq!(client.get_references("p1", 10).await.unwrap().len(), 1);
+    }
+
+    /// A complete body that does not parse will not parse next time either.
+    #[tokio::test]
+    async fn unparseable_complete_body_is_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&server)
+            .await;
+        let client = S2Client::with_config(cfg_for(&server), true).unwrap();
+        let err = client.get_references("p1", 10).await.unwrap_err();
+        assert!(matches!(
+            err.into_retry_advice(),
+            crate::lit_gateway::RetryAdvice::Fatal(_)
+        ));
     }
 }

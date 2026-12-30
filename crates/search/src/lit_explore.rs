@@ -126,6 +126,10 @@ pub struct ExploreStats {
     pub s2_cache_misses: usize,
     /// True if the per-run S2 budget was exhausted during traversal.
     pub budget_exhausted: bool,
+    /// Starting papers whose reference list came back empty (often hidden by
+    /// the publisher), so older work was reachable only by search.
+    #[serde(default)]
+    pub seeds_without_references: usize,
     /// Human-readable breadcrumbs for loud degradation (budget notice, seed failure, etc.).
     pub notes: Vec<String>,
 }
@@ -673,6 +677,9 @@ pub async fn explore_from_queries(
                     &mut stats,
                 )
                 .await;
+                if _depth == 1 && refs.is_empty() && !stats.budget_exhausted {
+                    stats.seeds_without_references += 1;
+                }
                 for p in refs {
                     if !seen_this_seed.contains(&p.s2_id)
                         && !all_visited.contains_key(&p.s2_id)
@@ -884,6 +891,8 @@ mod tests {
     async fn make_pool_and_store_or_skip(
         tag: &str,
     ) -> Option<(sqlx::sqlite::SqlitePool, SqliteVecStore)> {
+        // Without this every test here skips, and passes without running.
+        crate::schema::register_sqlite_vec_extension();
         let pool = in_memory_lit_pool().await.expect("in_memory_lit_pool");
         let store =
             SqliteVecStore::with_table_names(pool.clone(), 1024, "lit_vec0", "lit_chunks")
@@ -1162,5 +1171,58 @@ mod tests {
             "second run must make <= gateway calls than first; first={first_calls} second={}",
             stats2.s2_calls
         );
+    }
+
+    /// A starting paper with hidden references costs one request, is counted,
+    /// and still leads on through its citations.
+    #[tokio::test]
+    async fn hidden_references_cost_one_request_and_are_counted() {
+        let Some((pool, store)) = make_pool_and_store_or_skip("explore_hidden").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex("/paper/search.*"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [paper_json("seedH", "Hidden Refs Seed", None, 100)]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(".*/references.*"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": null})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(".*/citations.*"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"citingPaper": paper_json("citH", "Citing", None, 5)}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(".*/paper/batch.*"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([paper_json("citH", "Citing", None, 5)])),
+            )
+            .mount(&server)
+            .await;
+
+        let s2 = S2Client::with_config(cfg_for_server(&server), true).expect("S2Client");
+        let gateway = Arc::new(LitGateway::new(5, 5, 20, true));
+        let config = ExploreConfig {
+            num_seeds: 1,
+            max_depth: 1,
+            min_relevance: 0.0,
+            ..ExploreConfig::default()
+        };
+        let stats =
+            explore_from_query("q", &config, &s2, &gateway, &pool, &store, &StubEmbedder).await;
+
+        assert_eq!(stats.seeds_without_references, 1);
+        assert_eq!(stats.papers_discovered, 2, "seed + citing paper");
+        assert!(stats.notes.is_empty(), "no failure to report: {:?}", stats.notes);
     }
 }

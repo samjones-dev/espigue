@@ -1222,15 +1222,14 @@ async fn run_arxiv_lane_for_synthesize(
 /// S2 enrich), matched on the lanes' own error message formats.
 ///
 /// Transient (retry, paced by the gateway): transport-level send/read
-/// failures — no HTTP exchange completed — plus HTTP 429 and 5xx, plus
-/// truncated-body decode failures. Fatal (surface immediately): everything
-/// else — 4xx bad-query/auth errors that retrying cannot help.
+/// failures — no HTTP exchange completed — plus HTTP 429 and 5xx. Fatal
+/// (surface immediately): everything else — 4xx bad-query/auth errors, and a
+/// complete body that does not parse, that retrying cannot help.
 fn live_lane_error_is_transient(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
     m.contains("send failed")
         || m.contains("body read failed")
         || m.contains("response unreadable")
-        || m.contains("decode failed")
         || m.contains("http 429")
         || m.contains("http 5")
 }
@@ -1539,9 +1538,14 @@ pub async fn run_review(
                 s2_calls = stats.s2_calls,
                 cache_hits = stats.s2_cache_hits,
                 budget_exhausted = stats.budget_exhausted,
+                n_seeds = stats.seeds.len(),
+                seeds_without_references = stats.seeds_without_references,
                 duration_ms = stage0_start.elapsed().as_millis() as u64,
                 "ttd_perf: stage-0 smart_explore"
             );
+            for note in &stats.notes {
+                tracing::warn!(run_id = %run_id, note = %note, "stage-0 exploration lost ground");
+            }
         } else {
             tracing::info!(run_id = %run_id, "scope=corpus-only — skipping Stage-0 web exploration");
         }
@@ -2266,8 +2270,8 @@ mod tests {
         assert!(live_lane_error_is_transient("search error: S2 HTTP 429 Too Many Requests: {…}"));
         assert!(live_lane_error_is_transient("search error: arxiv HTTP 503 Service Unavailable: …"));
         assert!(live_lane_error_is_transient("arxiv Atom body read failed: timed out"));
-        assert!(live_lane_error_is_transient("S2 response decode failed: EOF while parsing"));
         // Fatal — retrying cannot help.
+        assert!(!live_lane_error_is_transient("S2 response decode failed: invalid type: null"));
         assert!(!live_lane_error_is_transient("search error: arxiv HTTP 404: not found"));
         assert!(!live_lane_error_is_transient("search error: S2 HTTP 403: auth failed"));
         assert!(!live_lane_error_is_transient("arxiv search endpoint not found"));
