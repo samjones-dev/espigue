@@ -102,8 +102,8 @@ pub trait PanelRefresher: Send + Sync {
 ///
 /// Each `Some` field short-circuits the corresponding engine work in
 /// `run_engine_with_bib`:
-/// - `graph`: skips Stage 1 AND the DB graph re-verify (the checkpoint was
-///   saved after re-verify ran, so its statuses are already final).
+/// - `graph`: skips Stage 1. Its quotes are checked again: the version that
+///   saved it may have used another rule, and the stored texts may have changed.
 /// - `synthesis`: skips the stage-2 panel refresh, Stage 2, the F14 logging
 ///   block, and post-process.
 /// - `narrative`: skips the plan tournament (the plan only feeds Stage 3)
@@ -444,13 +444,13 @@ pub async fn run_engine_with_bib(
     }
 
     // ── Stage 1: Graph extraction ─────────────────────────────────────────────
-    // B2 resume seam: a restored graph checkpoint skips BOTH the graph machine
-    // and the DB re-verify pass — the checkpoint was saved AFTER re-verify ran,
-    // so the restored statuses are already final.
-    let graph = if let Some(g) = config.resume.graph.clone() {
+    // B2 resume seam: a restored graph checkpoint skips the graph machine. The
+    // DB re-verify below runs on it too: it is cheap, makes no model call, and
+    // the saved statuses are only as good as the rule that set them.
+    let mut graph = if let Some(g) = config.resume.graph.clone() {
         tracing::info!(
             run_id = %config.run_id,
-            "checkpoint resume: stage 1 (graph) restored from checkpoint — skipping graph machine and DB re-verify"
+            "checkpoint resume: stage 1 (graph) restored from checkpoint — skipping graph machine"
         );
         g
     } else {
@@ -483,84 +483,86 @@ pub async fn run_engine_with_bib(
             duration_ms = engine_start.elapsed().as_millis() as u64,
             "ttd_perf: stage 1 (graph) complete"
         );
+        graph
+    };
 
-        // ── DB-backed graph quote re-verification (worklist item 4) ──────────
-        // The in-machine verify pass only sees the initial panel; nodes added by
-        // gap-resolve cite retrieval-context papers it cannot check. Re-verify
-        // every quoted node against its cited source's STORED text so the
-        // stage-2 graph markdown carries real statuses for all sources.
-        if let Some(ref refresher) = config.panel_refresher {
-            let quoted_ids: Vec<String> = {
-                let mut seen = std::collections::HashSet::new();
-                graph
-                    .nodes
-                    .iter()
-                    .filter(|n| n.quote.as_deref().map_or(false, |q| !q.trim().is_empty()))
-                    .filter(|n| seen.insert(n.expert_id.clone()))
-                    .map(|n| n.expert_id.clone())
-                    .collect()
-            };
-            if !quoted_ids.is_empty() {
-                match refresher.refresh(&quoted_ids).await {
-                    Ok(resolved) => {
-                        let texts: std::collections::HashMap<String, String> = resolved
-                            .into_iter()
-                            .map(|e| (e.expert_id.as_str().to_string(), e.prose))
-                            .collect();
-                        let (mut n_verified, mut n_other, mut n_unchecked) =
-                            (0usize, 0usize, 0usize);
-                        for node in &mut graph.nodes {
-                            if let Some(q) = node.quote.as_deref().filter(|q| !q.trim().is_empty()) {
-                                // No stored text means nothing to check against:
-                                // keep the in-machine verdict, never claim "absent".
-                                let Some(t) = texts.get(&node.expert_id) else {
-                                    n_unchecked += 1;
-                                    continue;
-                                };
-                                let status =
-                                    crate::ttd::stages::graph::verify_quote_status(q, t);
-                                if status == "verified" { n_verified += 1 } else { n_other += 1 }
-                                node.verification_status = Some(status);
-                            }
+    // ── DB-backed graph quote re-verification (worklist item 4) ──────────
+    // The in-machine verify pass only sees the initial panel; nodes added by
+    // gap-resolve cite retrieval-context papers it cannot check. Re-verify
+    // every quoted node against its cited source's STORED text so the
+    // stage-2 graph markdown carries real statuses for all sources.
+    if let Some(ref refresher) = config.panel_refresher {
+        let quoted_ids: Vec<String> = {
+            let mut seen = std::collections::HashSet::new();
+            graph
+                .nodes
+                .iter()
+                .filter(|n| n.quote.as_deref().map_or(false, |q| !q.trim().is_empty()))
+                .filter(|n| seen.insert(n.expert_id.clone()))
+                .map(|n| n.expert_id.clone())
+                .collect()
+        };
+        if !quoted_ids.is_empty() {
+            match refresher.refresh(&quoted_ids).await {
+                Ok(resolved) => {
+                    let texts: std::collections::HashMap<String, String> = resolved
+                        .into_iter()
+                        .map(|e| (e.expert_id.as_str().to_string(), e.prose))
+                        .collect();
+                    let (mut n_verified, mut n_other, mut n_unchecked) =
+                        (0usize, 0usize, 0usize);
+                    for node in &mut graph.nodes {
+                        if let Some(q) = node.quote.as_deref().filter(|q| !q.trim().is_empty()) {
+                            // No stored text means nothing to check against:
+                            // keep the in-machine verdict, never claim "absent".
+                            let Some(t) = texts.get(&node.expert_id) else {
+                                n_unchecked += 1;
+                                continue;
+                            };
+                            let status =
+                                crate::ttd::stages::graph::verify_quote_status(q, t);
+                            if status == "verified" { n_verified += 1 } else { n_other += 1 }
+                            node.verification_status = Some(status);
                         }
-                        tracing::info!(
-                            target: "ttd_perf",
-                            run_id = %config.run_id,
-                            n_verified,
-                            n_other,
-                            n_unchecked,
-                            "ttd_perf: graph quote re-verification (DB-backed)"
-                        );
                     }
-                    Err(e) => {
-                        tracing::warn!(
-                            run_id = %config.run_id,
-                            error = %e,
-                            "graph quote re-verification: resolver failed — statuses unchanged"
-                        );
-                    }
+                    tracing::info!(
+                        target: "ttd_perf",
+                        run_id = %config.run_id,
+                        n_verified,
+                        n_other,
+                        n_unchecked,
+                        "ttd_perf: graph quote re-verification (DB-backed)"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        run_id = %config.run_id,
+                        error = %e,
+                        "graph quote re-verification: resolver failed — statuses unchanged"
+                    );
                 }
             }
         }
+    }
 
-        if let Some(ref refresher) = config.panel_refresher {
-            let papers: Vec<String> = graph.nodes.iter().map(|n| n.expert_id.clone()).collect();
-            let quotes: Vec<(String, bool)> = graph
-                .nodes
-                .iter()
-                .filter(|n| n.quote.as_deref().is_some_and(|q| !q.trim().is_empty()))
-                .map(|n| {
-                    (n.expert_id.clone(), n.verification_status.as_deref() == Some("verified"))
-                })
-                .collect();
-            refresher.log_text_held(&config.run_id, "graph", &papers, &quotes).await;
-        }
+    if let Some(ref refresher) = config.panel_refresher {
+        let papers: Vec<String> = graph.nodes.iter().map(|n| n.expert_id.clone()).collect();
+        let quotes: Vec<(String, bool)> = graph
+            .nodes
+            .iter()
+            .filter(|n| n.quote.as_deref().is_some_and(|q| !q.trim().is_empty()))
+            .map(|n| {
+                (n.expert_id.clone(), n.verification_status.as_deref() == Some("verified"))
+            })
+            .collect();
+        refresher.log_text_held(&config.run_id, "graph", &papers, &quotes).await;
+    }
 
-        // B2 checkpoint seam: save AFTER the re-verify block so a resumed run
-        // never re-runs the refresher pass.
+    // B2 checkpoint seam: save AFTER the re-verify block. A restored graph is
+    // already saved, and each resume checks it again.
+    if config.resume.graph.is_none() {
         save_checkpoint(config, "graph", &graph).await;
-        graph
-    };
+    }
 
     // ── Stage-2 panel refresh (coverage seam) ────────────────────────────────
     // Union of initial panel ids + graph source ids, first-seen order. The
@@ -2560,6 +2562,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A restored graph keeps no verdict that the present rule and the stored
+    /// text do not support. A paper without stored text keeps its old verdict.
+    #[tokio::test]
+    async fn restored_graph_quotes_are_checked_again() {
+        type Logged = (String, Vec<String>, Vec<(String, bool)>);
+        #[derive(Default)]
+        struct OneText(std::sync::Mutex<Vec<Logged>>);
+        #[async_trait]
+        impl PanelRefresher for OneText {
+            async fn refresh(&self, _ids: &[String]) -> Result<Vec<ExpertResponse>, String> {
+                let mut paper = stub_panel().remove(0);
+                paper.prose = "Here our  first \nresult holds.".into();
+                Ok(vec![paper])
+            }
+            async fn log_text_held(
+                &self,
+                _run_id: &str,
+                step: &str,
+                papers: &[String],
+                quotes: &[(String, bool)],
+            ) {
+                self.0.lock().unwrap().push((step.into(), papers.to_vec(), quotes.to_vec()));
+            }
+        }
+        struct NoCalls;
+        #[async_trait]
+        impl AgentExecutor for NoCalls {
+            async fn execute(
+                &self,
+                _a: &base::identity::AgentId,
+                _i: &str,
+                _m: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                Err(stub_err(&format!("no model call is needed (task={task})")))
+            }
+        }
+
+        const HELD: &str = "arxiv:2105.14103";
+        const NOT_HELD: &str = "arxiv:2105.14104";
+        let mut graph = ArgumentationGraph::new("s", "r", "q", "m", "v");
+        for (id, paper, quote, saved) in [
+            // The old rule compared white space exactly, and rejected this.
+            ("n1", HELD, "our first result holds", "absent"),
+            ("n2", HELD, "a sentence that the paper lacks", "verified"),
+            ("n3", NOT_HELD, "seen once", "verified"),
+            ("n4", NOT_HELD, "never seen", "absent"),
+        ] {
+            graph.nodes.push(crate::ttd::artifact::GraphNode {
+                id: id.into(),
+                claim: "c".into(),
+                expert_id: paper.into(),
+                quote: Some(quote.into()),
+                verification_status: Some(saved.into()),
+            });
+        }
+        let refresher = Arc::new(OneText::default());
+        let config = checkpoint_test_config("weave-cp-recheck")
+            .with_panel_refresher(refresher.clone())
+            .with_resume(ResumeState {
+                graph: Some(graph),
+                synthesis: Some(SynthesisArtifact::new("s", "r", "q", "m", "v")),
+                narrative: Some("Restored.".into()),
+                degradations: vec![],
+            });
+        let result = run_engine(&stub_panel(), &config, Arc::new(NoCalls)).await.unwrap();
+
+        let verdicts: Vec<&str> =
+            result.graph.nodes.iter().map(|n| n.verification_status.as_deref().unwrap()).collect();
+        assert_eq!(verdicts, ["verified", "absent", "verified", "absent"]);
+        let logged = refresher.0.lock().unwrap().clone();
+        let (step, papers, quotes) = logged.first().expect("the text held line is written");
+        assert_eq!((step.as_str(), papers.len()), ("graph", 4));
+        assert_eq!(quotes.iter().map(|(_, ok)| *ok).collect::<Vec<_>>(), [true, false, true, false]);
     }
 
     /// B2: with all three stages restored, the engine makes ZERO LLM calls —
