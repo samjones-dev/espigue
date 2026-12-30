@@ -207,3 +207,56 @@ impl LitContext {
         self.s2_client.is_enabled()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn open(db: &Path) -> anyhow::Result<LitContext> {
+        LitContext::open(ContextConfig {
+            embedding_dim: 4,
+            rerank_model: None,
+            ..ContextConfig::new(db, "unused".into())
+        })
+        .await
+    }
+
+    /// Opening a store must not write to it: several runs may share one, and
+    /// one may be read-only. The rows here are what earlier versions left when
+    /// full text replaced an abstract, which is the case that tempts a repair.
+    #[tokio::test]
+    async fn open_writes_nothing_and_works_beside_a_writer_and_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lit.db");
+        let ctx = open(&db).await.unwrap();
+        for sql in [
+            "INSERT INTO papers (paper_id, source, title, abstract, url, authors, fetched_at, \
+                 fulltext_status) \
+             VALUES ('arxiv:1', 'arxiv', 'T', 'The abstract.', '', '[]', '', 'indexed')",
+            "INSERT INTO lit_chunks (source_type, source_id, chunk_index, content_preview, \
+                 indexed_at, paper_id, section, content) \
+             VALUES ('arxiv', 'arxiv:1', 0, '', '', 'arxiv:1', 'S1', 'Body.')",
+        ] {
+            sqlx::query(sql).execute(ctx.lit_pool.as_ref()).await.unwrap();
+        }
+        ctx.lit_pool.close().await;
+        let before = std::fs::read(&db).unwrap();
+
+        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&db);
+        let mut writer = <sqlx::SqliteConnection as sqlx::Connection>::connect_with(&opts)
+            .await
+            .unwrap();
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut writer).await.unwrap();
+        let beside_writer = open(&db).await;
+        sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+        drop(writer);
+        beside_writer.expect("another run may be writing").lit_pool.close().await;
+
+        let mut perms = std::fs::metadata(&db).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&db, perms).unwrap();
+        open(&db).await.expect("the store may be read-only").lit_pool.close().await;
+
+        assert!(std::fs::read(&db).unwrap() == before, "opening changed the store");
+    }
+}

@@ -467,7 +467,7 @@ pub async fn persist_s2_abstract(
 }
 
 /// Text ar5iv puts on the page, under status 200, when it could not convert a paper.
-pub(crate) const AR5IV_FATAL_ERROR: &str = "Conversion to HTML had a Fatal error";
+const AR5IV_FATAL_ERROR: &str = "Conversion to HTML had a Fatal error";
 
 /// Number body chunks from 1. Chunk 0 is the abstract, and the store replaces
 /// any chunk that shares a paper and an index.
