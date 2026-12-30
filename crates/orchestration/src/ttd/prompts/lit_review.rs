@@ -715,6 +715,20 @@ pub fn render_gap_resolve_v2(
 
 // ── Stage 2: synthesis draft + gap prompts ────────────────────────────────────
 
+/// What a synthesis may say is missing. The model sees passages, so a paper can
+/// hold what it does not find. A claim of absence made here goes on through the
+/// plan into the prose, where nothing can check it.
+const ABSENCE_RULE_SYNTHESIS: &str = "\
+## What you may say is missing
+
+You see passages, not whole papers.
+- Do not write, in a claim or anywhere else, that a paper or the corpus lacks something (\"no study \
+measures\", \"is supported only by\", \"has not been isolated\") unless a quote says so.
+- Such a quote covers only what its paper looked at: \"none of the methods that we compared\" must not \
+become \"no method\".
+- An uncertainty or a gap asks the open question and names what would answer it. It does not say that \
+nobody has answered it.";
+
 /// Render v2 Stage-2 synthesis draft (graph-seeded) prompt.
 ///
 /// This is the heart of the v2 redesign. Reviewer role (not facilitator),
@@ -1003,26 +1017,35 @@ pub fn render_claim_merge_v2(
         r#"You are merging {n} drafts of one literature review. Each draft lists claims with their \
 evidence. Different drafts often state the same thing, and sometimes they disagree.
 
-You do not write the claims again. You say which claims belong together, and code builds the \
-merged claims with all their papers and quotes. A claim that you do not name stays as it is.
+You do not write the claims again. You say how they relate, and code puts the review's claims \
+together with all their papers and quotes. A claim that you do not name stays as it is. A long list \
+of exact claims is better than a short list that blurs them.
 
 ## What to do
 
-1. **Group claims that make the same statement.** Two claims make the same statement when a reader \
-could swap one for the other without learning anything new. The same topic is not enough. A claim \
-about one paper and a claim about the field are not the same. Claims with different numbers, \
-conditions or strength are not the same. When in doubt, leave them apart: a wrong group puts quotes \
-under a text that they do not show.
-2. **Name conflicts.** Two claims are in conflict when both cannot be true as written. Both stay.
-3. **Drop a claim** only when it has no bearing on the research question, or is empty of content. \
-Give the reason. A claim that another one repeats is grouped, not dropped.
+1. **Join repeats, with `<claim from>`.** Join claims only when they state the same finding with the \
+same conditions. The test: a reader who has read one learns nothing from the other, whichever of the \
+two they read first. Look at each part of both claims: setting, scope, comparison, number, strength, \
+exception. If one claim has a part that the other lacks, they are not repeats. Repeats are rare, and \
+mostly pairs. When in doubt, do not join.
+2. **Put related claims side by side, with `<related>`.** This is for claims on the same topic, from \
+the same paper, or where one adds a condition, a number or an exception to the other. Each keeps its \
+own text and quotes. Most of what looks alike belongs here.
+3. **Name conflicts, with `<conflict>`.** Two claims are in conflict only when both cannot be true at \
+once. Different results under different conditions, or a strong and a careful version of one finding, \
+are related and not in conflict. Both claims stay.
+4. **Drop a claim** only when it has no bearing on the research question, or is empty of content. \
+Give the reason. A claim that another one repeats is joined, not dropped.
 
 {vocab}
+
+{absence_rule}
 
 {schema}
 "#,
         n = drafts.len(),
         vocab = render_vocabulary_block(),
+        absence_rule = ABSENCE_RULE_SYNTHESIS,
         schema = V2_CLAIM_MERGE_SCHEMA,
     );
     let claims: String = drafts
@@ -1047,8 +1070,8 @@ Output the XML block below and nothing else: no preamble, no commentary, no mark
 
 ```xml
 <merge>
-  <claim from="D1.3 D2.1 D4.6"><support_level>converging</support_level></claim>
-  <claim from="D3.2 D5.4"><text>One statement, in one sentence, that all of them make</text><support_level>single-source</support_level></claim>
+  <claim from="D1.3 D4.6"><support_level>converging</support_level></claim>
+  <related ids="D1.5 D3.1 D4.4"/>
   <conflict between="D1.7 D4.2">what they disagree on</conflict>
   <drop id="D2.8">why it has no bearing on the question</drop>
   <areas_of_agreement><area>convergent findings across independent lines of work</area></areas_of_agreement>
@@ -1059,12 +1082,11 @@ Output the XML block below and nothing else: no preamble, no commentary, no mark
 ```
 
 CRITICAL CONSTRAINTS:
-- Copy the claim ids exactly. Each claim stands in one group at most.
-- The first id of a group gives the text: put the claim with the clearest and most exact wording first.
-- Give a `<text>` only when no member says it well. It makes one statement that EVERY member shows, \
-and it holds no number that is in none of them.
-- Do not list a claim that stands alone, unless you give it a better `<text>` or `<support_level>`.
-- support_level must fit all the papers of the group together. It MUST be exactly one of: \
+- Copy the claim ids exactly. Each claim stands in one `<claim from>` at most.
+- The first id in `from` gives the text, exactly as it stands. Put the claim with the most conditions \
+first. Write no text of your own.
+- Do not list a claim that stands alone.
+- support_level must fit all the papers of the joined claim together. It MUST be exactly one of: \
 established, converging, contested, emerging, single-source.
 - gap type MUST be exactly one of: epistemic, empirical, methodological, theoretical.
 - Go through the drafts one by one, so that no pair is missed."#;
@@ -2405,8 +2427,10 @@ mod tests {
         assert!(user.contains("Does it thaw?") && user.contains("- arxiv:1: T\n"));
         assert_eq!(user.matches("quote from arxiv:1: \"thaw was fast\"").count(), 2);
         assert!(!user.contains("made up") && !user.contains("Unread prose"), "{user}");
-        assert!(system.contains("without learning anything new") && system.contains("When in doubt, leave them apart"));
-        assert!(!system.contains("<narrative>") && !system.contains("<quote"));
+        assert!(system.contains("learns nothing from the other") && system.contains("When in doubt, do not join"));
+        // The merger still writes the open questions itself.
+        assert!(system.find(ABSENCE_RULE_SYNTHESIS).unwrap() < system.find("## Required output structure").unwrap());
+        assert!(!system.contains("<narrative>") && !system.contains("<quote") && !system.contains("<text>"));
     }
 
     // Test: every v2 generation/refinement prompt contains the five guard names

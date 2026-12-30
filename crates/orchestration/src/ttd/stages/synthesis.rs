@@ -906,7 +906,7 @@ impl SynthesisMerger {
             n_grouped = n.grouped,
             n_kept_alone = n.kept_alone,
             n_dropped = n.dropped,
-            n_reworded = n.reworded,
+            n_related = n.related,
             n_conflicts = n.conflicts,
             n_refused = n.refused,
             prompt_chars = system.len() + user.len(),

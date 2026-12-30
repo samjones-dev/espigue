@@ -1,19 +1,21 @@
 //! The Stage-2 merge as groups of draft claims (#32).
 //!
-//! The merger says which draft claims make the same statement, which ones
-//! disagree and which ones to drop. Code builds the merged claims from the draft
+//! The merger says which draft claims state the same finding, which ones belong
+//! side by side, which ones disagree and which ones to drop. Code builds the merged claims from the draft
 //! claims, so no source, quote or node ref can be lost by not being written
 //! again. A draft claim that the reply does not name stays as it is.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::ttd::artifact::{Claim, Gap, SynthesisArtifact};
-use crate::ttd::post_process::{clear_stale_single_source, extend_unique, numbers};
+use crate::ttd::post_process::{clear_stale_single_source, extend_unique};
 
 /// The merger's reply, with draft claims named as in the prompt ("D2.5").
 #[derive(Debug, Default)]
 pub(crate) struct MergeReply {
     groups: Vec<Group>,
+    /// Claims that belong side by side, and stay apart.
+    related: Vec<Vec<String>>,
     /// Two claims, and what they disagree on.
     conflicts: Vec<(Vec<String>, String)>,
     /// A claim, and the reason.
@@ -27,8 +29,6 @@ pub(crate) struct MergeReply {
 #[derive(Debug)]
 struct Group {
     from: Vec<String>,
-    /// Empty when the first member gives the text.
-    text: String,
     support_level: Option<String>,
 }
 
@@ -39,7 +39,8 @@ pub(crate) struct MergeCounts {
     pub grouped: usize,
     pub dropped: usize,
     pub kept_alone: usize,
-    pub reworded: usize,
+    /// Claims that stand beside a related one.
+    pub related: usize,
     pub conflicts: usize,
     pub refused: usize,
 }
@@ -109,9 +110,12 @@ pub(crate) fn parse_merge_reply(output: &str) -> Option<(MergeReply, bool)> {
             .into_iter()
             .map(|(attributes, body)| Group {
                 from: ids(&attribute(attributes, "from")),
-                text: first(body, "text").unwrap_or_default(),
                 support_level: first(body, "support_level"),
             })
+            .collect(),
+        related: elements(block, "related")
+            .into_iter()
+            .map(|(attributes, _)| ids(&attribute(attributes, "ids")))
             .collect(),
         conflicts: elements(block, "conflict")
             .into_iter()
@@ -138,14 +142,15 @@ pub(crate) fn parse_merge_reply(output: &str) -> Option<(MergeReply, bool)> {
 
 /// Build the merged synthesis from the draft claims, as `reply` groups them.
 ///
-/// A group takes the text, method, year and grade of its first member, exactly,
-/// unless the reply gives a new text. It holds the papers, quotes, node refs and
-/// counterarguments of all members. Claims stand in the order of their first
-/// draft claim, so that two merges can be compared.
+/// A group takes the text, method, year and grade of its first member, exactly: a
+/// new text could say more than the quotes show. It holds the papers, quotes,
+/// node refs and counterarguments of all members. Claims stand in the order of
+/// their first draft claim, so that two merges can be compared, and related
+/// claims stand together where the first of them stands.
 ///
 /// Refused, and logged: a group with an id that does not exist or that another
-/// group has, whose members then stand alone; a new text with a number that no
-/// member has; a drop without a reason.
+/// group has, whose members then stand alone; a drop without a reason; a relation
+/// or conflict without two claims that are kept.
 pub(crate) fn fold_merge(
     drafts: &[SynthesisArtifact],
     reply: MergeReply,
@@ -191,23 +196,6 @@ pub(crate) fn fold_merge(
             extend_unique(&mut claim.sources, other.sources.clone());
             extend_unique(&mut claim.node_refs, other.node_refs.clone());
             extend_unique(&mut claim.counterarguments, other.counterarguments.clone());
-        }
-        if !group.text.is_empty() && group.text != claim.text {
-            let held: HashSet<String> = members
-                .iter()
-                .map(|i| draft_claims[*i].1)
-                .flat_map(|c| {
-                    let quotes = c.quotes.iter().filter(|q| q.is_verified()).map(|q| &q.text);
-                    quotes.chain([&c.text]).flat_map(|text| numbers(text, false)).collect::<Vec<_>>()
-                })
-                .collect();
-            if numbers(&group.text, true).is_subset(&held) {
-                claim.text = group.text;
-                n.reworded += 1;
-            } else {
-                tracing::warn!(from = ?group.from, text = %group.text, "merged text refused: a number is in no member");
-                n.refused += 1;
-            }
         }
         claim.support_level = group.support_level.or(claim.support_level.take());
         clear_stale_single_source(&mut claim);
@@ -266,8 +254,36 @@ pub(crate) fn fold_merge(
         n.conflicts += 1;
     }
 
-    built.sort_by_key(|(first, _)| *first);
-    merged.claims = built.into_iter().map(|(_, claim)| claim).collect();
+    // Where each related claim stands. The first relation that names a claim counts,
+    // and one that shares a claim with it stands in the same place.
+    let mut beside: HashMap<usize, usize> = HashMap::new();
+    for list in reply.related {
+        let mut sides: Vec<usize> =
+            list.iter().filter_map(|id| *used.get(place.get(id.as_str())?)?).collect();
+        sides.sort_unstable();
+        sides.dedup();
+        if sides.len() < 2 {
+            tracing::warn!(?list, "relation refused: it needs two claims that are kept");
+            n.refused += 1;
+            continue;
+        }
+        let stand = |i: &usize| beside.get(i).copied().unwrap_or(built[*i].0);
+        let first = sides.iter().map(stand).min().unwrap_or_default();
+        let texts: Vec<&str> = sides.iter().map(|i| built[*i].1.text.as_str()).collect();
+        tracing::info!(?list, ?texts, "the merge puts related claims side by side");
+        for i in sides {
+            beside.entry(i).or_insert(first);
+        }
+    }
+    n.related = beside.len();
+
+    let mut built: Vec<(usize, usize, Claim)> = built
+        .into_iter()
+        .enumerate()
+        .map(|(i, (own, claim))| (beside.get(&i).copied().unwrap_or(own), own, claim))
+        .collect();
+    built.sort_by_key(|(stand, own, _)| (*stand, *own));
+    merged.claims = built.into_iter().map(|(_, _, claim)| claim).collect();
     merged.areas_of_agreement = reply.agreement;
     merged.areas_of_disagreement = reply.disagreement;
     merged.uncertainties = reply.uncertainties;
@@ -348,15 +364,36 @@ mod tests {
         assert_eq!((claims[1].text.as_str(), claims[1].support_level.as_deref()), ("Lakes drain fast.", None));
     }
 
-    /// A new text may hold numbers of its members only, from text or checked quote.
+    /// The text of a member stands exactly as it was, whatever the reply writes.
     #[test]
-    fn a_new_text_brings_no_new_number() {
-        let (claims, n) = merge(r#"<claim from="D1.2 D2.1"><text>All 7 lakes drain at < 1 rate & fast.</text></claim>"#);
-        assert_eq!((claims[1].text.as_str(), n.refused, n.reworded), ("Lakes drain fast.", 1, 0), "1 is new");
-        let (claims, n) = merge(r#"<claim from="D1.2 D2.1"><text>All 7 lakes &lt; & drain.</text></claim>"#);
-        assert_eq!((n.refused, n.reworded), (0, 1));
-        assert!(claims[1].text.starts_with("All 7 lakes "), "{}", claims[1].text);
-        assert_eq!(claims[1].sources, ["p2", "p3"]);
+    fn a_group_takes_no_new_text() {
+        let (claims, n) = merge(r#"<claim from="D1.2 D2.1"><text>All lakes drain fast.</text></claim>"#);
+        assert_eq!((claims[1].text.as_str(), n.refused), ("Lakes drain fast.", 0));
+    }
+
+    /// Related claims keep their own text and quotes, and only move together.
+    #[test]
+    fn related_claims_stand_side_by_side_and_stay_apart() {
+        let sorted = |claims: &[Claim]| {
+            let mut all: Vec<String> = claims.iter().map(|c| format!("{c:?}")).collect();
+            all.sort();
+            all
+        };
+        let all: Vec<Claim> = drafts().into_iter().flat_map(|d| d.claims).collect();
+        let (claims, n) = merge(r#"<related ids="D2.3 D1.1"/>"#);
+        assert_eq!(texts(&claims), ["Moss dries.", "Birds sing.", "Lakes drain fast.", "Lakes empty quickly.", "Lakes never drain."]);
+        assert_eq!((sorted(&claims), n.related, n.refused), (sorted(&all), 2, 0));
+
+        // Relations that share a claim stand together; a group can be related.
+        let reply = r#"<claim from="D1.2 D2.1"/><related ids="D1.2, D2.3">birds at lakes</related><related ids="D2.3 D2.2 D9.9"/>"#;
+        let (claims, n) = merge(reply);
+        assert_eq!(texts(&claims), ["Moss dries.", "Lakes drain fast.", "Lakes never drain.", "Birds sing."]);
+        assert_eq!((n.related, n.refused), (3, 0));
+
+        for bad in [r#"<related ids="D1.1"/>"#, r#"<claim from="D1.2 D2.1"/><related ids="D1.2 D2.1"/>"#, r#"<drop id="D2.3">r</drop><related ids="D1.1 D2.3"/>"#] {
+            let (_, n) = merge(bad);
+            assert_eq!((n.related, n.refused), (0, 1), "{bad}");
+        }
     }
 
     /// A bad group changes nothing: its members stand alone.

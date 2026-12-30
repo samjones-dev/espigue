@@ -1209,7 +1209,7 @@ fn find_words(text: &str, words: &str) -> Vec<usize> {
 ///
 /// With `skip_names`, digits that belong to a name are left out: the 8 in
 /// "GSM8K" and the 2 in "Llama-2" say nothing that a quote must show.
-pub(crate) fn numbers(text: &str, skip_names: bool) -> HashSet<String> {
+fn numbers(text: &str, skip_names: bool) -> HashSet<String> {
     let chars: Vec<char> = text.chars().collect();
     let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
     let mut found = HashSet::new();
