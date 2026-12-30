@@ -120,14 +120,6 @@ fn topicality_enabled() -> bool {
         .unwrap_or(true)
 }
 
-/// Fold two optional degradation reasons with `"; "`.
-fn fold_reason(a: Option<String>, b: Option<String>) -> Option<String> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-        (a, b) => a.or(b),
-    }
-}
-
 // ── Public surface ──────────────────────────────────────────────────────────
 
 /// Retrieval scope for a review run.
@@ -3210,17 +3202,6 @@ mod tests {
         assert_eq!(seeds, opts.seed_papers);
         let ids: Vec<String> = serde_json::from_str(&rec.panel_source_ids).unwrap();
         assert_eq!(ids, panel_ids);
-    }
-
-    #[test]
-    fn fold_reason_joins_with_separator() {
-        assert_eq!(
-            fold_reason(Some("a".into()), Some("b".into())),
-            Some("a; b".into())
-        );
-        assert_eq!(fold_reason(Some("a".into()), None), Some("a".into()));
-        assert_eq!(fold_reason(None, Some("b".into())), Some("b".into()));
-        assert_eq!(fold_reason(None, None), None);
     }
 
     // ── Resume (B4) ────────────────────────────────────────────────────────
