@@ -705,6 +705,20 @@ async fn log_text_held(
     emit_text_held(run_id, step, &kinds, quotes.as_deref());
 }
 
+/// One "text held" line: its step, then papers and, for a step that checked
+/// quotes, quotes verified and rejected, each as abstract only, full text, none.
+#[cfg(test)]
+type TextHeldLine = (String, [usize; 3], Option<[(usize, usize); 3]>);
+
+#[cfg(test)]
+thread_local! {
+    /// The "text held" lines logged on this thread. A test cannot read them from
+    /// a tracing subscriber: with parallel tests, tracing may cache a log call
+    /// as unused.
+    static TEXT_HELD_LINES: std::cell::RefCell<Vec<TextHeldLine>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The one place that writes the "text held" line, so its fields stay the same.
 /// The quote fields are left out for a step that has no quotes to check.
 fn emit_text_held(
@@ -716,6 +730,13 @@ fn emit_text_held(
     use search::TextHeld::{AbstractOnly, FullText, None as NoText};
     let n_papers = |kind| papers.iter().filter(|k| **k == kind).count();
     let n_quotes = |kind, ok| quotes.map(|q| q.iter().filter(|x| **x == (kind, ok)).count());
+    #[cfg(test)]
+    TEXT_HELD_LINES.with_borrow_mut(|lines| {
+        let kinds = [AbstractOnly, FullText, NoText];
+        let checked = |kind| (n_quotes(kind, true).unwrap(), n_quotes(kind, false).unwrap());
+        let checked = quotes.map(|_| kinds.map(checked));
+        lines.push((step.to_string(), kinds.map(n_papers), checked));
+    });
     tracing::info!(
         target: "ttd_perf",
         run_id = %run_id,
@@ -3834,13 +3855,7 @@ mod tests {
         let panel = panel_from_source_ids(&ctx.lit_pool, &ids).await.unwrap();
         let opts = ReviewOptions { scope: Scope::CorpusOnly, ..ReviewOptions::default() };
 
-        let log = dir.path().join("run.log");
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(std::fs::File::create(&log).unwrap()))
-            .finish();
-
-        let run = run_engine_and_finish(
+        let result = run_engine_and_finish(
             &ctx,
             "question",
             &opts,
@@ -3850,35 +3865,19 @@ mod tests {
             ResumeState::default(),
             PreNotices::default(),
             std::time::Instant::now(),
-        );
-        let result = tracing::instrument::WithSubscriber::with_subscriber(run, subscriber)
-            .await
-            .unwrap();
+        )
+        .await
+        .unwrap();
 
-        let log = std::fs::read_to_string(log).unwrap();
-        let held: std::collections::BTreeSet<&str> = log
-            .lines()
-            .filter(|l| l.contains("ttd_perf: text held"))
-            .map(|l| l.split_once("step=").unwrap().1)
-            .collect();
-        let kinds = "abstract_only=8 full_text=1 no_text=0";
-        let quotes = |abstract_only, full_text| {
-            format!(
-                "abstract_only_quotes_verified={} abstract_only_quotes_rejected={} \
-                 full_text_quotes_verified={full_text} full_text_quotes_rejected=0 \
-                 no_text_quotes_verified=0 no_text_quotes_rejected=0",
-                abstract_only,
-                1 - abstract_only,
-            )
-        };
+        let held: std::collections::BTreeSet<_> = TEXT_HELD_LINES.take().into_iter().collect();
         let want = [
-            format!("\"gap\" papers=9 {kinds}"),
-            format!("\"graph\" papers=9 {kinds} {}", quotes(1, 1)),
-            "\"panel\" papers=2 abstract_only=1 full_text=1 no_text=0".to_string(),
-            format!("\"review\" papers=2 abstract_only=1 full_text=1 no_text=0 {}", quotes(0, 1)),
-            format!("\"store\" papers=9 {kinds}"),
+            ("gap", [8, 1, 0], None),
+            ("graph", [8, 1, 0], Some([(1, 0), (1, 0), (0, 0)])),
+            ("panel", [1, 1, 0], None),
+            ("review", [1, 1, 0], Some([(0, 1), (1, 0), (0, 0)])),
+            ("store", [8, 1, 0], None),
         ];
-        assert_eq!(held.into_iter().collect::<Vec<_>>(), want);
+        assert_eq!(held.into_iter().collect::<Vec<_>>(), want.map(|(s, p, q)| (s.to_string(), p, q)));
 
         let prompts = executor.0.lock().unwrap();
         assert!(!prompts.is_empty(), "the gap must reach a prompt");
