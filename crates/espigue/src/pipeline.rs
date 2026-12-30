@@ -1518,6 +1518,7 @@ pub async fn run_review(
     // Both yield `(fused_hits, fusion_notice, topicality_notice, seed_notice)`
     // with non-empty `fused_hits` (each path returns a degraded result early on
     // an empty panel). Stage-1/2 gap-fill runs identically afterwards.
+    let mut gate_failure: Option<String> = None;
     let (fused_hits, fusion_notice, topicality_notice, seed_notice) = if !opts.seed_papers.is_empty()
     {
         let (seed_hits, failures) = crate::seed::resolve_seeds(&opts.seed_papers, ctx).await;
@@ -1640,13 +1641,21 @@ pub async fn run_review(
         await_promotions(promotion_handles, &run_id).await;
 
         // Lever A: topicality gate (LLM, binary drop).
+        let n_found = fused_hits.len();
         let (fused_hits, topicality_notice) = if topicality_enabled() {
             topicality_gate(&executor, &trimmed, fused_hits, model).await
         } else {
             (fused_hits, None)
         };
 
-        (fused_hits, fusion_notice, topicality_notice, None)
+        // The gate speaks when it drops papers. When it speaks and dropped none, it
+        // failed, and off-topic papers may have come through: that is a loss.
+        if fused_hits.len() == n_found {
+            gate_failure = topicality_notice;
+            (fused_hits, fusion_notice, None, None)
+        } else {
+            (fused_hits, fusion_notice, topicality_notice, None)
+        }
     };
 
     let build_panel_start = std::time::Instant::now();
@@ -1725,6 +1734,7 @@ pub async fn run_review(
 
     let pre_notices = PreNotices {
         fusion: fusion_notice,
+        gate_failure,
         topicality: topicality_notice,
         seed: seed_notice,
         resumed: None,
@@ -1756,6 +1766,8 @@ pub async fn run_review(
 struct PreNotices {
     /// Three-lane fusion degradation (partial sources).
     fusion: Option<String>,
+    /// The topicality gate failed, so nothing was screened out.
+    gate_failure: Option<String>,
     /// Topicality-gate outcome worth surfacing.
     topicality: Option<String>,
     /// Seed-paper resolution failures.
@@ -1935,6 +1947,7 @@ async fn run_engine_and_finish(
     let checkpoint_store = Arc::new(SqliteCheckpointStore::new((*ctx.lit_pool).clone()));
     let PreNotices {
         fusion: fusion_notice,
+        gate_failure,
         topicality: topicality_notice,
         seed: seed_notice,
         resumed: resumed_notice,
@@ -2135,6 +2148,9 @@ async fn run_engine_and_finish(
         tracing::warn!(run_id = %run_id, error = %e, "synthesize: paper count query failed");
     })
     .ok();
+
+    // The gate runs before the engine, so its failure comes first.
+    engine_degradations.splice(0..0, gate_failure);
 
     // Compose the final notice.
     let (degraded, notice) = if run_degraded {
@@ -2599,6 +2615,82 @@ mod tests {
         assert!(!r.notice.contains("match no paper"), "{}", r.notice);
         assert_eq!(r.quoted_citations, (1, 2));
         assert!(r.review_markdown.contains("(a.pdf (2); a.pdf†)"), "{}", r.review_markdown);
+    }
+
+    /// The whole way: the gate fails, the run dies, and the resumed review still
+    /// says that nothing was screened. Everything else about the run is clean.
+    #[tokio::test]
+    async fn a_failed_gate_is_still_reported_after_a_resume() {
+        struct Flat;
+        #[async_trait::async_trait]
+        impl base::EmbeddingService for Flat {
+            async fn embed(&self, _: &str, _: EmbeddingTask) -> base::AlzinaResult<Vec<f32>> {
+                Ok(vec![0.5; 8])
+            }
+            async fn embed_batch(
+                &self,
+                texts: &[String],
+                _: EmbeddingTask,
+            ) -> base::AlzinaResult<Vec<Vec<f32>>> {
+                Ok(vec![vec![0.5; 8]; texts.len()])
+            }
+            fn dimensions(&self) -> usize {
+                8
+            }
+        }
+        struct Down;
+        #[async_trait::async_trait]
+        impl AgentExecutor for Down {
+            async fn execute(
+                &self,
+                _: &base::identity::AgentId,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> base::AlzinaResult<String> {
+                Err(base::error::AlzinaError::Orchestration("HTTP 503".into()))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        for (name, text) in [("thaw.md", "Permafrost releases methane. "), ("food.md", "Cans keep food. ")] {
+            std::fs::write(docs.join(name), text.repeat(40)).unwrap();
+        }
+        let db = dir.path().join("t.db");
+        let mut cfg = crate::context::ContextConfig::new(&db, "unused".into());
+        cfg.embedding_dim = 8;
+        cfg.rerank_model = None;
+        let mut ctx = LitContext::open(cfg).await.unwrap();
+        ctx.embedder = Arc::new(Flat);
+        ctx.executor = Arc::new(Down);
+        assert_eq!(crate::ingest::ingest_dir(&docs, &ctx).await.unwrap().files_ingested, 2);
+        let opts = ReviewOptions {
+            scope: Scope::CorpusOnly,
+            embedding_dim: 8,
+            ..ReviewOptions::default()
+        };
+        let died = run_review("Does permafrost release methane?", &opts, &ctx).await.unwrap();
+        assert!(died.synthesis_yaml.is_empty() && died.degraded, "{}", died.notice);
+
+        // Stand in for the stages that a second try would finish.
+        let store = SqliteCheckpointStore::new((*ctx.lit_pool).clone());
+        let graph = ArgumentationGraph::new("s", "r", "q", "m", "v3");
+        let synthesis = SynthesisArtifact::new("s", "r", "q", "m", "v3");
+        for (stage, payload) in [
+            ("graph", serde_json::to_string(&graph).unwrap()),
+            ("synthesis", serde_json::to_string(&synthesis).unwrap()),
+            ("narrative", "\"## Introduction\"".to_string()),
+        ] {
+            let version = orchestration::ttd::artifact::code_version();
+            store.save_stage(&died.run_id, stage, &payload, &version).await.unwrap();
+        }
+        let r = resume_review(&died.run_id, &ctx).await.unwrap();
+        assert!(r.degraded, "{}", r.notice);
+        assert!(r.notice.starts_with("⚠ Synthesis degraded: topicality gate unavailable"), "{}", r.notice);
+        for file in [&r.review_markdown, &r.synthesis_yaml] {
+            assert!(file.contains("all sources kept"), "{file}");
+        }
     }
 
     const ONE_CLAIM: &str = "- text: It helps.
