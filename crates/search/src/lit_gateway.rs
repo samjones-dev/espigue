@@ -243,6 +243,9 @@ pub struct GatewaySnapshot {
 
 /// Tries at the full text of one paper in a run.
 const FULLTEXT_TRIES: u32 = 2;
+/// A failure this soon after the last one tells of the same outage, not of the
+/// paper, and does not count.
+const FULLTEXT_OUTAGE: Duration = Duration::from_secs(180);
 
 /// Searches a run wanted from one service, and how many got no answer. Also
 /// used for the papers it wanted to save.
@@ -322,8 +325,9 @@ pub struct LitGateway {
     tallies: StdMutex<HashMap<Endpoint, SearchTally>>,
     /// Each paper the run wanted to save, and whether it is saved by now.
     saves: StdMutex<HashMap<String, bool>>,
-    /// Failed tries at the full text of each paper.
-    fulltext_failures: StdMutex<HashMap<String, u32>>,
+    /// Failed tries at the full text of each paper, and when the last one that
+    /// counted was.
+    fulltext_failures: StdMutex<HashMap<String, (u32, tokio::time::Instant)>>,
     /// arXiv searches answered this run.
     pub arxiv_searches: SearchMemo<crate::arxiv::ArxivResult>,
     /// Semantic Scholar searches answered this run, shared by Stage 0 and the
@@ -520,13 +524,25 @@ impl LitGateway {
 
     /// Note that a try at the full text of a paper failed.
     pub fn record_fulltext_failure(&self, paper_id: &str) {
-        *self.fulltext_failures.lock().unwrap().entry(paper_id.to_string()).or_default() += 1;
+        let now = tokio::time::Instant::now();
+        let mut failures = self.fulltext_failures.lock().unwrap();
+        let (n, counted_at) = failures.entry(paper_id.to_string()).or_insert((0, now));
+        if *n == 0 || now.duration_since(*counted_at) >= FULLTEXT_OUTAGE {
+            (*n, *counted_at) = (*n + 1, now);
+        }
     }
 
-    /// Whether the full text of a paper failed [`FULLTEXT_TRIES`] times. Each try
+    /// Note that a paper has no full text to fetch, so that it is not tried again.
+    pub fn record_no_fulltext(&self, paper_id: &str) {
+        let settled = (FULLTEXT_TRIES, tokio::time::Instant::now());
+        self.fulltext_failures.lock().unwrap().insert(paper_id.to_string(), settled);
+    }
+
+    /// Whether the full text of a paper failed [`FULLTEXT_TRIES`] times, minutes
+    /// apart, or there is none. Each try
     /// spends a budget slot that another paper could use.
     pub fn fulltext_given_up(&self, paper_id: &str) -> bool {
-        self.fulltext_failures.lock().unwrap().get(paper_id).is_some_and(|n| *n >= FULLTEXT_TRIES)
+        self.fulltext_failures.lock().unwrap().get(paper_id).is_some_and(|(n, _)| *n >= FULLTEXT_TRIES)
     }
 
     /// Whether the run has made every call it may make to `endpoint`.

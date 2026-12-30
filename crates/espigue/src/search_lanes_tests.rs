@@ -1371,21 +1371,60 @@ async fn asked_for_full_text(r: &Rig) -> Vec<String> {
     requests.iter().filter_map(|q| q.url.path().strip_prefix("/abs/").map(String::from)).collect()
 }
 
-/// A full text that failed twice is not asked for again, and the slots it would
-/// have used go to another paper.
-#[tokio::test]
-async fn a_full_text_that_failed_twice_is_left_alone() {
-    let mut r = rig(0).await;
-    r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(0, 3, 0, 0, true));
+/// Every page answers with `status` from now on.
+async fn pages_answer(r: &Rig, status: u16) {
     Mock::given(wiremock::matchers::path_regex("^/abs/"))
-        .respond_with(ResponseTemplate::new(500))
+        .respond_with(ResponseTemplate::new(status))
         .mount(&r.arxiv)
         .await;
-    for _ in 0..5 {
+}
+
+async fn minutes_pass(n: u64) {
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(n * 60)).await;
+    tokio::time::resume();
+}
+
+/// Two failures close together tell of one outage, and the paper is tried
+/// again. One that fails again minutes later is left alone.
+#[tokio::test]
+async fn a_full_text_is_left_alone_after_two_failures_minutes_apart() {
+    let mut r = rig(0).await;
+    r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(0, 9, 0, 0, true));
+    let paper = ["arxiv:2401.00001"];
+    pages_answer(&r, 500).await;
+    fetch_full_texts(&r, &paper).await;
+    fetch_full_texts(&r, &paper).await;
+    minutes_pass(4).await;
+    fetch_full_texts(&r, &paper).await;
+    assert_eq!(asked_for_full_text(&r).await.len(), 3, "an outage does not rule a paper out");
+    minutes_pass(4).await;
+    fetch_full_texts(&r, &paper).await;
+    assert_eq!(asked_for_full_text(&r).await.len(), 3, "failed twice, minutes apart");
+}
+
+async fn seed_paper(ctx: &LitContext, id: &str) {
+    sqlx::query(
+        "INSERT INTO papers (paper_id, source, title, abstract, url, authors, fetched_at) \
+         VALUES (?, 'arxiv', 'T', 'text', '', '[]', '')",
+    )
+    .bind(id)
+    .execute(ctx.lit_pool.as_ref())
+    .await
+    .unwrap();
+}
+
+/// A page that is not there will not come, so it is asked for once.
+#[tokio::test]
+async fn a_missing_page_is_asked_for_once() {
+    let mut r = rig(0).await;
+    r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(0, 9, 0, 0, true));
+    seed_paper(&r.ctx, "arxiv:2401.00001").await;
+    pages_answer(&r, 404).await;
+    for _ in 0..3 {
         fetch_full_texts(&r, &["arxiv:2401.00001"]).await;
     }
-    fetch_full_texts(&r, &["arxiv:2401.00002"]).await;
-    assert_eq!(asked_for_full_text(&r).await, ["2401.00001", "2401.00001", "2401.00002"]);
+    assert_eq!(asked_for_full_text(&r).await.len(), 1);
 }
 
 /// The review tells why it had only the abstract of the paper it cites. A page

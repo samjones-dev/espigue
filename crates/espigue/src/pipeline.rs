@@ -1002,9 +1002,25 @@ async fn run_fusion_with_live_queries(
 /// Note a try at a full text that did not end in one. The promotion itself only
 /// logs a failure and sets the status of the paper.
 async fn note_fulltext_try(pool: &sqlx::SqlitePool, gateway: &search::LitGateway, paper_id: &str) {
-    if !search::has_fulltext(pool, paper_id).await.unwrap_or(false) {
-        gateway.record_fulltext_failure(paper_id);
+    if search::has_fulltext(pool, paper_id).await.unwrap_or(false) {
+        return;
     }
+    match fulltext_status(pool, paper_id).await.as_deref() {
+        Some("unavailable") => gateway.record_no_fulltext(paper_id),
+        _ => gateway.record_fulltext_failure(paper_id),
+    }
+}
+
+/// How the last try at the full text of a paper ended, as the store has it.
+async fn fulltext_status(pool: &sqlx::SqlitePool, paper_id: &str) -> Option<String> {
+    sqlx::query_scalar::<_, Option<String>>("SELECT fulltext_status FROM papers WHERE paper_id = ?")
+        .bind(paper_id)
+        .fetch_optional(pool)
+        .await
+        .inspect_err(|e| tracing::warn!(%paper_id, error = %e, "full-text status not read"))
+        .ok()
+        .flatten()
+        .flatten()
 }
 
 /// Spawn background full-text promotion for each hit: ar5iv HTML for `arxiv:*`,
@@ -2463,16 +2479,7 @@ fn partial_coverage_note(n_fulltext: usize, n_experts: usize) -> Option<String> 
 async fn count_undownloaded(pool: &sqlx::SqlitePool, cited: &[String]) -> usize {
     let mut n = 0;
     for paper_id in cited {
-        let status = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT fulltext_status FROM papers WHERE paper_id = ?",
-        )
-        .bind(paper_id)
-        .fetch_optional(pool)
-        .await
-        .inspect_err(|e| tracing::warn!(%paper_id, error = %e, "full-text status not read"))
-        .ok()
-        .flatten()
-        .flatten();
+        let status = fulltext_status(pool, paper_id).await;
         let wanted = matches!(status.as_deref(), Some("failed" | "pending"));
         // An earlier run may have the full text, and a later try have failed.
         n += usize::from(wanted && !search::has_fulltext(pool, paper_id).await.unwrap_or(false));
