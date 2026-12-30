@@ -1183,13 +1183,10 @@ fn parse_narrative_statements(
 
     let mut statements = Vec::new();
 
-    // Split on sentence boundaries (simple heuristic — `.`, `!`, `?` + space)
-    for sentence in narrative.split_inclusive(|c| c == '.' || c == '!' || c == '?') {
-        let sentence = sentence.trim();
-        if sentence.is_empty() {
-            continue;
-        }
-
+    for sentence in prose_blocks(narrative)
+        .iter()
+        .flat_map(|block| split_sentences(block))
+    {
         // Extract [Cx] markers from this sentence
         let mut claim_refs = Vec::new();
         let mut i = 0;
@@ -1219,7 +1216,7 @@ fn parse_narrative_statements(
 
         if !claim_refs.is_empty() {
             statements.push(NarrativeStatement {
-                text: sentence.to_string(),
+                text: sentence,
                 claim_refs,
                 expert_refs: vec![], // Phase 25 wires expert_refs from claim sources
             });
@@ -1227,6 +1224,102 @@ fn parse_narrative_statements(
     }
 
     statements
+}
+
+/// Cut markdown into blocks of running prose, one string per paragraph or list
+/// item. Heading lines are dropped, list marks removed and soft line breaks
+/// joined, so no sentence can run across any of them.
+fn prose_blocks(markdown: &str) -> Vec<String> {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut open = false;
+    for line in markdown.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            open = false;
+            continue;
+        }
+        let item = strip_list_mark(line);
+        if open && item.is_none() {
+            let block = blocks.last_mut().expect("an open block exists");
+            block.push(' ');
+            block.push_str(line);
+        } else {
+            blocks.push(item.unwrap_or(line).to_string());
+        }
+        open = true;
+    }
+    blocks
+}
+
+/// The text after a leading `- `, `* `, `+ ` or `1. `, or `None` when the line
+/// is not a list item.
+fn strip_list_mark(line: &str) -> Option<&str> {
+    let after_digits = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    let rest = if after_digits.len() < line.len() {
+        after_digits.strip_prefix(['.', ')'])?
+    } else {
+        line.strip_prefix(['-', '*', '+'])?
+    };
+    rest.starts_with(' ').then(|| rest.trim_start())
+}
+
+/// Short forms whose full stop does not end a sentence.
+const SHORT_FORMS: [&str; 9] = ["al", "e.g", "i.e", "vs", "cf", "approx", "resp", "dr", "prof"];
+
+/// Split one block into sentences.
+///
+/// `.`, `!` or `?` ends a sentence only when white space and then a capital or
+/// an opening mark follow it, or the block ends. A stop inside a number
+/// ("41.5%") or after a short form ("et al.") does not. When in doubt the text
+/// stays joined: a long statement still traces, a cut one does not.
+pub(crate) fn split_sentences(block: &str) -> Vec<String> {
+    let chars: Vec<char> = block.chars().collect();
+    let mut sentences = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        if !matches!(chars[i], '.' | '!' | '?') {
+            i += 1;
+            continue;
+        }
+        // Closing quotes, brackets and emphasis belong to the sentence they end.
+        let mut end = i + 1;
+        while end < chars.len() && matches!(chars[end], '"' | '”' | '\'' | '’' | ')' | ']' | '*' | '_') {
+            end += 1;
+        }
+        let next = (end..chars.len()).find(|&j| !chars[j].is_whitespace());
+        let boundary = match next {
+            None => true,
+            Some(j) => {
+                j > end
+                    && (chars[j].is_uppercase()
+                        || matches!(chars[j], '"' | '“' | '\'' | '‘' | '(' | '[' | '*' | '_'))
+                    && !(chars[i] == '.' && ends_with_short_form(&chars[start..i]))
+            }
+        };
+        if boundary {
+            sentences.push(chars[start..end].iter().collect::<String>().trim().to_string());
+            start = end;
+        }
+        i = end;
+    }
+    let tail = chars[start..].iter().collect::<String>().trim().to_string();
+    if !tail.is_empty() {
+        sentences.push(tail);
+    }
+    sentences
+}
+
+/// True when the text before a full stop ends in a short form or an initial.
+fn ends_with_short_form(before: &[char]) -> bool {
+    let from = before
+        .iter()
+        .rposition(|c| c.is_whitespace() || matches!(c, '(' | '['))
+        .map_or(0, |p| p + 1);
+    let word: String = before[from..].iter().collect();
+    let last = word.rsplit('.').next().unwrap_or("");
+    SHORT_FORMS.contains(&word.to_lowercase().as_str())
+        || (last.chars().count() == 1 && last.chars().all(char::is_uppercase))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1892,6 +1985,58 @@ mod tests {
         assert!(statements[0].claim_refs.contains(&"C1".to_string()));
         assert!(statements[1].claim_refs.contains(&"C2".to_string()));
         assert!(statements[1].claim_refs.contains(&"C1".to_string()));
+    }
+
+    fn statement_texts(narrative: &str) -> Vec<String> {
+        let mut synthesis = SynthesisArtifact::new("s", "r", "q", "model", "v3");
+        synthesis.claims = serde_yaml::from_str("[{text: one}, {text: two}]").unwrap();
+        parse_narrative_statements(narrative, &synthesis)
+            .into_iter()
+            .map(|s| s.text)
+            .collect()
+    }
+
+    /// A stop inside a number does not end a sentence.
+    #[test]
+    fn statements_keep_decimal_numbers_whole() {
+        assert_eq!(
+            statement_texts(
+                "Failures run between 41% and 86.7% of the time [C1]. Costs rose 1.5 times [C2]."
+            ),
+            vec![
+                "Failures run between 41% and 86.7% of the time [C1].",
+                "Costs rose 1.5 times [C2].",
+            ]
+        );
+    }
+
+    /// Short forms and initials do not end a sentence.
+    #[test]
+    fn statements_keep_short_forms_whole() {
+        for text in [
+            "Work by Wang et al. (2025) agrees [C1].",
+            "Some designs, e.g. Raft, need a leader [C1].",
+            "Rules by J. Smith apply in the U.S. Senate [C1].",
+        ] {
+            assert_eq!(statement_texts(text), vec![text]);
+        }
+    }
+
+    /// Headings, list marks, line breaks and bold lead-ins stay out of statements.
+    #[test]
+    fn statements_leave_markdown_structure_behind() {
+        assert_eq!(
+            statement_texts(
+                "## Roles\n\nThe simplest claim\nholds [C1].\n\n**A lead-in.** Then the point [C2].\n\
+                 - An item [C1].\n2. A numbered item [C2]"
+            ),
+            vec![
+                "The simplest claim holds [C1].",
+                "Then the point [C2].",
+                "An item [C1].",
+                "A numbered item [C2]",
+            ]
+        );
     }
 
     // ── Task 2 tests: PromptProfile threading ─────────────────────────────────

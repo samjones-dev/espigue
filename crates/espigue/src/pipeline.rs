@@ -15,7 +15,9 @@ use base::EmbeddingTask;
 use orchestration::{
     ttd::{
         artifact::{ArgumentationGraph, SynthesisArtifact},
-        citations::{apply_author_year_citations, PaperMeta},
+        citations::{apply_author_year_citations, count_quoted, PaperMeta},
+        emit::{emit_review, Models, ReviewHeader, RunInfo, RunSettings},
+        review::render_review,
         engine::{decode_checkpoint_payload, run_engine_with_bib, EngineConfig, ResumeState},
         retrieval::{CallbackLitSearch, LitRetriever, RetrievalPolicy},
         term_sheet::PromptProfile,
@@ -183,12 +185,16 @@ impl Default for ReviewOptions {
 pub struct ReviewResult {
     /// YAML-serialised `SynthesisArtifact` with full provenance.
     pub synthesis_yaml: String,
+    /// The review as markdown: `review.md`, the file a person reads.
+    pub review_markdown: String,
     /// Markdown rendering of the Stage-1 argumentation graph.
     pub graph_markdown: String,
     /// Generated run identifier (UUID).
     pub run_id: String,
-    /// Deduped rows written to `synthesis_bibliography` for this run.
-    pub bib_count: usize,
+    /// Papers this run took passages from. `None` when they could not be counted.
+    pub papers_collected: Option<usize>,
+    /// Claim and paper pairs with a checked quote, out of all such pairs.
+    pub quoted_citations: (usize, usize),
     /// Final narrative text (empty on degraded paths that never synthesised).
     pub narrative: String,
     /// When true, the result is a partial/degraded synthesis.
@@ -363,9 +369,11 @@ fn refused_before_review(run_id: String, error: &base::error::AlzinaError) -> Re
     tracing::warn!(run_id = %run_id, error = %error, "synthesize: account refused before the review");
     ReviewResult {
         synthesis_yaml: String::new(),
+        review_markdown: String::new(),
         graph_markdown: String::new(),
         run_id,
-        bib_count: 0,
+        papers_collected: Some(0),
+        quoted_citations: (0, 0),
         narrative: String::new(),
         degraded: true,
         notice: format!(
@@ -1463,7 +1471,14 @@ async fn fetch_paper_meta(
         Ok(rows) => {
             for (paper_id, title, year, authors_json, url) in rows {
                 let authors: Vec<String> = serde_json::from_str(&authors_json).unwrap_or_default();
-                map.insert(paper_id, PaperMeta { authors, year, title, url });
+                // The stored text decides: the label can say "indexed" for an abstract.
+                let full_text = search::has_fulltext(pool, &paper_id)
+                    .await
+                    .inspect_err(|e| {
+                        tracing::warn!(paper_id = %paper_id, error = %e, "full text check failed");
+                    })
+                    .ok();
+                map.insert(paper_id, PaperMeta { authors, year, title, url, full_text });
             }
         }
         Err(e) => {
@@ -1474,6 +1489,55 @@ async fn fetch_paper_meta(
         }
     }
     map
+}
+
+/// Names to publish for papers added from disk: `(stored id, public id)`.
+///
+/// A stored id holds the path below the folder that was added, such as
+/// `local:Client/2026/plan.pdf`. Folder names are private, so only the file name
+/// goes out. Files that share a name are numbered. Longest ids come first, so
+/// that no id is replaced inside a longer one.
+async fn public_local_ids(pool: &sqlx::SqlitePool) -> anyhow::Result<Vec<(String, String)>> {
+    let stored: Vec<String> =
+        sqlx::query_scalar("SELECT paper_id FROM papers WHERE source = 'local' ORDER BY paper_id")
+            .fetch_all(pool)
+            .await?;
+    let mut used: std::collections::BTreeSet<String> =
+        stored.iter().filter(|id| !id.contains(['/', '\\'])).cloned().collect();
+    let mut ids = Vec::new();
+    for id in stored.into_iter().filter(|id| id.contains(['/', '\\'])) {
+        let name = id.rsplit(['/', '\\']).next().unwrap_or_default();
+        let public = (1..)
+            .map(|n| if n == 1 { format!("local:{name}") } else { format!("local:{name} ({n})") })
+            .find(|candidate| !used.contains(candidate))
+            .expect("numbers do not run out");
+        used.insert(public.clone());
+        ids.push((id, public));
+    }
+    ids.sort_by_key(|(id, _)| std::cmp::Reverse(id.len()));
+    Ok(ids)
+}
+
+fn replace_ids(text: &str, ids: &[(String, String)]) -> String {
+    ids.iter().fold(text.to_string(), |text, (stored, public)| text.replace(stored, public))
+}
+
+/// `synthesis` with every stored id, in any of its texts, replaced.
+fn with_public_ids(
+    synthesis: &SynthesisArtifact,
+    ids: &[(String, String)],
+) -> anyhow::Result<SynthesisArtifact> {
+    fn walk(value: &mut serde_json::Value, ids: &[(String, String)]) {
+        match value {
+            serde_json::Value::String(text) => *text = replace_ids(text, ids),
+            serde_json::Value::Array(items) => items.iter_mut().for_each(|v| walk(v, ids)),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(|v| walk(v, ids)),
+            _ => {}
+        }
+    }
+    let mut value = serde_json::to_value(synthesis)?;
+    walk(&mut value, ids);
+    Ok(serde_json::from_value(value)?)
 }
 
 // ── Orchestration ──────────────────────────────────────────────────────────
@@ -1529,6 +1593,7 @@ pub async fn run_review(
     // Both yield `(fused_hits, fusion_notice, topicality_notice, seed_notice)`
     // with non-empty `fused_hits` (each path returns a degraded result early on
     // an empty panel). Stage-1/2 gap-fill runs identically afterwards.
+    let mut gate_failure: Option<String> = None;
     let (fused_hits, fusion_notice, topicality_notice, seed_notice) = if !opts.seed_papers.is_empty()
     {
         let (seed_hits, failures) = crate::seed::resolve_seeds(&opts.seed_papers, ctx).await;
@@ -1556,9 +1621,11 @@ pub async fn run_review(
             tracing::warn!(run_id = %run_id, "synthesize: no seed papers resolved — degraded");
             return Ok(ReviewResult {
                 synthesis_yaml: String::new(),
+                review_markdown: String::new(),
                 graph_markdown: String::new(),
                 run_id,
-                bib_count: 0,
+                papers_collected: Some(0),
+                quoted_citations: (0, 0),
                 narrative: String::new(),
                 degraded: true,
                 notice,
@@ -1637,9 +1704,11 @@ pub async fn run_review(
             tracing::warn!(run_id = %run_id, reason = %notice, "synthesize: empty panel — degraded");
             return Ok(ReviewResult {
                 synthesis_yaml: String::new(),
+                review_markdown: String::new(),
                 graph_markdown: String::new(),
                 run_id,
-                bib_count: 0,
+                papers_collected: Some(0),
+                quoted_citations: (0, 0),
                 narrative: String::new(),
                 degraded: true,
                 notice: notice_msg,
@@ -1650,6 +1719,7 @@ pub async fn run_review(
         await_promotions(promotion_handles, &run_id).await;
 
         // Lever A: topicality gate (LLM, binary drop).
+        let n_found = fused_hits.len();
         let (fused_hits, topicality_notice) = if topicality_enabled() {
             match topicality_gate(&executor, &trimmed, fused_hits, model).await {
                 Ok(screened) => screened,
@@ -1659,7 +1729,14 @@ pub async fn run_review(
             (fused_hits, None)
         };
 
-        (fused_hits, fusion_notice, topicality_notice, None)
+        // The gate speaks when it drops papers. When it speaks and dropped none, it
+        // failed, and off-topic papers may have come through: that is a loss.
+        if fused_hits.len() == n_found {
+            gate_failure = topicality_notice;
+            (fused_hits, fusion_notice, None, None)
+        } else {
+            (fused_hits, fusion_notice, topicality_notice, None)
+        }
     };
 
     let build_panel_start = std::time::Instant::now();
@@ -1673,9 +1750,11 @@ pub async fn run_review(
             tracing::warn!(run_id = %run_id, error = %e, "synthesize: build_panel failed");
             return Ok(ReviewResult {
                 synthesis_yaml: String::new(),
+                review_markdown: String::new(),
                 graph_markdown: String::new(),
                 run_id,
-                bib_count: 0,
+                papers_collected: Some(0),
+                quoted_citations: (0, 0),
                 narrative: String::new(),
                 degraded: true,
                 notice,
@@ -1698,9 +1777,11 @@ pub async fn run_review(
         tracing::warn!(run_id = %run_id, "synthesize: panel empty after build_panel");
         return Ok(ReviewResult {
             synthesis_yaml: String::new(),
+            review_markdown: String::new(),
             graph_markdown: String::new(),
             run_id,
-            bib_count: 0,
+            papers_collected: Some(0),
+            quoted_citations: (0, 0),
             narrative: String::new(),
             degraded: true,
             notice,
@@ -1732,6 +1813,15 @@ pub async fn run_review(
         );
     }
 
+    let pre_notices = PreNotices {
+        fusion: fusion_notice,
+        gate_failure,
+        topicality: topicality_notice,
+        seed: seed_notice,
+        resumed: None,
+    };
+    store_notices(&checkpoint_store, &run_id, &pre_notices).await;
+
     run_engine_and_finish(
         ctx,
         &trimmed,
@@ -1740,11 +1830,7 @@ pub async fn run_review(
         &question_id,
         panel,
         ResumeState::default(),
-        PreNotices {
-            fusion: fusion_notice,
-            topicality: topicality_notice,
-            seed: seed_notice,
-        },
+        pre_notices,
         handler_start,
     )
     .await
@@ -1757,14 +1843,52 @@ pub async fn run_review(
 /// fails) — a flat list cannot reproduce the exact strings. Fresh runs fill
 /// these from the retrieval path; [`resume_review`] passes
 /// `PreNotices::default()` (the retrieval path is skipped on resume).
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct PreNotices {
     /// Three-lane fusion degradation (partial sources).
     fusion: Option<String>,
+    /// The topicality gate failed, so nothing was screened out.
+    gate_failure: Option<String>,
     /// Topicality-gate outcome worth surfacing.
     topicality: Option<String>,
     /// Seed-paper resolution failures.
     seed: Option<String>,
+    /// What a resumed run must say about its restart.
+    resumed: Option<String>,
+}
+
+/// Where the notices from before the engine are kept for a resume: beside the
+/// stage checkpoints, under a name of their own.
+const NOTICES_STAGE: &str = "notices";
+
+/// Keep the notices of the first start. A failure is logged and does not stop the
+/// run: a later resume then says that they were not kept.
+async fn store_notices(store: &SqliteCheckpointStore, run_id: &str, notices: &PreNotices) {
+    let saved = match serde_json::to_string(notices) {
+        Ok(json) => {
+            let version = orchestration::ttd::artifact::code_version();
+            let saved = store.save_stage(run_id, NOTICES_STAGE, &json, &version).await;
+            saved.map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = saved {
+        tracing::warn!(run_id = %run_id, error = %e, "synthesize: start notices not saved");
+    }
+}
+
+/// The notices of the first start, read back for a resume.
+///
+/// A run from before notices were stored has none. The files then say so,
+/// because "no notice" would read as "no loss".
+async fn stored_notices(store: &SqliteCheckpointStore, run_id: &str) -> PreNotices {
+    let stored = load_stage_lenient(store, run_id, NOTICES_STAGE).await;
+    stored.and_then(|cp| serde_json::from_str(&cp.payload).ok()).unwrap_or_else(|| PreNotices {
+        resumed: Some(
+            "this run was resumed, and any losses from its first search were not kept".to_string(),
+        ),
+        ..PreNotices::default()
+    })
 }
 
 /// Cap on engine degradation reasons shown verbatim in the notice; the rest
@@ -1793,6 +1917,79 @@ fn fold_note(degraded: bool, notice: String, note: Option<String>) -> (bool, Str
         Some(n) => (degraded, format!("{notice}; {n}")),
         None => (degraded, notice),
     }
+}
+
+/// What the published review says about its own making.
+fn review_header(
+    question: &str,
+    opts: &ReviewOptions,
+    run_id: &str,
+    top_k: usize,
+    papers_collected: Option<usize>,
+    degraded: bool,
+    notice: &str,
+) -> ReviewHeader {
+    ReviewHeader {
+        question: question.to_string(),
+        run: RunInfo {
+            id: run_id.to_string(),
+            degraded,
+            notice: notice.to_string(),
+            losses: Vec::new(),
+            espigue_version: env!("CARGO_PKG_VERSION").to_string(),
+            papers_collected,
+            settings: RunSettings {
+                profile: prompt_profile_str(opts.profile).to_string(),
+                scope: scope_str(opts.scope).to_string(),
+                top_k,
+                seed_papers: opts.seed_papers.clone(),
+                embedding_model: opts.embedding_model.clone(),
+            },
+        },
+        models: Models {
+            draft: opts.model.clone(),
+            merge: opts.merger_model.clone().unwrap_or_else(|| opts.model.clone()),
+        },
+    }
+}
+
+/// Longest reason that goes into the notice and the files, in characters.
+const MAX_REASON_CHARS: usize = 200;
+
+/// The start of a reason, on one line: up to a JSON or HTML body, or to
+/// [`MAX_REASON_CHARS`].
+fn short_reason(reason: &str) -> String {
+    let line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = line.find(['{', '<']).unwrap_or(line.len());
+    let kept: String = line[..body].chars().take(MAX_REASON_CHARS).collect();
+    let kept = kept.trim_end_matches([' ', ':']);
+    if kept.len() == line.len() { line } else { format!("{kept} …") }
+}
+
+/// Every loss of a run once, in the order the notice gives them.
+fn all_losses(
+    fusion: &Option<String>,
+    engine: &[String],
+    coverage: &Option<String>,
+) -> Vec<String> {
+    let mut losses: Vec<String> = Vec::new();
+    for loss in fusion.iter().chain(engine).chain(coverage) {
+        if !losses.contains(loss) {
+            losses.push(loss.clone());
+        }
+    }
+    losses
+}
+
+/// Note for cited ids that match no stored paper, or `None` when all match.
+fn unknown_papers_note(ids: &[String]) -> Option<String> {
+    (!ids.is_empty()).then(|| {
+        format!(
+            "these cited ids match no paper in the store, so the paper may be miscounted or \
+             wrongly named: {}",
+            ids.join(", ")
+        )
+    })
 }
 
 /// Characters of paper text that one gap search may add to a prompt.
@@ -1854,6 +2051,13 @@ fn unsearchable_abstracts_note(n: usize) -> Option<String> {
     })
 }
 
+/// Note for internal ids left in running prose, or `None` when there are none.
+fn leftover_ids_note(ids: &[String]) -> Option<String> {
+    (!ids.is_empty()).then(|| {
+        format!("the prose still holds internal labels with no meaning to a reader: {}", ids.join(", "))
+    })
+}
+
 fn fold_engine_degradations(
     degraded: bool,
     notice: String,
@@ -1912,8 +2116,10 @@ async fn run_engine_and_finish(
     let checkpoint_store = Arc::new(SqliteCheckpointStore::new((*ctx.lit_pool).clone()));
     let PreNotices {
         fusion: fusion_notice,
+        gate_failure,
         topicality: topicality_notice,
         seed: seed_notice,
+        resumed: resumed_notice,
     } = pre_notices;
 
     match search::text_held_in_store(ctx.lit_pool.as_ref()).await {
@@ -2071,7 +2277,13 @@ async fn run_engine_and_finish(
     // C3: engine-internal degradations (bib-write failures, guard truncations)
     // arrive on the success path — captured here, folded into the notice below.
     let mut engine_degradations: Vec<String> = Vec::new();
-    let (synthesis_yaml, graph_markdown, narrative, run_degraded, run_notice) = match engine_result {
+    // Internal ids the writer left in running prose: a note for the reader.
+    let mut leftover_ids: Vec<String> = Vec::new();
+    // Cited ids with no stored paper: a mistyped id, or a failed lookup.
+    let mut unknown_papers: Vec<String> = Vec::new();
+    // The finished review, serialised once the run's notice is known.
+    let mut published = None;
+    let (engine_yaml, graph_markdown, narrative, run_degraded, run_notice) = match engine_result {
         Ok(mut result) => {
             engine_degradations = std::mem::take(&mut result.degradations);
             let claims = &result.synthesis.claims;
@@ -2082,35 +2294,31 @@ async fn run_engine_and_finish(
                 .map(|q| (q.source.clone(), q.status.as_deref() == Some("verified")))
                 .collect();
             log_text_held(ctx.lit_pool.as_ref(), &run_id, "review", &cited, Some(&quotes)).await;
-            let graph_markdown = result.graph.to_markdown();
+            let public_ids = public_local_ids(ctx.lit_pool.as_ref()).await?;
+            let graph_markdown = replace_ids(&result.graph.to_markdown(), &public_ids);
             let narrative = result.synthesis.narrative.clone();
-            let yaml = match profile {
-                PromptProfile::V2LitReview | PromptProfile::V3LitReviewLong => {
-                    let mut cited: Vec<String> = Vec::new();
-                    for c in &result.synthesis.claims {
-                        for s in &c.sources {
-                            if !cited.contains(s) {
-                                cited.push(s.clone());
-                            }
-                        }
-                    }
-                    let meta = fetch_paper_meta(ctx.lit_pool.as_ref(), &cited).await;
-                    apply_author_year_citations(&mut result.synthesis, &meta);
-                    match result.synthesis.to_yaml() {
-                        Ok(y) => y,
-                        Err(e) => {
-                            tracing::warn!(
-                                run_id = %run_id,
-                                error = %e,
-                                "synthesize: citation re-serialise failed; emitting pre-citation yaml"
-                            );
-                            result.yaml
-                        }
+            let mut cited: Vec<String> = Vec::new();
+            for c in &result.synthesis.claims {
+                for s in &c.sources {
+                    if !cited.contains(s) {
+                        cited.push(s.clone());
                     }
                 }
-                PromptProfile::V1Delphi => result.yaml,
-            };
-            (yaml, graph_markdown, narrative, false, String::new())
+            }
+            let mut meta = fetch_paper_meta(ctx.lit_pool.as_ref(), &cited).await;
+            if !public_ids.is_empty() {
+                result.synthesis = with_public_ids(&result.synthesis, &public_ids)?;
+                result.yaml = result.synthesis.to_yaml()?;
+                meta = meta
+                    .into_iter()
+                    .map(|(id, m)| (replace_ids(&id, &public_ids), m))
+                    .collect();
+            }
+            let citations = apply_author_year_citations(&mut result.synthesis, &meta);
+            leftover_ids = citations.leftover_ids;
+            unknown_papers = citations.unknown_papers;
+            published = Some((result.synthesis, citations.references));
+            (result.yaml, graph_markdown, narrative, false, String::new())
         }
         Err(e) => {
             // B3: mark the run failed so it shows up as resumable. Loud but
@@ -2131,24 +2339,35 @@ async fn run_engine_and_finish(
         }
     };
 
-    // Count bibliography rows for this run_id.
-    let bib_count: usize = match sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM synthesis_bibliography WHERE run_id = ?",
+    // Count the papers behind this run. The table has a row for each passage.
+    let papers_collected: Option<usize> = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(DISTINCT source_id) FROM synthesis_bibliography WHERE run_id = ?",
     )
     .bind(&run_id)
     .fetch_one(ctx.lit_pool.as_ref())
     .await
-    {
-        Ok(n) => n as usize,
-        Err(e) => {
-            tracing::warn!(
-                run_id = %run_id,
-                error = %e,
-                "synthesize: bibliography count query failed — reporting 0 (DB fault)"
-            );
-            0
+    .map(|n| n as usize)
+    .inspect_err(|e| {
+        tracing::warn!(run_id = %run_id, error = %e, "synthesize: paper count query failed");
+    })
+    .ok();
+
+    // The gate runs before the engine, so its failure comes first.
+    engine_degradations.splice(0..0, gate_failure);
+
+    // An error can carry a provider's whole reply. The log keeps it. The notice
+    // and the files get the start.
+    for reason in fusion_notice.iter().chain(&engine_degradations) {
+        if short_reason(reason) != *reason {
+            tracing::warn!(run_id = %run_id, reason = %reason, "synthesize: loss shortened in the files");
         }
-    };
+    }
+    let fusion_notice = fusion_notice.map(|reason| short_reason(&reason));
+    let engine_degradations: Vec<String> =
+        engine_degradations.iter().map(|reason| short_reason(reason)).collect();
+
+    // Every loss, for the YAML. The notice names only the first few.
+    let losses = all_losses(&fusion_notice, &engine_degradations, &coverage_notice);
 
     // Compose the final notice.
     let (degraded, notice) = if run_degraded {
@@ -2173,10 +2392,35 @@ async fn run_engine_and_finish(
     let (degraded, notice) = fold_note(degraded, notice, abstracts_note);
     let (degraded, notice) = fold_note(degraded, notice, topicality_notice);
     let (degraded, notice) = fold_note(degraded, notice, seed_notice);
+    let (degraded, notice) = fold_note(degraded, notice, resumed_notice);
+    let (degraded, notice) = fold_note(degraded, notice, leftover_ids_note(&leftover_ids));
+    let (degraded, notice) = fold_note(degraded, notice, unknown_papers_note(&unknown_papers));
+
+    let (synthesis_yaml, review_markdown) = match &published {
+        None => (engine_yaml, String::new()),
+        Some((synthesis, references)) => {
+            let mut header = review_header(question, opts, &run_id, top_k, papers_collected, degraded, &notice);
+            header.run.losses = losses;
+            let yaml = match profile {
+                PromptProfile::V1Delphi => engine_yaml,
+                _ => emit_review(synthesis, &header, references).unwrap_or_else(|e| {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        error = %e,
+                        "synthesize: citation re-serialise failed; emitting pre-citation yaml"
+                    );
+                    engine_yaml
+                }),
+            };
+            (yaml, render_review(synthesis, &header, references))
+        }
+    };
+
+    let quoted_citations = published.as_ref().map_or((0, 0), |(s, _)| count_quoted(s));
 
     tracing::info!(
         run_id = %run_id,
-        bib_count = bib_count,
+        papers_collected = ?papers_collected,
         degraded = degraded,
         duration_ms = handler_start.elapsed().as_millis() as u64,
         "synthesize: completed"
@@ -2195,9 +2439,11 @@ async fn run_engine_and_finish(
 
     Ok(ReviewResult {
         synthesis_yaml,
+        review_markdown,
         graph_markdown,
         run_id,
-        bib_count,
+        papers_collected,
+        quoted_citations,
         narrative,
         degraded,
         notice,
@@ -2395,7 +2641,10 @@ pub async fn resume_review(run_id: &str, ctx: &LitContext) -> anyhow::Result<Rev
         "resume: run restored — re-entering engine with completed stages skipped"
     );
 
-    let mut result = run_engine_and_finish(
+    let mut pre_notices = stored_notices(&store, run_id).await;
+    pre_notices.resumed = fold_reason(pre_notices.resumed, version_note);
+
+    run_engine_and_finish(
         ctx,
         &record.question,
         &opts,
@@ -2403,19 +2652,10 @@ pub async fn resume_review(run_id: &str, ctx: &LitContext) -> anyhow::Result<Rev
         &record.question_id,
         panel,
         resume,
-        PreNotices::default(),
+        pre_notices,
         handler_start,
     )
-    .await?;
-
-    if let Some(note) = version_note {
-        result.notice = if result.notice.is_empty() {
-            note
-        } else {
-            format!("{}; {note}", result.notice)
-        };
-    }
-    Ok(result)
+    .await
 }
 
 /// Finalise a successful run: mark `synthesis_runs.status = "complete"` and
@@ -2540,6 +2780,321 @@ mod tests {
                 "prompt_profile_str({profile:?}) must parse back"
             );
         }
+    }
+
+    /// A question answered from three papers, with every stage already done, so
+    /// that a run goes straight to publishing and calls no model.
+    async fn publish(pre_notices: PreNotices, synthesis: &str) -> ReviewResult {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let mut cfg = crate::context::ContextConfig::new(&db, "unused".into());
+        cfg.rerank_model = None;
+        let ctx = LitContext::open(cfg).await.unwrap();
+        sqlx::query(
+            "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at) VALUES \
+             ('local:Secret/a.pdf', 'local', 'a.pdf', '/Users/me/Secret/a.pdf', '[]', 'now'), \
+             ('local:Other/a.pdf', 'local', 'a.pdf', '/Users/me/Other/a.pdf', '[]', 'now')",
+        )
+        .execute(ctx.lit_pool.as_ref())
+        .await
+        .unwrap();
+        for (id, name) in [("arxiv:p1", "Ann Lee"), ("arxiv:p2", "Bo Roy"), ("arxiv:p3", "Cy Fox")] {
+            sqlx::query(
+                "INSERT INTO papers (paper_id, source, title, url, year, authors, fetched_at) \
+                 VALUES (?, 'arxiv', 'A title', 'https://example.org/' || ?, 2024, ?, 'now')",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(format!("[\"{name}\"]"))
+            .execute(ctx.lit_pool.as_ref())
+            .await
+            .unwrap();
+        }
+        // Four passages from three papers.
+        for (i, id) in ["arxiv:p1", "arxiv:p1", "arxiv:p2", "arxiv:p3"].iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO synthesis_bibliography (run_id, source_id, expert_id, \
+                 quote_normalised, stage, denoise_step, added_at) \
+                 VALUES ('run-1', ?, ?, ?, 'graph', 0, 'now')",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(format!("passage {i}"))
+            .execute(ctx.lit_pool.as_ref())
+            .await
+            .unwrap();
+        }
+        let mut done = SynthesisArtifact::new("s", "r", "q", "small", "v3");
+        done.claims = serde_yaml::from_str(synthesis).unwrap();
+        let mut graph = ArgumentationGraph::new("s", "r", "q", "small", "v3");
+        graph.nodes = serde_yaml::from_str(
+            "[{id: n1, claim: A node., expert_id: 'local:Secret/a.pdf'}]",
+        )
+        .unwrap();
+        #[allow(clippy::needless_update)] // the type may gain fields
+        let resume = ResumeState {
+            graph: Some(graph),
+            synthesis: Some(done),
+            narrative: Some("## Introduction\n\nIt helps [C1].".to_string()),
+            ..ResumeState::default()
+        };
+        run_engine_and_finish(
+            &ctx,
+            "Does it help?",
+            &ReviewOptions { model: "small".into(), ..ReviewOptions::default() },
+            "run-1".to_string(),
+            "q-1",
+            Vec::new(),
+            resume,
+            pre_notices,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Losses from before the engine survive a restart, and a run that never
+    /// stored them says so.
+    #[tokio::test]
+    async fn a_resumed_run_still_reports_its_first_losses() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        search::lit_migrate(&pool, 8).await.unwrap();
+        let store = SqliteCheckpointStore::new(pool);
+        let first = PreNotices { fusion: Some("S2 search failed".into()), ..PreNotices::default() };
+        store_notices(&store, "new", &first).await;
+
+        let r = publish(stored_notices(&store, "new").await, ONE_CLAIM).await;
+        assert!(r.degraded && r.review_markdown.contains("S2 search failed"), "{}", r.notice);
+
+        let r = publish(stored_notices(&store, "old").await, ONE_CLAIM).await;
+        for file in [&r.review_markdown, &r.synthesis_yaml] {
+            assert!(file.contains("losses from its first search were not kept"), "{file}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cited_id_with_no_paper_is_reported() {
+        let r = publish(PreNotices::default(), ONE_CLAIM).await;
+        assert!(!r.notice.contains("match no paper"), "{}", r.notice);
+        let typo = ONE_CLAIM.replace("'arxiv:p2'", "'arxiv:p'");
+        let r = publish(PreNotices::default(), &typo).await;
+        assert!(r.notice.contains("match no paper in the store") && r.notice.ends_with(": arxiv:p"));
+        assert!(r.review_markdown.contains(&r.notice), "{}", r.review_markdown);
+    }
+
+    /// A file added from disk is published by its name, never by its folders.
+    #[tokio::test]
+    async fn local_paths_stay_out_of_the_files() {
+        let claims = ONE_CLAIM
+            .replace("'arxiv:p1'", "'local:Secret/a.pdf'")
+            .replace("'arxiv:p2'", "'local:Other/a.pdf'");
+        let r = publish(PreNotices::default(), &claims).await;
+        for file in [&r.review_markdown, &r.synthesis_yaml, &r.graph_markdown] {
+            assert!(!file.contains("Secret") && !file.contains("/Users"), "{file}");
+        }
+        assert!(r.graph_markdown.contains("local:a.pdf"), "{}", r.graph_markdown);
+        assert!(!r.notice.contains("match no paper"), "{}", r.notice);
+        assert_eq!(r.quoted_citations, (1, 2));
+        assert!(r.review_markdown.contains("(a.pdf (2); a.pdf†)"), "{}", r.review_markdown);
+    }
+
+    /// The whole way: the gate fails, the run dies, and the resumed review still
+    /// says that nothing was screened. Everything else about the run is clean.
+    #[tokio::test]
+    async fn a_failed_gate_is_still_reported_after_a_resume() {
+        struct Flat;
+        #[async_trait::async_trait]
+        impl base::EmbeddingService for Flat {
+            async fn embed(&self, _: &str, _: EmbeddingTask) -> base::AlzinaResult<Vec<f32>> {
+                Ok(vec![0.5; 8])
+            }
+            async fn embed_batch(
+                &self,
+                texts: &[String],
+                _: EmbeddingTask,
+            ) -> base::AlzinaResult<Vec<Vec<f32>>> {
+                Ok(vec![vec![0.5; 8]; texts.len()])
+            }
+            fn dimensions(&self) -> usize {
+                8
+            }
+        }
+        struct Down;
+        #[async_trait::async_trait]
+        impl AgentExecutor for Down {
+            async fn execute(
+                &self,
+                _: &base::identity::AgentId,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> base::AlzinaResult<String> {
+                Err(base::error::AlzinaError::Orchestration("HTTP 503".into()))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        for (name, text) in [("thaw.md", "Permafrost releases methane. "), ("food.md", "Cans keep food. ")] {
+            std::fs::write(docs.join(name), text.repeat(40)).unwrap();
+        }
+        let db = dir.path().join("t.db");
+        let mut cfg = crate::context::ContextConfig::new(&db, "unused".into());
+        cfg.embedding_dim = 8;
+        cfg.rerank_model = None;
+        let mut ctx = LitContext::open(cfg).await.unwrap();
+        ctx.embedder = Arc::new(Flat);
+        ctx.executor = Arc::new(Down);
+        assert_eq!(crate::ingest::ingest_dir(&docs, &ctx).await.unwrap().files_ingested, 2);
+        let opts = ReviewOptions {
+            scope: Scope::CorpusOnly,
+            embedding_dim: 8,
+            ..ReviewOptions::default()
+        };
+        let died = run_review("Does permafrost release methane?", &opts, &ctx).await.unwrap();
+        assert!(died.synthesis_yaml.is_empty() && died.degraded, "{}", died.notice);
+
+        // Stand in for the stages that a second try would finish.
+        let store = SqliteCheckpointStore::new((*ctx.lit_pool).clone());
+        let graph = ArgumentationGraph::new("s", "r", "q", "m", "v3");
+        let synthesis = SynthesisArtifact::new("s", "r", "q", "m", "v3");
+        for (stage, payload) in [
+            ("graph", serde_json::to_string(&graph).unwrap()),
+            ("synthesis", serde_json::to_string(&synthesis).unwrap()),
+            ("narrative", "\"## Introduction\"".to_string()),
+        ] {
+            let version = orchestration::ttd::artifact::code_version();
+            store.save_stage(&died.run_id, stage, &payload, &version).await.unwrap();
+        }
+        let r = resume_review(&died.run_id, &ctx).await.unwrap();
+        assert!(r.degraded, "{}", r.notice);
+        assert!(r.notice.starts_with("⚠ Synthesis degraded: topicality gate unavailable"), "{}", r.notice);
+        for file in [&r.review_markdown, &r.synthesis_yaml] {
+            assert!(file.contains("all sources kept"), "{file}");
+        }
+    }
+
+    /// The notice stops at a few losses. The files give them all.
+    #[tokio::test]
+    async fn every_loss_reaches_the_files() {
+        let engine: Vec<String> = [1, 2, 3, 4, 5, 6, 6].map(|n| format!("draft {n} failed")).into();
+        let losses = all_losses(&Some("S2 failed".into()), &engine, &Some("abstracts only".into()));
+        assert_eq!(losses.len(), 8);
+        assert_eq!((losses[0].as_str(), losses[6].as_str()), ("S2 failed", "draft 6 failed"));
+
+        let lost = PreNotices {
+            fusion: Some("S2 failed".into()),
+            gate_failure: Some("gate down".into()),
+            ..PreNotices::default()
+        };
+        let r = publish(lost, ONE_CLAIM).await;
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&r.synthesis_yaml).unwrap();
+        assert_eq!(yaml["run"]["losses"][0], "S2 failed");
+        assert_eq!(yaml["run"]["losses"][1], "gate down");
+        // The third is the test's own: its panel is empty.
+        assert_eq!(yaml["run"]["losses"].as_sequence().unwrap().len(), 3);
+        assert!(r.review_markdown.contains("This run reported 3 losses."), "{}", r.review_markdown);
+    }
+
+    #[tokio::test]
+    async fn a_provider_reply_stays_out_of_the_files() {
+        assert_eq!(short_reason("the gate failed"), "the gate failed");
+        assert_eq!(short_reason(&"é".repeat(500)).chars().count(), MAX_REASON_CHARS + 2);
+        let lost = PreNotices {
+            fusion: Some("S2 HTTP 429 Too Many Requests: {\"message\": \"apply for a key\"}".into()),
+            gate_failure: Some("gate: HTTP 502\n<html>bad gateway</html>".into()),
+            ..PreNotices::default()
+        };
+        let r = publish(lost, ONE_CLAIM).await;
+        for file in [&r.review_markdown, &r.synthesis_yaml] {
+            assert!(file.contains("S2 HTTP 429 Too Many Requests …"), "{file}");
+            assert!(file.contains("gate: HTTP 502 …"), "{file}");
+            assert!(!file.contains("apply for a key") && !file.contains("bad gateway"), "{file}");
+        }
+    }
+
+    const ONE_CLAIM: &str = "- text: It helps.
+  sources: ['arxiv:p1', 'arxiv:p2']
+  quotes:
+  - {source: 'arxiv:p1', text: It helps a great deal in every one of the tests, status: verified}
+";
+
+    /// What a run hands to the command line, from the real publishing code.
+    #[tokio::test]
+    async fn a_run_publishes_its_state_and_its_counts() {
+        let lost = PreNotices { fusion: Some("S2 search failed".into()), ..PreNotices::default() };
+        let r = publish(lost, ONE_CLAIM).await;
+        assert!(r.degraded);
+        assert_eq!(r.quoted_citations, (1, 2));
+
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&r.synthesis_yaml).unwrap();
+        assert_eq!(yaml["question"], "Does it help?");
+        assert_eq!(yaml["run"]["degraded"], true);
+        assert!(yaml["run"]["notice"].as_str().unwrap().contains("S2 search failed"));
+        assert_eq!(yaml["run"]["papers_collected"], 3);
+        assert_eq!(yaml["references"][1]["label"], "Roy, 2024");
+
+        assert!(r.review_markdown.starts_with("# Does it help?\n"), "{}", r.review_markdown);
+        for want in ["S2 search failed", "Papers: 3 collected, 2 cited.", "may not support its finding"] {
+            assert!(r.review_markdown.contains(want), "no {want:?} in {}", r.review_markdown);
+        }
+    }
+
+    #[tokio::test]
+    async fn paper_meta_says_which_papers_were_read_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let ctx = LitContext::open(crate::context::ContextConfig::new(&db, "unused".into()));
+        let pool = ctx.await.unwrap().lit_pool;
+        // p2 is labelled as full text, but only its abstract is stored.
+        for (id, status, section) in
+            [("p1", "indexed", "Method"), ("p2", "indexed", "Abstract"), ("p3", "none", "Abstract")]
+        {
+            sqlx::query(
+                "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at, \
+                 fulltext_status) VALUES (?, 'arxiv', 'T', 'u', '[\"Ann Lee\"]', 'now', ?)",
+            )
+            .bind(id)
+            .bind(status)
+            .execute(pool.as_ref())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO lit_chunks (source_type, source_id, chunk_index, content_preview, \
+                 indexed_at, content, paper_id, section) \
+                 VALUES ('arxiv', 'c', 0, 'x', 'now', 'Some text', ?, ?)",
+            )
+            .bind(id)
+            .bind(section)
+            .execute(pool.as_ref())
+            .await
+            .unwrap();
+        }
+        let ids = ["p1", "p2", "p3"].map(str::to_string);
+        let meta = fetch_paper_meta(&pool, &ids).await;
+        assert_eq!(meta["p1"].authors, ["Ann Lee"]);
+        assert_eq!(
+            ids.map(|id| meta[&id].full_text),
+            [Some(true), Some(false), Some(false)]
+        );
+    }
+
+    #[test]
+    fn review_header_names_both_models_and_the_run_state() {
+        let opts = ReviewOptions {
+            model: "small".into(),
+            merger_model: Some("large".into()),
+            ..ReviewOptions::default()
+        };
+        let h = review_header("Why?", &opts, "run-1", 7, Some(40), true, "a lane failed");
+        assert_eq!((h.question.as_str(), h.run.id.as_str()), ("Why?", "run-1"));
+        assert_eq!((h.models.draft.as_str(), h.models.merge.as_str()), ("small", "large"));
+        assert_eq!((h.run.degraded, h.run.notice.as_str()), (true, "a lane failed"));
+        assert_eq!((h.run.settings.top_k, h.run.papers_collected), (7, Some(40)));
+
+        let one_model = ReviewOptions { merger_model: None, ..opts };
+        let h = review_header("Why?", &one_model, "run-1", 7, Some(40), false, "");
+        assert_eq!(h.models.merge, "small");
     }
 
     #[test]
@@ -3046,6 +3601,8 @@ mod tests {
             "9 paper(s) in this store cannot be found by their abstract",
         ] {
             assert!(result.notice.contains(note), "{note:?} is missing: {}", result.notice);
+            assert!(result.review_markdown.contains(note), "{note:?} is not in review.md");
+            assert!(result.synthesis_yaml.contains(note), "{note:?} is not in synthesis.yaml");
         }
     }
 

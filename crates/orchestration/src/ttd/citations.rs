@@ -27,9 +27,11 @@
 //! the caller's responsibility — `apply_author_year_citations` must only run for
 //! `V2LitReview`/`V3LitReviewLong`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ttd::artifact::SynthesisArtifact;
+use crate::ttd::artifact::{Claim, ClaimQuote, SynthesisArtifact};
+use crate::ttd::emit::Reference;
+use crate::ttd::engine::split_sentences;
 
 /// Resolved metadata for one paper, parsed from the `papers` table row.
 ///
@@ -46,6 +48,19 @@ pub struct PaperMeta {
     pub title: Option<String>,
     /// Canonical URL (arxiv abstract link for arxiv sources).
     pub url: Option<String>,
+    /// Whether the store holds the paper's full text (`false`: abstract only).
+    pub full_text: Option<bool>,
+}
+
+/// What citation rendering hands back beside the changed artifact.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Citations {
+    /// One entry per cited paper, in reference-list order.
+    pub references: Vec<Reference>,
+    /// Internal ids still in the prose, for the caller to report.
+    pub leftover_ids: Vec<String>,
+    /// Cited ids that match no stored paper, for the caller to report.
+    pub unknown_papers: Vec<String>,
 }
 
 /// Extract a citation surname from a full author name.
@@ -89,132 +104,427 @@ fn render_author_year(meta: &PaperMeta) -> Option<String> {
     Some(format!("{author_part}, {year}"))
 }
 
-/// Render the inner citation text for one source (no surrounding parentheses).
-/// Falls back to the raw source id when no usable metadata exists.
-fn cite_one(source_id: &str, meta: &BTreeMap<String, PaperMeta>) -> String {
-    meta.get(source_id)
-        .and_then(render_author_year)
-        .unwrap_or_else(|| source_id.to_string())
-}
-
-/// Render a parenthesised citation group for a set of source ids, e.g.
-/// `"(Smith et al., 2021; Jones, 2020)"`. Order follows `source_ids`; duplicate
-/// ids are dropped. Returns `None` when `source_ids` is empty.
-fn cite_group(source_ids: &[String], meta: &BTreeMap<String, PaperMeta>) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    for sid in source_ids {
-        let rendered = cite_one(sid, meta);
-        if !parts.contains(&rendered) {
-            parts.push(rendered);
+/// The papers a review cites: the union of `claim.sources` in first-seen order.
+/// This is the order of the reference list.
+fn cited_sources(synthesis: &SynthesisArtifact) -> Vec<String> {
+    let mut cited: Vec<String> = Vec::new();
+    for source in synthesis.claims.iter().flat_map(|c| &c.sources) {
+        if !cited.contains(source) {
+            cited.push(source.clone());
         }
     }
-    if parts.is_empty() {
+    cited
+}
+
+/// Give each cited paper one label for the whole review, keyed by paper id.
+///
+/// Papers that share an author-year label get "a", "b" and so on, in
+/// reference-list order. A paper with no authors keeps its raw id, so the
+/// citation stays traceable, and a file added from disk goes by its name.
+fn assign_labels(
+    cited: &[String],
+    meta: &BTreeMap<String, PaperMeta>,
+) -> BTreeMap<String, String> {
+    let mut by_label: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+    let mut labels = BTreeMap::new();
+    for sid in cited {
+        match meta.get(sid).and_then(render_author_year) {
+            Some(label) => by_label.entry(label).or_default().push(sid),
+            None => {
+                let label = sid.strip_prefix("local:").unwrap_or(sid);
+                labels.insert(sid.clone(), label.to_string());
+            }
+        }
+    }
+    for (label, sids) in by_label {
+        for (i, sid) in sids.iter().enumerate() {
+            let label = match sids.len() {
+                1 => label.clone(),
+                _ => format!("{label}{}", letter_suffix(i)),
+            };
+            labels.insert((*sid).clone(), label);
+        }
+    }
+    labels
+}
+
+/// 0 → "a", 25 → "z", 26 → "aa".
+fn letter_suffix(i: usize) -> String {
+    let last = char::from(b'a' + (i % 26) as u8);
+    match i / 26 {
+        0 => last.to_string(),
+        n => format!("{}{last}", letter_suffix(n - 1)),
+    }
+}
+
+/// Follows the label of a paper cited with no checked quote behind it.
+pub const CITED_ONLY_MARK: &str = "†";
+
+/// The fewest words a checked quote needs to count as a passage.
+///
+/// In six runs, 22 of 103 checked quotes had 8 words or fewer, such as "However,
+/// no prior system combines", and most of those with 9 were cut off too.
+pub const MIN_QUOTE_WORDS: usize = 10;
+
+/// True when the quote was found in its paper and is long enough to be read on
+/// its own.
+pub(crate) fn is_passage(quote: &ClaimQuote) -> bool {
+    quote.status.as_deref() == Some("verified")
+        && quote.text.split_whitespace().count() >= MIN_QUOTE_WORDS
+}
+
+/// One claim resting on one paper.
+#[derive(Debug, Clone, PartialEq)]
+struct Pair {
+    source: String,
+    /// A quote from this paper, for this claim, was found in the paper's text.
+    quoted: bool,
+}
+
+/// True when `claim` carries a checked passage from `source`.
+pub(crate) fn is_quoted(claim: &Claim, source: &str) -> bool {
+    claim.quotes.iter().any(|q| q.source == source && is_passage(q))
+}
+
+/// The papers one claim cites, without repeats.
+fn pairs_of(claim: &Claim) -> Vec<Pair> {
+    let mut pairs: Vec<Pair> = Vec::new();
+    for source in &claim.sources {
+        if !pairs.iter().any(|p| p.source == *source) {
+            pairs.push(Pair { source: source.clone(), quoted: is_quoted(claim, source) });
+        }
+    }
+    pairs
+}
+
+/// How many claim and paper pairs have a checked quote, out of how many.
+pub fn count_quoted(synthesis: &SynthesisArtifact) -> (usize, usize) {
+    let pairs: Vec<Pair> = synthesis.claims.iter().flat_map(pairs_of).collect();
+    (pairs.iter().filter(|p| p.quoted).count(), pairs.len())
+}
+
+/// Render a parenthesised citation group, e.g.
+/// `"(Smith et al., 2021; Jones, 2020†)"`. Order follows `pairs`. A paper that
+/// comes up for several claims appears once, and counts as quoted if any of
+/// them quotes it. Returns `None` when `pairs` is empty.
+fn cite_group(pairs: &[Pair], labels: &BTreeMap<String, String>) -> Option<String> {
+    let mut papers: Vec<Pair> = Vec::new();
+    for pair in pairs {
+        match papers.iter_mut().find(|p| p.source == pair.source) {
+            Some(seen) => seen.quoted |= pair.quoted,
+            None => papers.push(pair.clone()),
+        }
+    }
+    if papers.is_empty() {
         return None;
     }
+    let parts: Vec<String> = papers
+        .iter()
+        .map(|p| {
+            let label = labels.get(&p.source).unwrap_or(&p.source);
+            format!("{label}{}", if p.quoted { "" } else { CITED_ONLY_MARK })
+        })
+        .collect();
     Some(format!("({})", parts.join("; ")))
 }
 
-/// Resolve one `[Cx]` / `[C1, C3]` bracket to a citation group, or `None` when
-/// the bracket is not a pure list of valid claim ids (then it is left untouched).
-///
-/// Claim ids are `C{n}` (1-based) referencing `claim_sources[n-1]`.
-fn render_marker(
-    bracket: &str,
-    claim_sources: &[Vec<String>],
-    meta: &BTreeMap<String, PaperMeta>,
-) -> Option<String> {
-    let mut sources: Vec<String> = Vec::new();
-    for id in bracket.split(',') {
-        let id = id.trim();
-        let idx: usize = id.strip_prefix('C')?.parse().ok()?;
-        if idx == 0 || idx > claim_sources.len() {
-            return None;
-        }
-        for s in &claim_sources[idx - 1] {
-            if !sources.contains(s) {
-                sources.push(s.clone());
-            }
-        }
-    }
-    cite_group(&sources, meta)
-}
+/// Follows a citation when the sentence holds a figure that is in none of the
+/// checked quotes of its findings.
+pub const UNQUOTED_FIGURE_MARK: &str = "‡";
 
-/// Replace every `[Cx]`/`[C1, C3]` marker in `text` with its author-year group.
+/// The figures in `text`, written one way: "2,071" as "2071", "45.70" as "45.7".
 ///
-/// Brackets that are not pure claim-id lists (e.g. `[note]`), or that resolve to
-/// no sources, are left verbatim — the transform never drops non-citation text.
-fn replace_markers(
-    text: &str,
-    claim_sources: &[Vec<String>],
-    meta: &BTreeMap<String, PaperMeta>,
-) -> String {
+/// Years are left out, and so are digits that belong to a name, such as "Mem0",
+/// "GPT-4" or "2WikiMultiHop".
+fn figures(text: &str) -> BTreeSet<String> {
     let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
+    let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
+    let letter = |i: usize| chars.get(i).is_some_and(|c| c.is_alphabetic());
+    let mut found = BTreeSet::new();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '[' {
-            // Find the matching ']' (no nested brackets in the marker grammar).
-            let mut j = i + 1;
-            while j < chars.len() && chars[j] != ']' {
-                j += 1;
-            }
-            if j < chars.len() {
-                let bracket: String = chars[i + 1..j].iter().collect();
-                if let Some(citation) = render_marker(&bracket, claim_sources, meta) {
-                    out.push_str(&citation);
-                    i = j + 1;
-                    continue;
-                }
-            }
-            // Not a resolvable marker — emit '[' literally and move on.
-            out.push('[');
+        if !digit(i) {
             i += 1;
-        } else {
-            out.push(chars[i]);
+            continue;
+        }
+        let start = i;
+        let mut number = String::new();
+        while digit(i) || (matches!(chars.get(i), Some('.' | ',')) && digit(i + 1)) {
+            if chars[i] != ',' {
+                number.push(chars[i]);
+            }
             i += 1;
         }
+        let in_name = (start > 0 && (letter(start - 1) || chars[start - 1] == '_'))
+            || (start > 1 && chars[start - 1] == '-' && letter(start - 2))
+            || (letter(i) && letter(i + 1) && letter(i + 2));
+        let year = i - start == 4 && (number.starts_with("19") || number.starts_with("20"));
+        if in_name || year {
+            continue;
+        }
+        if number.contains('.') {
+            number.truncate(number.trim_end_matches('0').trim_end_matches('.').len());
+        }
+        found.insert(number);
+    }
+    found
+}
+
+/// Put [`UNQUOTED_FIGURE_MARK`] after the last claim marker of each sentence with
+/// a figure that no checked quote of its claims holds. `text` still has its raw
+/// `[Cx]` markers.
+fn mark_unquoted_figures(text: &str, claims: &[Claim]) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let mut rest = line;
+        for sentence in split_sentences(line) {
+            let at = rest.find(&sentence).unwrap_or(0);
+            out.push_str(&rest[..at]);
+            rest = &rest[at + sentence.len()..];
+            match unquoted_figure_position(&sentence, claims) {
+                Some(end) => {
+                    out.push_str(&sentence[..end]);
+                    out.push_str(UNQUOTED_FIGURE_MARK);
+                    out.push_str(&sentence[end..]);
+                }
+                None => out.push_str(&sentence),
+            }
+        }
+        out.push_str(rest);
     }
     out
 }
 
-/// Render the `## References` block body (one markdown bullet per cited source),
-/// or empty string when nothing is cited.
+/// Where the mark goes in one sentence, or `None` when it needs none.
+fn unquoted_figure_position(sentence: &str, claims: &[Claim]) -> Option<usize> {
+    let mut cited: Vec<&Claim> = Vec::new();
+    let mut prose = String::new();
+    let mut end = None;
+    let mut from = 0;
+    while let Some(open) = sentence[from..].find('[').map(|i| from + i) {
+        let Some(close) = sentence[open..].find(']').map(|i| open + i) else { break };
+        prose.push_str(&sentence[from..open]);
+        for id in sentence[open + 1..close].split(',') {
+            if let Some(InternalId::Claim(n)) = parse_internal_id(id.trim())
+                && let Some(claim) = n.checked_sub(1).and_then(|i| claims.get(i))
+            {
+                cited.push(claim);
+                end = Some(close + 1);
+            }
+        }
+        from = close + 1;
+    }
+    prose.push_str(&sentence[from..]);
+    let quoted: BTreeSet<String> = cited
+        .iter()
+        .flat_map(|c| &c.quotes)
+        .filter(|q| q.status.as_deref() == Some("verified"))
+        .flat_map(|q| figures(&q.text))
+        .collect();
+    if figures(&prose).is_subset(&quoted) { None } else { end }
+}
+
+/// An id the pipeline uses inside itself and a reader never sees defined.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum InternalId {
+    /// `C7`: a claim, by its place in the list (from 1).
+    Claim(usize),
+    /// `T2` or `PT1`: a tension or a thread in the narrative plan.
+    Plan,
+}
+
+pub(crate) fn parse_internal_id(token: &str) -> Option<InternalId> {
+    let number = |digits: &str| {
+        let ascii = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+        ascii.then(|| digits.parse::<usize>().ok()).flatten()
+    };
+    if let Some(n) = token.strip_prefix('C').and_then(number) {
+        return Some(InternalId::Claim(n));
+    }
+    let digits = token.strip_prefix("PT").or_else(|| token.strip_prefix('T'))?;
+    number(digits).map(|_| InternalId::Plan)
+}
+
+/// The words of `text`, in order, for finding ids.
+fn tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+}
+
+/// Tokens that look like internal ids but come from the papers: "T1" is also a
+/// kind of MRI scan and "C3" a protein. They are read from the claims, their
+/// quotes and the titles.
+fn source_terms(
+    synthesis: &SynthesisArtifact,
+    meta: &BTreeMap<String, PaperMeta>,
+) -> BTreeSet<String> {
+    let claims = synthesis.claims.iter().map(|c| c.text.as_str());
+    let quotes = synthesis.claims.iter().flat_map(|c| &c.quotes).map(|q| q.text.as_str());
+    let titles = meta.values().filter_map(|m| m.title.as_deref());
+    claims
+        .chain(quotes)
+        .chain(titles)
+        .flat_map(tokens)
+        .filter(|t| parse_internal_id(t).is_some())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Resolve the inside of one bracket when it is purely a list of internal ids.
 ///
-/// Entries follow the union of `claim.sources` across all claims, in first-seen
-/// order. Each entry: `- {author-year}. {title}. {url}` with missing parts
-/// gracefully omitted; sources without metadata render their raw id.
-fn render_references(synthesis: &SynthesisArtifact, meta: &BTreeMap<String, PaperMeta>) -> String {
-    let mut cited: Vec<String> = Vec::new();
-    for claim in &synthesis.claims {
-        for s in &claim.sources {
-            if !cited.contains(s) {
-                cited.push(s.clone());
+/// Claim ids become a citation group and plan ids are dropped, so the result is
+/// empty when only plan ids were there. `None` means "leave the bracket as it
+/// is": it holds other text, or a claim id that does not exist.
+///
+/// `[C1]` is the marker the writer is told to use. Round brackets are not, so
+/// there a source term (see [`source_terms`]) also leaves the text alone.
+fn render_marker(
+    bracket: &str,
+    round: bool,
+    claim_pairs: &[Vec<Pair>],
+    labels: &BTreeMap<String, String>,
+    terms: &BTreeSet<String>,
+) -> Option<String> {
+    let mut pairs: Vec<Pair> = Vec::new();
+    let mut plan_ids = false;
+    for id in bracket.split([',', ';']).flat_map(|part| part.split(" and ")) {
+        let id = id.trim();
+        if round && terms.contains(id) {
+            return None;
+        }
+        match parse_internal_id(id)? {
+            InternalId::Claim(n) => {
+                pairs.extend_from_slice(claim_pairs.get(n.checked_sub(1)?)?);
+            }
+            InternalId::Plan => plan_ids = true,
+        }
+    }
+    cite_group(&pairs, labels).or_else(|| plan_ids.then(String::new))
+}
+
+/// Replace every bracket of internal ids in `text`: `[C1, C3]` with its
+/// author-year group, `[C7, T2]` with the group for C7, `(T1)` with nothing.
+///
+/// Any other bracket (e.g. `[note]`), and one that resolves to no sources, is
+/// left verbatim — the transform never drops non-citation text.
+fn replace_markers(
+    text: &str,
+    claim_pairs: &[Vec<Pair>],
+    labels: &BTreeMap<String, String>,
+    terms: &BTreeSet<String>,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find(['[', '(']) {
+        let round = rest[open..].starts_with('(');
+        let inner = &rest[open + 1..];
+        out.push_str(&rest[..open]);
+        let resolved = inner.find(if round { ')' } else { ']' }).and_then(|close| {
+            render_marker(&inner[..close], round, claim_pairs, labels, terms)
+                .map(|citation| (citation, close))
+        });
+        // "is marked [T2]:" needs its id to make sense, so it stays and is reported.
+        let named = |close: usize| inner[close + 1..].starts_with(':');
+        match resolved.filter(|(citation, close)| !(citation.is_empty() && named(*close))) {
+            Some((citation, close)) => {
+                rest = &inner[close + 1..];
+                if citation.is_empty() {
+                    rest = close_gap(&mut out, rest);
+                }
+                out.push_str(&citation);
+            }
+            // Not a resolvable marker — emit the bracket literally and move on.
+            None => {
+                out.push(if round { '(' } else { '[' });
+                rest = inner;
             }
         }
     }
-    if cited.is_empty() {
-        return String::new();
-    }
+    out.push_str(rest);
+    out
+}
 
-    let mut lines: Vec<String> = Vec::new();
-    for sid in &cited {
-        let line = match meta.get(sid) {
-            Some(m) => {
-                let head = render_author_year(m).unwrap_or_else(|| sid.clone());
-                let mut entry = format!("- {head}");
-                if let Some(title) = m.title.as_deref().filter(|t| !t.trim().is_empty()) {
-                    entry.push_str(&format!(". {}", title.trim()));
-                }
-                if let Some(url) = m.url.as_deref().filter(|u| !u.trim().is_empty()) {
-                    entry.push_str(&format!(". {}", url.trim()));
-                }
-                entry
-            }
-            None => format!("- {sid}"),
-        };
-        lines.push(line);
+/// Join the text on either side of a removed bracket: one space between words,
+/// and none before a stop or just after an opening mark.
+fn close_gap<'a>(out: &mut String, rest: &'a str) -> &'a str {
+    if out.ends_with(' ') {
+        out.truncate(out.trim_end_matches(' ').len());
+        if rest.starts_with(|c: char| c.is_alphanumeric() || c == '[' || c == '(') {
+            out.push(' ');
+        }
+        return rest;
     }
-    lines.join("\n")
+    let before = out.trim_end_matches(['*', '_']);
+    if before.is_empty() || before.ends_with([' ', '\n', '(']) {
+        return rest.trim_start_matches(' ');
+    }
+    rest
+}
+
+/// Internal ids still in the prose after the brackets are resolved, sorted and
+/// without repeats. They sit in running text ("this is T1"), where cutting them
+/// would break the sentence, so they are reported and not removed.
+fn leftover_ids(prose: &str, terms: &BTreeSet<String>) -> Vec<String> {
+    let found: BTreeSet<&str> = tokens(prose)
+        .filter(|t| parse_internal_id(t).is_some() && !terms.contains(*t))
+        .collect();
+    found.into_iter().map(str::to_string).collect()
+}
+
+/// Build one reference entry per cited paper, in the order given.
+fn build_references(
+    synthesis: &SynthesisArtifact,
+    cited: &[String],
+    labels: &BTreeMap<String, String>,
+    meta: &BTreeMap<String, PaperMeta>,
+) -> Vec<Reference> {
+    let text = |t: &Option<String>| t.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    cited
+        .iter()
+        .map(|id| {
+            let m = meta.get(id).cloned().unwrap_or_default();
+            Reference {
+                id: id.clone(),
+                label: labels.get(id).unwrap_or(id).clone(),
+                title: text(&m.title),
+                authors: m.authors,
+                year: m.year,
+                // A paper added from disk has its path here, which is nobody else's business.
+                url: text(&m.url).filter(|u| u.starts_with("https://") || u.starts_with("http://")),
+                full_text: m.full_text,
+                quoted: synthesis.claims.iter().any(|c| is_quoted(c, id)),
+            }
+        })
+        .collect()
+}
+
+/// Render the `## References` block body: the papers with a checked quote first,
+/// then the rest. One markdown bullet per entry, `- {label}. {title}. {url}`,
+/// with missing parts left out and a note when only the abstract was at hand.
+fn render_references(references: &[Reference]) -> String {
+    let (quoted, cited_only): (Vec<&Reference>, Vec<&Reference>) =
+        references.iter().partition(|r| r.quoted);
+    let mut blocks = vec![format!(
+        "In the text, {CITED_ONLY_MARK} marks a paper with no checked quote for that finding. \
+         {UNQUOTED_FIGURE_MARK} marks a sentence with a figure that is in none of the checked \
+         quotes for its findings. No mark does not mean that a quote backs the sentence."
+    )];
+    for (heading, group) in [("Quoted", quoted), ("Cited, not quoted", cited_only)] {
+        if group.is_empty() {
+            continue;
+        }
+        let lines: Vec<String> = group
+            .iter()
+            .map(|r| {
+                let title = r.title.as_ref().filter(|t| **t != r.label);
+                let parts = [Some(&r.label), title, r.url.as_ref()];
+                let parts: Vec<&str> = parts.into_iter().flatten().map(String::as_str).collect();
+                let text = if r.full_text == Some(false) { " (abstract only)" } else { "" };
+                format!("- {}{text}", parts.join(". "))
+            })
+            .collect();
+        blocks.push(format!("### {heading}\n\n{}", lines.join("\n")));
+    }
+    blocks.join("\n\n")
 }
 
 /// Apply author-year citations to a v2/v3 synthesis artifact in place.
@@ -224,38 +534,52 @@ fn render_references(synthesis: &SynthesisArtifact, meta: &BTreeMap<String, Pape
 ///    with author-year groups (fork 1).
 /// 3. Appends a `## References` section to `narrative` (fork 2).
 ///
+/// Returns the reference entries and the internal ids still left in the prose
+/// (see [`leftover_ids`]).
+///
 /// Caller MUST gate this on `V2LitReview`/`V3LitReviewLong` — running it on v1
 /// would mutate byte-identical output.
 pub fn apply_author_year_citations(
     synthesis: &mut SynthesisArtifact,
     meta: &BTreeMap<String, PaperMeta>,
-) {
+) -> Citations {
+    // One label per paper, shared by claims, prose and references.
+    let cited = cited_sources(synthesis);
+    let labels = assign_labels(&cited, meta);
+
     // 1. Per-claim citation string (fork 3).
     for claim in &mut synthesis.claims {
-        if let Some(citation) = cite_group(&claim.sources, meta) {
+        if let Some(citation) = cite_group(&pairs_of(claim), &labels) {
             claim.citation = Some(citation);
         }
     }
 
-    // Snapshot each claim's sources by index for [Cx] resolution.
-    let claim_sources: Vec<Vec<String>> =
-        synthesis.claims.iter().map(|c| c.sources.clone()).collect();
+    // Snapshot each claim's papers by index for [Cx] resolution.
+    let claim_pairs: Vec<Vec<Pair>> = synthesis.claims.iter().map(pairs_of).collect();
+
+    let terms = source_terms(synthesis, meta);
 
     // 2. Replace inline markers in the narrative and its parsed statements (fork 1).
-    synthesis.narrative = replace_markers(&synthesis.narrative, &claim_sources, meta);
+    let marked = mark_unquoted_figures(&synthesis.narrative, &synthesis.claims);
+    synthesis.narrative = replace_markers(&marked, &claim_pairs, &labels, &terms);
     for stmt in &mut synthesis.narrative_statements {
-        stmt.text = replace_markers(&stmt.text, &claim_sources, meta);
+        let marked = mark_unquoted_figures(&stmt.text, &synthesis.claims);
+        stmt.text = replace_markers(&marked, &claim_pairs, &labels, &terms);
     }
 
+    let leftover_ids = leftover_ids(&synthesis.narrative, &terms);
+
     // 3. Append a References section (fork 2).
-    let references = render_references(synthesis, meta);
+    let references = build_references(synthesis, &cited, &labels, meta);
     if !references.is_empty() {
         if !synthesis.narrative.is_empty() {
             synthesis.narrative.push_str("\n\n");
         }
         synthesis.narrative.push_str("## References\n\n");
-        synthesis.narrative.push_str(&references);
+        synthesis.narrative.push_str(&render_references(&references));
     }
+    let unknown_papers = cited.into_iter().filter(|id| !meta.contains_key(id)).collect();
+    Citations { references, leftover_ids, unknown_papers }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -263,7 +587,7 @@ pub fn apply_author_year_citations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ttd::artifact::{Claim, NarrativeStatement, SynthesisArtifact};
+    use crate::ttd::artifact::NarrativeStatement;
 
     fn meta(authors: &[&str], year: Option<i64>) -> PaperMeta {
         PaperMeta {
@@ -271,6 +595,7 @@ mod tests {
             year,
             title: Some("A Study of Things".to_string()),
             url: Some("https://arxiv.org/abs/2105.14103".to_string()),
+            full_text: Some(true),
         }
     }
 
@@ -285,10 +610,15 @@ mod tests {
             method: None,
             year: None,
             lineage: None,
-            quotes: vec![],
+            quotes: sources.iter().map(|s| quote(s, "verified")).collect(),
             node_refs: vec![],
             citation: None,
         }
+    }
+
+    fn quote(source: &str, status: &str) -> ClaimQuote {
+        serde_yaml::from_str(&format!("{{source: '{source}', text: one two three four five six seven eight nine ten, status: {status}}}"))
+            .unwrap()
     }
 
     fn artifact_with(claims: Vec<Claim>, narrative: &str) -> SynthesisArtifact {
@@ -327,6 +657,159 @@ mod tests {
         );
         // No authors → None (caller falls back to source id).
         assert_eq!(render_author_year(&meta(&[], Some(2021))), None);
+    }
+
+    /// Two papers with the same first author and year stay two papers, in one
+    /// citation, across the prose and in the reference list.
+    #[test]
+    fn papers_that_share_a_label_get_letters() {
+        let mut m = BTreeMap::new();
+        m.insert("arxiv:s1".to_string(), meta(&["A Wang", "B", "C"], Some(2026)));
+        m.insert("arxiv:s2".to_string(), meta(&["D Wang", "E", "F"], Some(2026)));
+        m.insert("arxiv:s3".to_string(), meta(&["Bob Jones"], Some(2020)));
+        let mut art = artifact_with(
+            // s2 comes first in the reference list, so it takes the "a".
+            vec![claim("one", &["arxiv:s2", "arxiv:s1"]), claim("two", &["arxiv:s1", "arxiv:s3"])],
+            "Both [C1]. One [C2].",
+        );
+        apply_author_year_citations(&mut art, &m);
+        assert_eq!(
+            art.claims[0].citation.as_deref(),
+            Some("(Wang et al., 2026a; Wang et al., 2026b)")
+        );
+        let (prose, refs) = art.narrative.split_once("## References").unwrap();
+        assert!(prose.contains("One (Wang et al., 2026b; Jones, 2020)."), "{prose}");
+        assert_eq!(refs.matches("- Wang et al., 2026a.").count(), 1, "{refs}");
+        assert_eq!(refs.matches("- Wang et al., 2026b.").count(), 1, "{refs}");
+    }
+
+    /// Only a quote that passed the check, from that paper and for that claim,
+    /// clears the mark.
+    #[test]
+    fn papers_with_no_checked_quote_are_marked() {
+        let mut m = BTreeMap::new();
+        for (id, name) in [("p1", "A Smith"), ("p2", "B Jones"), ("p3", "C Brown")] {
+            m.insert(id.to_string(), meta(&[name], Some(2020)));
+        }
+        m.get_mut("p2").unwrap().full_text = Some(false);
+        let mut one = claim("one", &["p1", "p2"]);
+        one.quotes = vec![quote("p1", "verified"), quote("p2", "absent")];
+        let mut two = claim("two", &["p1", "p3"]);
+        two.quotes.clear();
+        let mut art = artifact_with(vec![one, two], "First [C1]. Second [C2]. Both [C2, C1].");
+        let citations = apply_author_year_citations(&mut art, &m);
+
+        let (prose, refs) = art.narrative.split_once("## References").unwrap();
+        assert_eq!(
+            prose.trim(),
+            "First (Smith, 2020; Jones, 2020†). Second (Smith, 2020†; Brown, 2020†). \
+             Both (Smith, 2020; Brown, 2020†; Jones, 2020†)."
+        );
+        assert_eq!(art.claims[0].citation.as_deref(), Some("(Smith, 2020; Jones, 2020†)"));
+        let (quoted, cited_only) = refs.split_once("### Cited, not quoted").unwrap();
+        assert!(quoted.contains("### Quoted\n\n- Smith, 2020."), "{refs}");
+        assert!(cited_only.contains("- Jones") && cited_only.contains("- Brown"), "{refs}");
+        assert_eq!(refs.matches("(abstract only)").count(), 1, "{refs}");
+        assert_eq!(
+            citations.references.iter().map(|r| r.quoted).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        assert_eq!(count_quoted(&art), (1, 4));
+    }
+
+    /// A few checked words are not a passage.
+    #[test]
+    fn a_short_quote_does_not_count() {
+        let mut one = claim("one", &["p1"]);
+        assert!(is_quoted(&one, "p1"));
+        one.quotes[0].text = "one two three four five six seven eight nine".into();
+        assert!(!is_quoted(&one, "p1"));
+    }
+
+    #[test]
+    fn figures_are_read_one_way_and_names_are_not_figures() {
+        let list = |t: &str| figures(t).into_iter().collect::<Vec<_>>();
+        assert_eq!(list("2,071 items, 45.70%, 6–12% and 2.91x."), ["12", "2.91", "2071", "45.7", "6"]);
+        assert!(list("Mem0, GPT-4, WikiText-2 and 2WikiMultiHop in 2026.").is_empty());
+    }
+
+    /// The mark shows when no quote holds a figure, and only then.
+    #[test]
+    fn a_figure_in_no_quote_is_marked() {
+        let mut m = BTreeMap::new();
+        m.insert("p1".to_string(), meta(&["A Smith"], Some(2020)));
+        m.insert("p2".to_string(), meta(&["B Jones"], Some(2020)));
+        let mut one = claim("one", &["p1"]);
+        one.quotes[0].text = "It rose by 45.7 percent in all of the ten tests".into();
+        let mut two = claim("two", &["p2"]);
+        two.quotes.clear();
+        let raw = "It rose 45.70% [C1]. It worked in 252 of 270 tries [C1], they say.\n\n\
+                   It rose [C1]. It fell 9% [C2].";
+        let mut art = artifact_with(vec![one, two], raw);
+        apply_author_year_citations(&mut art, &m);
+        assert_eq!(
+            art.narrative.split("\n\n## References").next().unwrap(),
+            "It rose 45.70% (Smith, 2020). It worked in 252 of 270 tries (Smith, 2020)‡, they say.\n\n\
+             It rose (Smith, 2020). It fell 9% (Jones, 2020†)‡."
+        );
+    }
+
+    /// Smith is C1 and Jones is C2.
+    fn render_prose(narrative: &str, claim_1: &str) -> (String, Vec<String>) {
+        let mut m = BTreeMap::new();
+        m.insert("arxiv:s1".to_string(), meta(&["Alice Smith"], Some(2021)));
+        m.insert("arxiv:s2".to_string(), meta(&["Bob Jones"], Some(2020)));
+        let mut art = artifact_with(
+            vec![claim(claim_1, &["arxiv:s1"]), claim("two", &["arxiv:s2"])],
+            narrative,
+        );
+        let leftover = apply_author_year_citations(&mut art, &m).leftover_ids;
+        let prose = art.narrative.split("\n\n## References").next().unwrap().to_string();
+        (prose, leftover)
+    }
+
+    /// A claim id keeps its citation when a plan id shares the bracket.
+    #[test]
+    fn mixed_brackets_keep_the_citation_and_lose_the_plan_id() {
+        for (raw, want) in [
+            ("It is open [C1, T2].", "It is open (Smith, 2021)."),
+            ("It is open (C1; PT1 and C2).", "It is open (Smith, 2021; Jones, 2020)."),
+            ("One tension (T1) runs on [T2].", "One tension runs on."),
+            ("It wins [T1][C1].", "It wins (Smith, 2021)."),
+            ("So **(T1) whether it scales** is open.", "So **whether it scales** is open."),
+            ("A **bold**[T1] word and (T1) [C1].", "A **bold** word and (Smith, 2021)."),
+        ] {
+            assert_eq!(render_prose(raw, "one"), (want.to_string(), vec![]));
+        }
+    }
+
+    #[test]
+    fn an_id_that_names_what_follows_stays() {
+        let (prose, leftover) = render_prose("One is marked [T2]: who writes.", "one");
+        assert_eq!((prose.as_str(), leftover), ("One is marked [T2]: who writes.", vec!["T2".to_string()]));
+    }
+
+    /// Ids in running text cannot be cut safely, so they are reported.
+    #[test]
+    fn bare_ids_are_reported_and_left() {
+        let raw = "This is T1. T1 and (C2 shows more) stay, as does [C9, T2].";
+        let (prose, leftover) = render_prose(raw, "one");
+        assert_eq!(prose, raw);
+        assert_eq!(leftover, ["C2", "C9", "T1", "T2"]);
+    }
+
+    /// The same letters can be a term in the papers.
+    #[test]
+    fn terms_from_the_papers_are_not_internal_ids() {
+        let raw = "Relaxation time (T1) is short, says T1 work [C1].";
+        let (prose, leftover) = render_prose(raw, "T1 is short");
+        assert_eq!(prose, "Relaxation time (T1) is short, says T1 work (Smith, 2021).");
+        assert!(leftover.is_empty(), "{leftover:?}");
+    }
+
+    #[test]
+    fn letter_suffixes_run_past_z() {
+        assert_eq!([0, 25, 26, 27].map(letter_suffix), ["a", "z", "aa", "ab"]);
     }
 
     #[test]
