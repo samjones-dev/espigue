@@ -1,6 +1,6 @@
 //! Read what a run cost from its log.
 
-use crate::{Reading, Readings, share};
+use crate::{Reading, Readings, count, share};
 use chrono::DateTime;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -17,6 +17,9 @@ pub struct RunLog {
     pub resumed: bool,
     /// Whether the run says it was degraded. Unknown if the log has no end.
     pub degraded: Option<bool>,
+    /// Verified quotes and pairs just before Stage 2 revises its output.
+    quotes_before: Option<usize>,
+    pairs_before: Option<usize>,
     span: Option<(Time, Time)>,
     pub readings: Readings,
 }
@@ -24,6 +27,23 @@ pub struct RunLog {
 type Time = DateTime<chrono::FixedOffset>;
 
 impl RunLog {
+    /// What the revision kept: the log says what went in, and the review says
+    /// what came out. Each run is its own baseline.
+    pub fn add_revision(&self, readings: &mut Readings) {
+        for (before, after, name, kept) in [
+            (self.quotes_before, "verified quotes", "verified quotes before revision", "quotes kept in revision %"),
+            (self.pairs_before, "verified pairs", "verified pairs before revision", "pairs kept in revision %"),
+        ] {
+            let (Some(before), Some(after)) = (before, readings.get(after).map(|r| r.value as usize)) else {
+                continue;
+            };
+            readings.insert(name, count(before));
+            if let Some(share) = share(after, before) {
+                readings.insert(kept, share);
+            }
+        }
+    }
+
     /// Why this log cannot speak for a review, if it cannot. Runs resumed
     /// from one saved run share its id, so the time decides too.
     pub fn mismatch(&self, study_id: &str, generated_at: &str) -> Option<String> {
@@ -61,6 +81,7 @@ pub fn parse(raw: &str) -> RunLog {
     let (mut first, mut last) = (None, None);
     let (mut calls, mut failed, mut tokens, mut cost) = (0usize, 0usize, 0.0, 0.0);
     let (mut searches, mut lost) = (0usize, 0usize);
+    let (mut last_check, mut check_before) = (None, None);
 
     for line in text.lines() {
         // The review itself is printed into the log. Only lines that open
@@ -85,6 +106,15 @@ pub fn parse(raw: &str) -> RunLog {
                 .split_once("question_preview=")
                 .and_then(|(_, rest)| rest.split_once(" top_k="))
                 .map(|(question, _)| question.to_owned());
+        } else if line.contains("stage-2 evidence count") && field(line, "step") == Some("before_revision") {
+            log.quotes_before = field(line, "quotes_verified").and_then(|n| n.parse().ok());
+            log.pairs_before = field(line, "pairs_verified").and_then(|n| n.parse().ok());
+        } else if line.contains("synthesis quote verification") {
+            last_check = field(line, "n_verified").and_then(|n| n.parse().ok());
+        } else if line.contains("step 6 — coverage gate") {
+            // This gate decides whether to revise. Logs from before the
+            // evidence count lines give the quotes here, but not the pairs.
+            check_before = last_check;
         } else if line.contains("ttd_perf: claude code call") {
             calls += 1;
             tokens += number(line, "input_tokens") + number(line, "output_tokens");
@@ -103,6 +133,7 @@ pub fn parse(raw: &str) -> RunLog {
         return log;
     };
     log.span = Some((first, last));
+    log.quotes_before = log.quotes_before.or(check_before);
     let mut put = |name, value, step| log.readings.insert(name, Reading { value, step });
     put("minutes", (last - first).num_seconds() as f64 / 60.0, 1.0);
     put("failed calls", failed as f64, 1.0);

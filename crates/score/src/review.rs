@@ -83,16 +83,13 @@ impl Review {
         if review.narrative.trim().is_empty() || review.narrative_statements.is_empty() {
             return Err("the narrative or its statements are empty, so the file may be cut short".into());
         }
-        let mut statuses = review.claims.iter().flat_map(|c| &c.quotes).map(|q| q.status.as_str()).peekable();
-        if statuses.peek().is_none() {
-            return Err("no claim has a quote, so the review lost them all or the field was renamed".into());
-        }
+        let mut statuses = review.claims.iter().flat_map(|c| &c.quotes).map(|q| q.status.as_str());
         let known = ["verified", "paraphrased", "absent", "unverified"];
         if let Some(status) = statuses.find(|s| !known.contains(s)) {
             return Err(format!("a quote has the status '{status}', which this tool does not know"));
         }
         if review.claims.iter().flat_map(|c| &c.quotes).all(|q| q.status == "unverified") {
-            return Err("no quote was ever checked".into());
+            return Err("it holds no checked quote, or the field was renamed".into());
         }
         Ok(review)
     }
@@ -108,6 +105,7 @@ impl Review {
             ("claims", count(claims.len())),
             ("claim-paper pairs", count(pairs)),
             ("verified quotes", count(quotes().count())),
+            ("verified pairs", count(pairs_verified)),
             ("off-topic quotes", count(quotes().filter(|(c, q)| !c.on_topic(q)).count())),
         ]);
         let shares = [

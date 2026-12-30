@@ -294,7 +294,7 @@ fn random_quotes_show_the_rising_off_topic_count() {
     let random = "\n  quotes:\n  - {source: paper:one, status: verified, text: We ran every trial twice}\n";
     let b = altered(root.path(), "bbbb000", UNQUOTED_CLAIM, &format!("{}{random}", UNQUOTED_CLAIM.trim_end()));
     let text = compared(&a, &b, "pairs with verified quote %");
-    assert!(text.contains("off-topic quotes rose from 2 to 3"), "{text}");
+    assert!(text.contains("claims stayed at 3;") && text.contains("off-topic quotes rose from 2 to 3"), "{text}");
 }
 
 #[test]
@@ -320,4 +320,34 @@ fn at_most_two_known_measures_can_decide() {
     assert!(ask(&["claims", "minutes"]).0);
     assert!(ask(&["claims", "minutes", "failed calls"]).1.contains("one or two"));
     assert!(ask(&["quality"]).1.contains("not a measure"));
+}
+
+/// The known review ends with 3 verified quotes and 2 verified pairs.
+#[test]
+fn the_revision_is_measured_within_one_run() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = folder(root.path(), "aaaa0001", "q one");
+    let own = LOG.replace("aaaa1111", "aaaa0001");
+    let scored = |lines: &str| {
+        let end = "2026-01-01T10:30:00Z";
+        std::fs::write(format!("{dir}/plain.log"), own.replace(end, &format!("{lines}{end}"))).unwrap();
+        cli(&[&dir]).1
+    };
+    let check = |n| format!("2026-01-01T10:20:00Z  INFO ttd_perf: ttd_perf: synthesis quote verification (WR-03 closed) n_quotes=9 n_verified={n} n_absent=0\n");
+    let gate = "2026-01-01T10:21:00Z DEBUG x: post_process_synthesis: step 6 — coverage gate n_missing=5 panel_size=19\n";
+    let step = |name, quotes, pairs| format!("2026-01-01T10:20:00Z  INFO ttd_perf: ttd_perf: stage-2 evidence count step=\"{name}\" claims=3 pairs=9 pairs_quoted=9 pairs_verified={pairs} quotes=9 quotes_verified={quotes} gaps=0\n");
+
+    // The merge can check its quotes twice. The last check before the gate counts.
+    let old = scored(&[check(5), check(6), gate.to_owned(), check(3)].concat());
+    assert!(old.contains("| verified quotes before revision | 6 |"), "{old}");
+    assert!(old.contains("| quotes kept in revision % | 50 |"), "{old}");
+    assert!(!old.contains("pairs kept"), "{old}");
+
+    let new = scored(&[step("after_gap_resolve", 0, 0), step("before_revision", 6, 4), step("after_revision", 3, 2)].concat());
+    assert!(new.contains("| quotes kept in revision % | 50 |"), "{new}");
+    assert!(new.contains("| verified pairs before revision | 4 |"), "{new}");
+    assert!(new.contains("| pairs kept in revision % | 50 |"), "{new}");
+
+    // Two checks and no gate line: the log cannot say which came first.
+    assert!(!scored(&[check(6), check(3)].concat()).contains("kept in revision"));
 }

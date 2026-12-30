@@ -26,6 +26,11 @@ The tool refuses a file that it cannot count: without claims, quotes or a narrat
 | off-topic quotes | verified quotes that share fewer than 3 long words with their claim, or come from a paper that the claim does not cite |
 | claims with on-topic quote % | claims with at least one verified quote that is not off topic |
 | pairs with verified quote % | pairs where the claim has a verified quote from that paper |
+| verified pairs | the number of pairs behind that share |
+| verified quotes before revision, verified pairs before revision | the same counts just before Stage 2 revises its merged output |
+| quotes kept in revision %, pairs kept in revision % | what is in the finished review, as a share of what went into the revision |
+
+The two 'kept' shares compare a run with itself, so they carry less noise from run to run. They are net: a quote that the revision adds makes up for one that it loses. The numbers from before the revision come from the log. Older logs give the quotes only when they hold debug lines, and never the pairs.
 
 On topic does not mean supported. One reader checked 88 claims that carry a checked quote on the same subject. The quote supported the main point of 52, only a part of 31, and nothing in 5.
 

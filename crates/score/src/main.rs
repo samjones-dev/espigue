@@ -40,6 +40,7 @@ fn load(arg: &str) -> Result<Run, String> {
         if let Some(reason) = log.mismatch(&review.study_id, &review.generated_at) {
             eprintln!("note: {} is ignored, because it {reason}", path.display());
         } else {
+            log.add_revision(&mut readings);
             (question, resumed, degraded) = (log.question, Some(log.resumed), log.degraded);
             readings.extend(log.readings);
         }
@@ -119,8 +120,10 @@ fn decision(measure: &str, a: &[Readings], b: &[Readings], named: usize) {
         .iter()
         .map(|m| {
             let (a, b) = (mean(&values(m, a)), mean(&values(m, b)));
-            let word = if b > a { "rose" } else if b < a { "fell" } else { "stayed" };
-            format!("{m} {word} from {} to {}", show(a), show(b))
+            if a == b {
+                return format!("{m} stayed at {}", show(a));
+            }
+            format!("{m} {} from {} to {}", if b > a { "rose" } else { "fell" }, show(a), show(b))
         })
         .collect();
     println!("Read it with: {}.", beside.join("; "));
