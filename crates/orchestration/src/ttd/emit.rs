@@ -41,8 +41,11 @@
 //! `emit_graph` and `emit_synthesis` handle each type.
 
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_yaml::{Mapping, Value};
 
-use crate::ttd::artifact::{ArgumentationGraph, SynthesisArtifact, code_version};
+use crate::ttd::artifact::{ArgumentationGraph, ClaimQuote, SynthesisArtifact, code_version};
+use crate::ttd::citations::is_quoted;
 use crate::ttd::mod_types::TtdError;
 
 // ── Phase 23 fidelity gap note ────────────────────────────────────────────────
@@ -197,6 +200,130 @@ pub fn emit_synthesis_stamped(
 
     let record = emit_synthesis(&synthesis)?;
     Ok((synthesis, record))
+}
+
+// ── emit_review ───────────────────────────────────────────────────────────────
+
+/// Schema version of the published `synthesis.yaml`.
+///
+/// "2.1" only adds to "2.0": `question`, `run`, `models` and `references` at the
+/// top, and an `id` and `citations` on each claim. No earlier field moved or changed its type.
+pub const PUBLISHED_SCHEMA_VERSION: &str = "2.1";
+
+/// What was asked and how the run went.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewHeader {
+    /// The research question, as the user typed it.
+    pub question: String,
+    pub run: RunInfo,
+    pub models: Models,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunInfo {
+    pub id: String,
+    /// True when part of the pipeline failed and the review is weaker for it.
+    pub degraded: bool,
+    /// What went wrong or was left out. Empty when there is nothing to report.
+    pub notice: String,
+    /// Every loss behind `degraded`, one entry each. `notice` names only a few.
+    pub losses: Vec<String>,
+    /// What a reader should know that is not a loss, one entry each.
+    pub notes: Vec<String>,
+    /// Release of espigue that wrote the review.
+    pub espigue_version: String,
+    /// Papers found in all of the run's searches. The review cites only some.
+    /// Null when they could not be counted.
+    pub papers_collected: Option<usize>,
+    pub settings: RunSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunSettings {
+    pub profile: String,
+    pub scope: String,
+    pub top_k: usize,
+    pub seed_papers: Vec<String>,
+    pub embedding_model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Models {
+    /// Writes and revises the candidate drafts.
+    pub draft: String,
+    /// Merges the candidates into the final claims and prose.
+    pub merge: String,
+}
+
+/// One cited paper.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reference {
+    /// The id used in `claims[].sources`.
+    pub id: String,
+    /// The label used in the prose, e.g. "Wang et al., 2026a".
+    pub label: String,
+    pub title: Option<String>,
+    pub authors: Vec<String>,
+    pub year: Option<i64>,
+    pub url: Option<String>,
+    /// True: the run had the full text. False: only the abstract. Null: unknown.
+    pub full_text: Option<bool>,
+    /// True when at least one claim carries a checked quote from this paper.
+    pub quoted: bool,
+}
+
+/// Serialise the published `synthesis.yaml`: every field of the artifact, plus
+/// the header, the references, and for each claim an id and which of its papers
+/// have a checked quote.
+///
+/// The additions live here and not on [`SynthesisArtifact`], which is the shape
+/// the stages pass around and checkpoint.
+pub fn emit_review(
+    synthesis: &SynthesisArtifact,
+    header: &ReviewHeader,
+    references: &[Reference],
+) -> Result<String, TtdError> {
+    let mut out = Mapping::new();
+    let mut insert_all = |value: Value| {
+        if let Value::Mapping(fields) = value {
+            out.extend(fields);
+        }
+    };
+    insert_all(serde_yaml::to_value(header)?);
+    insert_all(serde_yaml::to_value(synthesis)?);
+    out.insert("schema_version".into(), PUBLISHED_SCHEMA_VERSION.into());
+    if let Some(Value::Sequence(claims)) = out.get_mut("claims") {
+        for (i, claim) in claims.iter_mut().enumerate() {
+            let mut fields = Mapping::new();
+            fields.insert("id".into(), format!("C{}", i + 1).into());
+            if let Value::Mapping(rest) = std::mem::take(claim) {
+                fields.extend(rest);
+            }
+            let source_claim = &synthesis.claims[i];
+            let citations: Vec<Value> = source_claim
+                .sources
+                .iter()
+                .map(|source| {
+                    let found = |q: &ClaimQuote| {
+                        q.source == *source && q.status.as_deref() == Some("verified")
+                    };
+                    let status = if is_quoted(source_claim, source) {
+                        "quoted"
+                    } else if source_claim.quotes.iter().any(found) {
+                        "short-quote"
+                    } else {
+                        "cited-only"
+                    };
+                    let entry = [("source", source.as_str()), ("status", status)];
+                    Value::Mapping(entry.map(|(k, v)| (k.into(), v.into())).into_iter().collect())
+                })
+                .collect();
+            fields.insert("citations".into(), citations.into());
+            *claim = Value::Mapping(fields);
+        }
+    }
+    out.insert("references".into(), serde_yaml::to_value(references)?);
+    Ok(serde_yaml::to_string(&out)?)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -646,5 +773,78 @@ mod tests {
             stage_label: "test".to_string(),
         };
         // Compiles → executor-only seam confirmed. No HTTP client in scope.
+    }
+
+    // ── emit_review ───────────────────────────────────────────────────────────
+
+    fn header() -> ReviewHeader {
+        ReviewHeader {
+            question: "Does sharing memory help?".into(),
+            run: RunInfo {
+                id: "run-1".into(),
+                degraded: true,
+                notice: "one source failed".into(),
+                losses: vec!["one source failed".into()],
+                notes: vec![],
+                espigue_version: "0.0.0".into(),
+                papers_collected: Some(40),
+                settings: RunSettings {
+                    profile: "v3/lit-review-long".into(),
+                    scope: "corpus+web".into(),
+                    top_k: 10,
+                    seed_papers: vec![],
+                    embedding_model: "embedder".into(),
+                },
+            },
+            models: Models { draft: "small".into(), merge: "large".into() },
+        }
+    }
+
+    /// The published file says what was asked, who wrote it and how it went,
+    /// and an older reader still finds every field it knew.
+    #[test]
+    fn published_yaml_stands_on_its_own() {
+        use crate::ttd::citations::{PaperMeta, apply_author_year_citations};
+        let mut synthesis = SynthesisArtifact::new("s", "r", "q", "small", "v3");
+        synthesis.claims =
+            serde_yaml::from_str(
+                "[{text: one, sources: [p1, p2], quotes: [{source: p1, text: a b c d e f g h i j, status: verified}]}, \
+                 {text: two, sources: [p2], quotes: [{source: p2, text: a b, status: verified}]}]",
+            )
+            .unwrap();
+        synthesis.narrative = "It helps [C1].".into();
+        let paper = PaperMeta {
+            authors: vec!["Ann Lee".into()],
+            year: Some(2024),
+            title: Some("Memory".into()),
+            url: Some("https://example.org/p1".into()),
+            full_text: Some(false),
+        };
+        let citations =
+            apply_author_year_citations(&mut synthesis, &[("p1".to_string(), paper)].into());
+
+        let yaml = emit_review(&synthesis, &header(), &citations.references).unwrap();
+        let v: Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(v["question"], "Does sharing memory help?");
+        assert_eq!(v["models"]["draft"], "small");
+        assert_eq!(v["models"]["merge"], "large");
+        assert_eq!(v["run"]["degraded"], true);
+        assert_eq!(v["schema_version"], PUBLISHED_SCHEMA_VERSION);
+        assert_eq!(v["claims"][0]["id"], "C1");
+        assert_eq!(v["claims"][1]["id"], "C2");
+        assert_eq!(v["claims"][0]["citations"][0]["status"], "quoted");
+        assert_eq!(v["claims"][0]["citations"][1]["source"], "p2");
+        assert_eq!(v["claims"][0]["citations"][1]["status"], "cited-only");
+        assert_eq!(v["claims"][1]["citations"][0]["status"], "short-quote");
+        assert_eq!(v["references"][0]["quoted"], true);
+        assert_eq!(v["references"][1]["quoted"], false);
+        assert_eq!(v["references"][0]["label"], "Lee, 2024");
+        assert_eq!(v["references"][0]["full_text"], false);
+        assert_eq!(v["references"][1]["id"], "p2");
+        assert_eq!(v["references"].as_sequence().unwrap().len(), 2);
+
+        let mut old_reader = SynthesisArtifact::from_yaml(&yaml).unwrap();
+        old_reader.schema_version = synthesis.schema_version.clone();
+        assert_eq!(old_reader, synthesis);
     }
 }

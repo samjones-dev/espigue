@@ -30,11 +30,11 @@
 //! the smart_explore port where batch ID lookups make it pay. This module is
 //! pacing + budgets + backoff + single-flight only.
 
-use std::collections::HashSet;
-use std::sync::Mutex as StdMutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use tokio::time::Instant;
 
 // ── clawd-parity constants ────────────────────────────────────────────────────
@@ -59,6 +59,10 @@ pub const PDF_DELAY: Duration = Duration::from_secs(1);
 
 /// clawd `MAX_RETRIES`.
 pub const MAX_RETRIES: u32 = 3;
+/// The longest a service may ask a run to wait before a retry. A longer request
+/// ends the call: asking sooner than told is rude, and waiting would hold up a
+/// search that has local results to fall back on.
+pub const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
 /// clawd `BACKOFF_BASE`.
 pub const BACKOFF_BASE: f64 = 2.0;
 
@@ -140,6 +144,11 @@ struct LaneState {
     /// When the next call may fire.
     next_allowed: Instant,
     calls_made: usize,
+    /// Retries this run may still make. They spend no budget, so they need a
+    /// limit of their own.
+    retries_left: usize,
+    /// Set when the service asked for a wait over [`MAX_RETRY_WAIT`].
+    closed_until: Option<Instant>,
 }
 
 impl Lane {
@@ -150,6 +159,10 @@ impl Lane {
             state: Mutex::new(LaneState {
                 next_allowed: Instant::now(),
                 calls_made: 0,
+                // One retry for every two calls. In a logged run that hit rate
+                // limits, 19 of 40 calls were refused.
+                retries_left: (max_calls / 2).max(MAX_RETRIES as usize),
+                closed_until: None,
             }),
         }
     }
@@ -165,14 +178,48 @@ impl Lane {
         if s.calls_made >= self.max_calls {
             return Acquire::BudgetExhausted;
         }
-        let now = Instant::now();
-        let wait_until = s.next_allowed.max(now);
-        s.next_allowed = wait_until + self.min_interval;
         s.calls_made += 1;
+        let wait_until = Self::reserve(&mut s, self.min_interval);
         drop(s);
 
         tokio::time::sleep_until(wait_until).await;
         Acquire::Proceed
+    }
+
+    /// Wait for the next slot without spending budget. `false` when the run has
+    /// no retries left.
+    async fn pace_retry(&self) -> bool {
+        let mut s = self.state.lock().await;
+        if s.retries_left == 0 {
+            return false;
+        }
+        s.retries_left -= 1;
+        let wait_until = Self::reserve(&mut s, self.min_interval);
+        drop(s);
+        tokio::time::sleep_until(wait_until).await;
+        true
+    }
+
+    /// The service asked for a wait: every caller of this lane obeys it.
+    async fn hold_for(&self, wait: Duration) {
+        let mut s = self.state.lock().await;
+        let until = Instant::now() + wait;
+        if wait > MAX_RETRY_WAIT {
+            s.closed_until = Some(until);
+        } else {
+            s.next_allowed = s.next_allowed.max(until);
+        }
+    }
+
+    async fn is_closed(&self) -> bool {
+        self.state.lock().await.closed_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Reserve the next slot and return when it opens.
+    fn reserve(s: &mut LaneState, min_interval: Duration) -> Instant {
+        let wait_until = s.next_allowed.max(Instant::now());
+        s.next_allowed = wait_until + min_interval;
+        wait_until
     }
 
     async fn calls_made(&self) -> usize {
@@ -194,6 +241,66 @@ pub struct GatewaySnapshot {
     pub backoffs: usize,
 }
 
+/// Searches a run wanted from one service, and how many got no answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SearchTally {
+    pub asked: usize,
+    pub lost: usize,
+}
+
+// ── Search memo ──────────────────────────────────────────────────────────────
+
+/// The answer of `search`, unless `deadline` comes first.
+pub async fn in_time<T>(
+    deadline: Instant,
+    search: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    // A poll after the deadline could still spend a budget slot.
+    if Instant::now() < deadline
+        && let Ok(answer) = tokio::time::timeout_at(deadline, search).await
+    {
+        return answer;
+    }
+    Err("no answer within the time limit".to_string())
+}
+
+/// One shared answer, filled by the first caller to get one.
+type SharedAnswer<T> = Arc<OnceCell<Vec<T>>>;
+
+/// Search answers already fetched this run, by normalised query and limit: an
+/// answer cut at 5 papers cannot serve a caller who wants 50.
+///
+/// Callers that ask the same thing share one outside call, even when they ask
+/// at the same moment. A failed search is not kept, so the next caller tries
+/// again.
+pub struct SearchMemo<T> {
+    cells: StdMutex<HashMap<(usize, String), SharedAnswer<T>>>,
+}
+
+impl<T> Default for SearchMemo<T> {
+    fn default() -> Self {
+        Self { cells: StdMutex::new(HashMap::new()) }
+    }
+}
+
+impl<T: Clone> SearchMemo<T> {
+    /// The stored answer of up to `limit` papers, or the one `fetch` returns.
+    pub async fn get_or_fetch<E, F, Fut>(
+        &self,
+        query: &str,
+        limit: usize,
+        fetch: F,
+    ) -> Result<Vec<T>, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<T>, E>>,
+    {
+        let key = query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let cell = Arc::clone(self.cells.lock().unwrap().entry((limit, key)).or_default());
+        cell.get_or_try_init(fetch).await.cloned()
+    }
+}
+
 // ── LitGateway ────────────────────────────────────────────────────────────────
 
 /// One instance per run, `Arc`-shared by every caller that touches an
@@ -208,6 +315,12 @@ pub struct LitGateway {
     /// Single-flight: keys currently being fetched. A second caller asking
     /// for the same key gets `false` from `begin_flight` and should skip.
     in_flight: StdMutex<HashSet<String>>,
+    tallies: StdMutex<HashMap<Endpoint, SearchTally>>,
+    /// arXiv searches answered this run.
+    pub arxiv_searches: SearchMemo<crate::arxiv::ArxivResult>,
+    /// Semantic Scholar searches answered this run, shared by Stage 0 and the
+    /// fusion lane.
+    pub s2_searches: SearchMemo<crate::s2_enrichment::S2PaperFull>,
 }
 
 impl LitGateway {
@@ -238,6 +351,9 @@ impl LitGateway {
             pdf: Lane::new(PDF_DELAY, pdf_budget),
             backoffs: StdMutex::new(0),
             in_flight: StdMutex::new(HashSet::new()),
+            tallies: StdMutex::new(HashMap::new()),
+            arxiv_searches: SearchMemo::default(),
+            s2_searches: SearchMemo::default(),
         }
     }
 
@@ -314,6 +430,16 @@ impl LitGateway {
             match op().await {
                 Ok(v) => return Ok(v),
                 Err(RetryAdvice::Fatal(e)) => return Err(e),
+                Err(RetryAdvice::Retry { error, retry_after })
+                    if retry_after.is_some_and(|wait| wait > MAX_RETRY_WAIT) =>
+                {
+                    return Err(format!(
+                        "{} asked for a wait of {} s, over the {} s limit: {error}",
+                        endpoint.label(),
+                        retry_after.unwrap_or_default().as_secs(),
+                        MAX_RETRY_WAIT.as_secs(),
+                    ));
+                }
                 Err(RetryAdvice::Retry { error, retry_after }) => {
                     last_err = error;
                     let wait = retry_after.unwrap_or_else(|| {
@@ -338,6 +464,71 @@ impl LitGateway {
             "{} failed after {MAX_RETRIES} attempts: {last_err}",
             endpoint.label()
         ))
+    }
+
+    /// Note whether a wanted search or lookup got an answer. Refusals, faults, a
+    /// spent budget and a missed deadline all count as lost.
+    pub fn record_search(&self, endpoint: Endpoint, answered: bool) {
+        let mut tallies = self.tallies.lock().unwrap();
+        let tally = tallies.entry(endpoint).or_default();
+        tally.asked += 1;
+        tally.lost += usize::from(!answered);
+    }
+
+    /// What [`record_search`](Self::record_search) has counted for `endpoint`.
+    pub fn search_tally(&self, endpoint: Endpoint) -> SearchTally {
+        self.tallies.lock().unwrap().get(&endpoint).copied().unwrap_or_default()
+    }
+
+    /// Go on counting for `endpoint` from `tally`, for a run that starts again.
+    pub fn restore_search_tally(&self, endpoint: Endpoint, tally: SearchTally) {
+        self.tallies.lock().unwrap().insert(endpoint, tally);
+    }
+
+    /// Whether the run has made every call it may make to `endpoint`.
+    pub async fn budget_spent(&self, endpoint: Endpoint) -> bool {
+        self.lane(endpoint).calls_made().await >= self.lane(endpoint).max_calls
+    }
+
+    /// One outside call, retried with [`with_backoff`](Self::with_backoff).
+    ///
+    /// The first attempt spends a budget slot. A retry waits its turn like any
+    /// call but spends one of the run's retries instead: half as many as calls.
+    /// When the service names a wait, every later call to it waits that long.
+    /// `Err` when the budget is gone or every attempt failed.
+    pub async fn call<T, F, Fut>(&self, endpoint: Endpoint, mut op: F) -> Result<T, String>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, RetryAdvice>>,
+    {
+        if self.lane(endpoint).is_closed().await {
+            return Err(format!("{} asked for a long wait — not asked again yet", endpoint.label()));
+        }
+        if self.acquire(endpoint).await == Acquire::BudgetExhausted {
+            return Err(format!(
+                "{} per-run call budget exhausted — lane degraded to local",
+                endpoint.label()
+            ));
+        }
+        let mut retry = false;
+        self.with_backoff(endpoint, || {
+            let wait_turn = std::mem::replace(&mut retry, true);
+            let attempt = op();
+            async move {
+                if wait_turn && !self.lane(endpoint).pace_retry().await {
+                    return Err(RetryAdvice::Fatal(format!(
+                        "{} refused, and the run has no retries left",
+                        endpoint.label()
+                    )));
+                }
+                let answer = attempt.await;
+                if let Err(RetryAdvice::Retry { retry_after: Some(wait), .. }) = &answer {
+                    self.lane(endpoint).hold_for(*wait).await;
+                }
+                answer
+            }
+        })
+        .await
     }
 
     /// Single-flight begin: returns true if this caller owns the flight for
@@ -575,5 +766,112 @@ mod tests {
             DEFAULT_PDF_BUDGET, 30,
             "pdf default matches ar5iv sizing — fetches fire only on promotion hits"
         );
+    }
+
+    /// Two callers with the same query, at once and later, cause one fetch. A
+    /// failure is not kept.
+    #[tokio::test]
+    async fn search_memo_shares_repeats_but_not_failures() {
+        let memo: SearchMemo<u32> = SearchMemo::default();
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+        let fetch = |reply: Result<Vec<u32>, String>| {
+            fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                tokio::task::yield_now().await;
+                reply
+            }
+        };
+
+        assert!(memo.get_or_fetch("bee dance", 5, || fetch(Err("429".into()))).await.is_err());
+        let (a, b) = tokio::join!(
+            memo.get_or_fetch("bee dance", 5, || fetch(Ok(vec![1]))),
+            memo.get_or_fetch(" Bee  Dance", 5, || fetch(Ok(vec![2]))),
+        );
+        assert_eq!((a.unwrap(), b.unwrap()), (vec![1], vec![1]));
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // A bigger limit is another question.
+        let more = memo.get_or_fetch("bee dance", 50, || fetch(Ok(vec![1, 2]))).await;
+        assert_eq!(more.unwrap(), vec![1, 2]);
+    }
+
+    /// Two refusals and a success spend one budget slot, and each attempt still
+    /// waits its turn.
+    #[tokio::test(start_paused = true)]
+    async fn retries_are_paced_but_spend_no_budget() {
+        let gw = LitGateway::new(1, 1, 1, true);
+        let started = Instant::now();
+        let mut attempts = Vec::new();
+        let got = gw
+            .call(Endpoint::ArxivSearch, || {
+                attempts.push(());
+                let n = attempts.len();
+                async move {
+                    if n < 3 {
+                        Err(RetryAdvice::Retry {
+                            error: "HTTP 429".into(),
+                            retry_after: Some(Duration::ZERO),
+                        })
+                    } else {
+                        Ok(n)
+                    }
+                }
+            })
+            .await;
+        assert_eq!(got, Ok(3));
+        assert_eq!(gw.snapshot().await.arxiv_calls, 1);
+        assert!(started.elapsed() >= 2 * ARXIV_DELAY, "{:?}", started.elapsed());
+
+        let refused = gw.call(Endpoint::ArxivSearch, || async { Ok::<_, RetryAdvice>(1) }).await;
+        assert!(refused.unwrap_err().contains("budget exhausted"));
+    }
+
+    fn refusal<T>(wait_secs: Option<u64>) -> Result<T, RetryAdvice> {
+        Err(RetryAdvice::Retry {
+            error: "HTTP 429".into(),
+            retry_after: wait_secs.map(Duration::from_secs),
+        })
+    }
+
+    /// A service that refuses everything gets at most one and a half times the
+    /// budget in requests, not three times.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_has_a_limited_number_of_retries() {
+        let gw = LitGateway::new(40, 1, 1, true);
+        let requests = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..50 {
+            let answer = gw.call(Endpoint::ArxivSearch, || async {
+                requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                refusal::<()>(None)
+            });
+            assert!(answer.await.is_err());
+        }
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 60);
+    }
+
+    /// Other callers obey a wait too. A wait over the limit ends the call and
+    /// keeps the next caller away.
+    #[tokio::test(start_paused = true)]
+    async fn a_named_wait_is_obeyed_up_to_the_limit() {
+        let gw = LitGateway::new(9, 9, 9, true);
+        let started = Instant::now();
+        let mut first = true;
+        let refused_once = gw.call(Endpoint::S2, || {
+            let answer = if std::mem::take(&mut first) { refusal(Some(20)) } else { Ok(()) };
+            async { answer }
+        });
+        let other = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            gw.call(Endpoint::S2, || async { Ok::<_, RetryAdvice>(Instant::now()) }).await
+        };
+        let (refused_once, other) = tokio::join!(refused_once, other);
+        assert_eq!(refused_once, Ok(()));
+        assert!(other.unwrap() - started >= Duration::from_secs(20));
+
+        let started = Instant::now();
+        let long = gw.call(Endpoint::ArxivSearch, || async { refusal::<()>(Some(3600)) }).await;
+        assert!(long.unwrap_err().contains("3600 s"));
+        let next = gw.call(Endpoint::ArxivSearch, || async { Ok::<_, RetryAdvice>(()) }).await;
+        assert!(next.unwrap_err().contains("not asked again"));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init"}
+{"type":"assistant","message":{"type":"message","role":"assistant","model":"claude-haiku-5-5","stop_reason":null,"content":[{"type":"text","text":"ready"}]}}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}
+{"type":"result","subtype":"success","is_error":false,"api_error_status":null,"stop_reason":"end_turn","terminal_reason":"completed","num_turns":1,"result":"ready"}

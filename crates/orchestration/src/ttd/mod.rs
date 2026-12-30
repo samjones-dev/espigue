@@ -50,6 +50,7 @@ pub mod plan;
 pub mod post_process;
 pub mod prompts;
 pub mod retrieval;
+pub mod review;
 pub mod run;
 pub mod stages;
 pub mod state;

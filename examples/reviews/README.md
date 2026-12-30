@@ -1,7 +1,8 @@
 # Example reviews
 
 Five real, unedited espigue outputs. Each was generated from a single research
-question with the `v3/lit-review-long` profile — no hand-editing. They are a
+question with the `v3/lit-review-long` profile — no hand-editing, apart from one
+marked correction in the roles and specialization review. They are a
 knowledge base on multi-agent LLM systems, each review built around the *tensions*
 in its corner of the field with per-claim author-year citations and a full
 bibliography.
@@ -25,9 +26,13 @@ schema.
 | [Negotiation and conflict resolution](negotiation-conflict.md) | [yaml](negotiation-conflict.synthesis.yaml) | 193 | 15 | 19 | 6,003 |
 | [Communication and coordination protocols](communication-coordination.md) | [yaml](communication-coordination.synthesis.yaml) | 178 | 20 | 23 | 7,746 |
 
-Every citation and quote in these files was mechanically verified against the
-retrieved source text at generation time — see [Why the output is
-trustworthy](../../crates/espigue/README.md#why-the-output-is-trustworthy).
+Every quote in these files was found word for word in the stored text of its source
+when the review was generated. That check does not cover the claims themselves. 12 of
+the 79 claims carry no quote. Of the 157 citations, 74 have one, and these older files
+do not mark the rest. A quote shows that the passage exists, not that it supports the
+claim. One claim without a quote turned out to be wrong and is marked with a
+correction. Check a claim's quotes before you rely on it. See
+[Why the output is trustworthy](../../crates/espigue/README.md#why-the-output-is-trustworthy).
 
 To generate your own:
 

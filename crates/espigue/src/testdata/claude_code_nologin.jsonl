@@ -1,0 +1,4 @@
+{"type":"system","subtype":"ui_invalidate"}
+{"type":"system","subtype":"init"}
+{"type":"assistant","error":"authentication_failed","is_api_error_message":true,"api_error":"no_credential","message":{"type":"message","role":"assistant","model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"Not logged in · Please run /login"}]}}
+{"type":"result","subtype":"success","is_error":true,"api_error_status":null,"api_error":"no_credential","stop_reason":"stop_sequence","terminal_reason":"api_error","num_turns":1,"result":"Not logged in · Please run /login"}

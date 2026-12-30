@@ -150,7 +150,7 @@ impl DraftGen<String> for NarrativeDraftGen {
         executor
             .execute_with_sampling(&agent_id, &prompt, &self.model, "narrative_draft", sampling)
             .await
-            .map_err(|e| TtdError::SpawnFailed(e.to_string()))
+            .map_err(TtdError::Executor)
     }
 }
 
@@ -505,7 +505,7 @@ impl NarrativeMerger {
             return executor
                 .execute(agent_id, &prompt, &self.model, "narrative_final_merge")
                 .await
-                .map_err(|e| TtdError::SpawnFailed(e.to_string()));
+                .map_err(TtdError::Executor);
         }
 
         // Sequential section merge: each section sees the previous section's
@@ -528,7 +528,7 @@ impl NarrativeMerger {
             let response = executor
                 .execute(agent_id, &prompt, &self.model, "narrative_section_merge")
                 .await
-                .map_err(|e| TtdError::SpawnFailed(e.to_string()))?;
+                .map_err(TtdError::Executor)?;
 
             // Guarantee the heading line survives even if the model dropped it.
             let section_text = if response.trim_start().starts_with("## ") {
@@ -578,7 +578,7 @@ impl Merger<String> for NarrativeMerger {
                         executor
                             .execute(&agent_id, &prompt, &self.model, "narrative_final_merge")
                             .await
-                            .map_err(|e| TtdError::SpawnFailed(e.to_string()))?
+                            .map_err(TtdError::Executor)?
                     }
                 }
             }
@@ -590,7 +590,7 @@ impl Merger<String> for NarrativeMerger {
                 executor
                     .execute(&agent_id, &prompt, &self.model, "narrative_final_merge")
                     .await
-                    .map_err(|e| TtdError::SpawnFailed(e.to_string()))?
+                    .map_err(TtdError::Executor)?
             }
         };
 
@@ -745,6 +745,7 @@ impl EvalFitness<String> for NarrativeEvalFitness {
                                 }
                                 parsed.score
                             }
+                            Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                             Err(e) => {
                                 tracing::debug!(
                                     dimension = dim.name,
@@ -778,6 +779,7 @@ impl EvalFitness<String> for NarrativeEvalFitness {
                             }
                             parsed.score
                         }
+                        Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                         Err(e) => {
                             tracing::debug!(
                                 dimension = "plan_conformance",
@@ -878,6 +880,7 @@ impl EvalFitness<String> for NarrativeEvalFitness {
                     let score =
                         match executor.execute(&agent_id, &prompt, &self.model, dim_name).await {
                             Ok(output) => parse_fitness_score(&output),
+                            Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                             Err(e) => {
                                 tracing::debug!(
                                     dimension = dim_name,
@@ -1590,6 +1593,65 @@ mod tests {
     }
 
     // ── Rubric-encoding Phase 1: planned-path tests (W-e714abb4) ─────────────
+
+    /// #11: a merge that follows a plan has two calls of its own: one for each
+    /// section, or one for the whole text when the drafts have no sections.
+    #[tokio::test]
+    async fn planned_merge_reports_a_refused_account() {
+        struct Refuses;
+        #[async_trait]
+        impl AgentExecutor for Refuses {
+            async fn execute(
+                &self,
+                _a: &base::identity::AgentId,
+                _i: &str,
+                _m: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                Err(base::error::AlzinaError::AccountRejected(task.into()))
+            }
+        }
+        let executor: Arc<dyn AgentExecutor> = Arc::new(Refuses);
+        let merger = NarrativeMerger::new("a", "m", stub_synthesis())
+            .with_profile(PromptProfile::V3LitReviewLong)
+            .with_plan(Some(Arc::new(fixture_plan())));
+        for (draft, task) in [
+            ("## Background\nA [C1].\n\n## Convergence\nB [C2].", "narrative_section_merge"),
+            ("One text without headings.", "narrative_final_merge"),
+        ] {
+            let err = merger
+                .merge(&[draft.to_string(), draft.to_string()], &executor, &TtdConfig::default())
+                .await
+                .unwrap_err();
+            assert!(err.is_account_rejected() && err.to_string().contains(task), "{task}: {err:?}");
+        }
+    }
+
+    /// #11: the plan judge is a separate call, so it needs its own check.
+    #[tokio::test]
+    async fn plan_judge_reports_a_refused_account() {
+        struct RefusesPlanJudge;
+        #[async_trait]
+        impl AgentExecutor for RefusesPlanJudge {
+            async fn execute(
+                &self,
+                _a: &base::identity::AgentId,
+                _i: &str,
+                _m: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                if task == "plan_conformance" {
+                    return Err(base::error::AlzinaError::AccountRejected("HTTP 402".into()));
+                }
+                Ok("<fitness_evaluation><score>4</score></fitness_evaluation>".into())
+            }
+        }
+        let mut judge = NarrativeEvalFitness::new("a", "m").with_plan(Some(Arc::new(fixture_plan())));
+        judge.profile = PromptProfile::V3LitReviewLong;
+        let executor: Arc<dyn AgentExecutor> = Arc::new(RefusesPlanJudge);
+        let result = judge.evaluate(&"draft".to_string(), &executor, &TtdConfig::default()).await;
+        assert!(matches!(&result, Err(e) if e.is_account_rejected()), "{result:?}");
+    }
 
     /// Build a sectioned fixture plan for the planned-path tests.
     fn fixture_plan() -> crate::ttd::plan::ReviewPlan {

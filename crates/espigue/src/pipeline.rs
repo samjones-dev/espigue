@@ -15,8 +15,10 @@ use base::EmbeddingTask;
 use orchestration::{
     ttd::{
         artifact::{ArgumentationGraph, SynthesisArtifact},
-        citations::{apply_author_year_citations, PaperMeta},
-        engine::{run_engine_with_bib, EngineConfig, ResumeState},
+        citations::{apply_author_year_citations, count_quoted, PaperMeta},
+        emit::{emit_review, Models, ReviewHeader, RunInfo, RunSettings},
+        review::render_review,
+        engine::{decode_checkpoint_payload, run_engine_with_bib, EngineConfig, ResumeState},
         retrieval::{CallbackLitSearch, LitRetriever, RetrievalPolicy},
         term_sheet::PromptProfile,
     },
@@ -28,6 +30,10 @@ use search::{
 };
 
 use crate::context::LitContext;
+
+#[cfg(test)]
+#[path = "search_lanes_tests.rs"]
+mod search_lanes_tests;
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -118,14 +124,6 @@ fn topicality_enabled() -> bool {
         .unwrap_or(true)
 }
 
-/// Fold two optional degradation reasons with `"; "`.
-fn fold_reason(a: Option<String>, b: Option<String>) -> Option<String> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-        (a, b) => a.or(b),
-    }
-}
-
 // ── Public surface ──────────────────────────────────────────────────────────
 
 /// Retrieval scope for a review run.
@@ -183,12 +181,16 @@ impl Default for ReviewOptions {
 pub struct ReviewResult {
     /// YAML-serialised `SynthesisArtifact` with full provenance.
     pub synthesis_yaml: String,
+    /// The review as markdown: `review.md`, the file a person reads.
+    pub review_markdown: String,
     /// Markdown rendering of the Stage-1 argumentation graph.
     pub graph_markdown: String,
     /// Generated run identifier (UUID).
     pub run_id: String,
-    /// Deduped rows written to `synthesis_bibliography` for this run.
-    pub bib_count: usize,
+    /// Papers found in all of this run's searches. `None` when they could not be counted.
+    pub papers_collected: Option<usize>,
+    /// Claim and paper pairs with a checked quote, out of all such pairs.
+    pub quoted_citations: (usize, usize),
     /// Final narrative text (empty on degraded paths that never synthesised).
     pub narrative: String,
     /// When true, the result is a partial/degraded synthesis.
@@ -276,12 +278,14 @@ fn build_run_record(
 // ── Seed-query decomposition ───────────────────────────────────────────────
 
 /// Decompose the research question into 3-6 short literature search queries via
-/// one executor spawn. Falls back to the raw question on any failure (loudly).
+/// one executor spawn. Falls back to the raw question on any failure (loudly),
+/// except a refused account (#11): no later call can succeed, so the run must
+/// end before it records a panel that was found with the raw question alone.
 async fn decompose_seed_queries(
     executor: &Arc<dyn AgentExecutor>,
     question: &str,
     model: &str,
-) -> Vec<String> {
+) -> base::AlzinaResult<Vec<String>> {
     use base::identity::AgentId;
 
     // Example-bleed guard (live probe 2026-07-02): the illustration below is
@@ -333,7 +337,7 @@ async fn decompose_seed_queries(
                     "seed query decomposition returned nothing usable — \
                      falling back to the raw question"
                 );
-                vec![question.to_string()]
+                Ok(vec![question.to_string()])
             } else {
                 tracing::info!(
                     target: "ttd_perf",
@@ -342,20 +346,84 @@ async fn decompose_seed_queries(
                     duration_ms = started.elapsed().as_millis() as u64,
                     "ttd_perf: seed query decomposition"
                 );
-                queries
+                Ok(queries)
             }
         }
+        Err(e @ base::error::AlzinaError::AccountRejected(_)) => Err(e),
         Err(e) => {
             tracing::warn!(
                 error = %e,
                 "seed query decomposition spawn failed — falling back to the raw question"
             );
-            vec![question.to_string()]
+            Ok(vec![question.to_string()])
         }
     }
 }
 
+/// The result of a run whose account was refused before its panel was recorded.
+fn refused_before_review(run_id: String, error: &base::error::AlzinaError) -> ReviewResult {
+    tracing::warn!(run_id = %run_id, error = %error, "synthesize: account refused before the review");
+    ReviewResult {
+        synthesis_yaml: String::new(),
+        review_markdown: String::new(),
+        graph_markdown: String::new(),
+        run_id,
+        papers_collected: Some(0),
+        quoted_citations: (0, 0),
+        narrative: String::new(),
+        degraded: true,
+        notice: format!(
+            "⚠ Synthesis degraded: {error}. The run stopped before the review began, so there \
+             is nothing to resume."
+        ),
+    }
+}
+
+// ── Relevance judges: what they read ───────────────────────────────────────
+
+/// What the reranker and the topicality gate read about each hit: "title
+/// (year)" and the abstract, from `papers`.
+///
+/// A hit carries only what its lane knew. For the local lane that is a chunk
+/// preview, perhaps from the middle of a results table, with no title. The
+/// matched text stands in when the corpus holds no abstract.
+async fn judge_texts(pool: &sqlx::SqlitePool, hits: &[FusedHit]) -> Vec<String> {
+    let placeholders = vec!["?"; hits.len()].join(",");
+    let sql = format!(
+        "SELECT paper_id, title, year, abstract FROM papers WHERE paper_id IN ({placeholders})"
+    );
+    let mut q = sqlx::query_as::<_, (String, String, Option<i64>, Option<String>)>(&sql);
+    for h in hits {
+        q = q.bind(&h.source_id);
+    }
+    let rows = q.fetch_all(pool).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "judge_texts: papers query failed — judging on lane previews");
+        Vec::new()
+    });
+    let papers: std::collections::HashMap<_, _> =
+        rows.into_iter().map(|(id, title, year, text)| (id, (title, year, text))).collect();
+
+    hits.iter()
+        .map(|h| {
+            let (title, year, text) = match papers.get(&h.source_id) {
+                Some((title, year, text)) => (title.as_str(), *year, text.as_deref()),
+                None => (h.title.as_str(), None, None),
+            };
+            let heading = match year {
+                Some(y) => format!("{title} ({y})"),
+                None => title.to_string(),
+            };
+            let text = text.filter(|t| !t.trim().is_empty()).unwrap_or(&h.content_preview);
+            format!("{heading}\n{text}")
+        })
+        .collect()
+}
+
 // ── Topicality gate (Lever A) ──────────────────────────────────────────────
+
+/// The topicality gate never cuts a panel below this many papers. The value is
+/// a judgement, not a measurement.
+const MIN_PANEL: usize = 3;
 
 /// Parse the on-topic indices a gate reply names: every in-range integer.
 fn parse_keep_indices(raw: &str, n: usize) -> std::collections::BTreeSet<usize> {
@@ -365,31 +433,44 @@ fn parse_keep_indices(raw: &str, n: usize) -> std::collections::BTreeSet<usize> 
         .collect()
 }
 
+/// What the topicality gate has to say about its work.
+#[derive(Debug, PartialEq)]
+enum GateNotice {
+    /// It gave no usable verdict, so off-topic papers may have come through.
+    Failed(String),
+    /// It judged the papers. Says what it did with the off-topic ones.
+    Screened(String),
+}
+
 /// LLM topicality gate over the fused candidates (binary drop).
 ///
 /// Loud-degrade: a spawn failure, an unparseable reply, or a verdict that would
-/// empty the panel keeps EVERY candidate and returns a notice. Returns
-/// `(survivors, Option<notice>)`.
+/// empty the panel keeps EVERY candidate and returns [`GateNotice::Failed`]. A
+/// verdict that names fewer than [`MIN_PANEL`] papers is topped up with the
+/// best-ranked of the rest, and the notice says so. The gate then worked, even
+/// when that brings every paper back. Returns `(survivors, Option<notice>)`.
+///
+/// A refused account is the only error (#11). No later call can succeed, so the
+/// run must end before it records a panel that this gate never screened.
 async fn topicality_gate(
     executor: &Arc<dyn AgentExecutor>,
     question: &str,
     hits: Vec<FusedHit>,
     model: &str,
-) -> (Vec<FusedHit>, Option<String>) {
+    pool: &sqlx::SqlitePool,
+) -> base::AlzinaResult<(Vec<FusedHit>, Option<GateNotice>)> {
     use base::identity::AgentId;
 
     if hits.len() < 2 {
-        return (hits, None);
+        return Ok((hits, None));
     }
     let n = hits.len();
 
-    let listing = hits
+    let listing = judge_texts(pool, &hits)
+        .await
         .iter()
         .enumerate()
-        .map(|(i, h)| {
-            let preview: String = h.content_preview.chars().take(300).collect();
-            format!("[{i}] {}\n{}", h.title, preview)
-        })
+        .map(|(i, text)| format!("[{i}] {text}"))
         .collect::<Vec<_>>()
         .join("\n\n");
 
@@ -426,16 +507,19 @@ async fn topicality_gate(
         .await
     {
         Ok(r) => r,
+        Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(e),
         Err(e) => {
             tracing::warn!(error = %e, "topicality gate spawn failed — keeping all candidates");
-            return (
+            return Ok((
                 hits,
-                Some(format!("topicality gate unavailable: {e} — all sources kept")),
-            );
+                Some(GateNotice::Failed(format!(
+                    "topicality gate unavailable: {e} — all sources kept"
+                ))),
+            ));
         }
     };
 
-    let keep = parse_keep_indices(&raw, n);
+    let mut keep = parse_keep_indices(&raw, n);
 
     if keep.is_empty() {
         tracing::warn!(
@@ -444,13 +528,13 @@ async fn topicality_gate(
             duration_ms = started.elapsed().as_millis() as u64,
             "topicality gate named no on-topic candidates — keeping all (loud-degrade)"
         );
-        return (
+        return Ok((
             hits,
-            Some(format!(
+            Some(GateNotice::Failed(format!(
                 "topicality gate flagged all {n} candidates off-topic or did not parse \
                  — kept all (retrieval may be off-target)"
-            )),
-        );
+            ))),
+        ));
     }
     if keep.len() == n {
         tracing::info!(
@@ -459,8 +543,17 @@ async fn topicality_gate(
             duration_ms = started.elapsed().as_millis() as u64,
             "ttd_perf: topicality gate — all candidates on-topic, no drops"
         );
-        return (hits, None);
+        return Ok((hits, None));
     }
+
+    let judged_on_topic = keep.len();
+    for i in 0..n {
+        if keep.len() >= MIN_PANEL {
+            break;
+        }
+        keep.insert(i);
+    }
+    let added_back = keep.len() - judged_on_topic;
 
     let dropped = n - keep.len();
     let kept_hits: Vec<FusedHit> = hits
@@ -473,13 +566,19 @@ async fn topicality_gate(
         target: "ttd_perf",
         dropped,
         kept = kept_hits.len(),
+        added_back,
         duration_ms = started.elapsed().as_millis() as u64,
         "ttd_perf: topicality gate dropped {dropped} off-topic candidate(s)"
     );
-    (
-        kept_hits,
-        Some(format!("topicality gate dropped {dropped} off-topic source(s)")),
-    )
+    let notice = if added_back > 0 {
+        format!(
+            "topicality gate found only {judged_on_topic} of {n} sources on topic — kept the \
+             {added_back} best-ranked of the rest to make a panel"
+        )
+    } else {
+        format!("topicality gate dropped {dropped} off-topic source(s)")
+    };
+    Ok((kept_hits, Some(GateNotice::Screened(notice))))
 }
 
 // ── Stage-2 panel refresher ────────────────────────────────────────────────
@@ -618,6 +717,20 @@ async fn log_text_held(
     emit_text_held(run_id, step, &kinds, quotes.as_deref());
 }
 
+/// One "text held" line: its step, then papers and, for a step that checked
+/// quotes, quotes verified and rejected, each as abstract only, full text, none.
+#[cfg(test)]
+type TextHeldLine = (String, [usize; 3], Option<[(usize, usize); 3]>);
+
+#[cfg(test)]
+thread_local! {
+    /// The "text held" lines logged on this thread. A test cannot read them from
+    /// a tracing subscriber: with parallel tests, tracing may cache a log call
+    /// as unused.
+    static TEXT_HELD_LINES: std::cell::RefCell<Vec<TextHeldLine>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The one place that writes the "text held" line, so its fields stay the same.
 /// The quote fields are left out for a step that has no quotes to check.
 fn emit_text_held(
@@ -629,6 +742,13 @@ fn emit_text_held(
     use search::TextHeld::{AbstractOnly, FullText, None as NoText};
     let n_papers = |kind| papers.iter().filter(|k| **k == kind).count();
     let n_quotes = |kind, ok| quotes.map(|q| q.iter().filter(|x| **x == (kind, ok)).count());
+    #[cfg(test)]
+    TEXT_HELD_LINES.with_borrow_mut(|lines| {
+        let kinds = [AbstractOnly, FullText, NoText];
+        let checked = |kind| (n_quotes(kind, true).unwrap(), n_quotes(kind, false).unwrap());
+        let checked = quotes.map(|_| kinds.map(checked));
+        lines.push((step.to_string(), kinds.map(n_papers), checked));
+    });
     tracing::info!(
         target: "ttd_perf",
         run_id = %run_id,
@@ -660,9 +780,22 @@ async fn run_three_lane_fusion(
     query: &str,
     top_k: usize,
     policy: RetrievalPolicy,
-) -> (Vec<FusedHit>, Option<String>, Vec<tokio::task::JoinHandle<()>>) {
-    use base::{VectorFilters, VectorStore};
+) -> (Vec<FusedHit>, Vec<String>, Vec<tokio::task::JoinHandle<()>>) {
+    run_fusion_with_live_queries(ctx, query, &[query.to_string()], top_k, policy).await
+}
 
+/// [`run_three_lane_fusion`] with separate wording for the live services.
+///
+/// arXiv and Semantic Scholar match keywords, so they get `live_queries`, one
+/// search each. The local embedding search and the reranker read `query` whole,
+/// where long text helps.
+async fn run_fusion_with_live_queries(
+    ctx: &LitContext,
+    query: &str,
+    live_queries: &[String],
+    top_k: usize,
+    policy: RetrievalPolicy,
+) -> (Vec<FusedHit>, Vec<String>, Vec<tokio::task::JoinHandle<()>>) {
     let lit_store = &ctx.lit_store;
     let s2_client = &ctx.s2_client;
     let embedder = &ctx.embedder;
@@ -671,14 +804,15 @@ async fn run_three_lane_fusion(
     let top_k = top_k.clamp(1, TOP_K_HARD_CAP);
     let fusion_start = std::time::Instant::now();
 
-    // Embed query once (shared across arxiv + S2 cosine ranking).
+    // Embed query once, for the local lane.
     let embed_start = std::time::Instant::now();
     let query_vec = match embedder.embed(query, EmbeddingTask::Query).await {
         Ok(v) => v,
         Err(e) => {
             let reason = format!("query embedding failed: {e}");
             tracing::warn!(query = %query, error = %e, "synthesize: query embed failed");
-            return (vec![], Some(reason), vec![]);
+            let loss = lost("the first search could not start", &reason, "so it found no papers");
+            return (vec![], vec![loss], vec![]);
         }
     };
     tracing::info!(
@@ -695,26 +829,21 @@ async fn run_three_lane_fusion(
         );
     }
 
+    let deadline = tokio::time::Instant::now() + ctx.live_limit;
     let arxiv_start = std::time::Instant::now();
     let s2_start = std::time::Instant::now();
-    let internal_start = std::time::Instant::now();
 
-    let (
-        (arxiv_hits, arxiv_degraded),
-        (s2_hits, s2_degraded),
-        (internal_hits, internal_degraded),
-    ) = tokio::join!(
+    let ((arxiv_hits, arxiv_papers, arxiv_degraded), (s2_hits, s2_papers, s2_degraded)) = tokio::join!(
         // ── arxiv lane ──────────────────────────────────────────────────────
         async {
             if policy == RetrievalPolicy::LocalOnly {
-                (vec![], None)
+                (vec![], vec![], None)
             } else {
                 run_arxiv_lane_for_synthesize(
-                    query,
-                    &query_vec,
-                    lit_store,
-                    embedder.as_ref(),
-                    Some(ctx.lit_pool.as_ref()),
+                    live_queries,
+                    top_k,
+                    deadline,
+                    &ctx.arxiv_client,
                     gateway,
                 )
                 .await
@@ -723,55 +852,48 @@ async fn run_three_lane_fusion(
         // ── S2 lane ─────────────────────────────────────────────────────────
         async {
             if policy == RetrievalPolicy::LocalOnly {
-                (vec![], None)
+                (vec![], vec![], None)
             } else {
-                // Acquire + backoff live inside the lane now — one paced
-                // token per attempt (budget exhaustion degrades in-lane).
-                run_s2_lane_for_synthesize(
-                    query,
-                    s2_client,
-                    Some(ctx.lit_pool.as_ref()),
-                    Some(lit_store.as_ref()),
-                    Some(embedder.as_ref()),
-                    gateway,
-                )
-                .await
+                // Pacing, budget and backoff live inside the lane.
+                run_s2_lane_for_synthesize(live_queries, top_k, deadline, s2_client, gateway).await
             }
         },
-        // ── Lit-corpus kNN lane ─────────────────────────────────────────────
-        async {
-            if policy == RetrievalPolicy::LocalOnly || warm_internal_lane_enabled() {
-                match lit_store
-                    .search(&query_vec, top_k, &VectorFilters::default())
-                    .await
-                {
-                    Ok(vec_hits) => {
-                        let hits: Vec<base::SearchResultHit> = vec_hits
-                            .into_iter()
-                            .map(|h| base::SearchResultHit {
-                                source_type: h.metadata.source_type.clone(),
-                                source_id: h.metadata.source_id.clone(),
-                                source_agent: h.metadata.source_agent.clone(),
-                                source_date: h.metadata.source_date.clone(),
-                                domain: h.metadata.domain.clone(),
-                                content: h.content.unwrap_or_else(|| h.metadata.content_preview.clone()),
-                                content_preview: h.metadata.content_preview,
-                                relevance: h.similarity,
-                            })
-                            .collect();
-                        (hits, None)
-                    }
-                    Err(e) => {
-                        let reason = format!("lit kNN lane failed: {e}");
-                        tracing::warn!(query = %query, error = %e, "synthesize: lit kNN lane error");
-                        (vec![], Some(reason))
-                    }
-                }
-            } else {
-                (vec![], None)
+    );
+    save_fetched(ctx, arxiv_papers, s2_papers, top_k, SAVE_LIMIT).await;
+
+    // ── Lit-corpus kNN lane ─────────────────────────────────────────────────
+    // Runs after the live lanes have saved their papers, so papers new today
+    // and papers from earlier runs compete for the same local votes.
+    let internal_start = std::time::Instant::now();
+    let search_local = policy == RetrievalPolicy::LocalOnly || warm_internal_lane_enabled();
+    let (internal_hits, internal_degraded) = if search_local {
+        match search::nearest_papers(lit_store.as_ref(), &query_vec, top_k).await {
+            Ok(vec_hits) => {
+                let hits: Vec<base::SearchResultHit> = vec_hits
+                    .into_iter()
+                    .map(|h| base::SearchResultHit {
+                        source_type: h.metadata.source_type.clone(),
+                        source_id: h.metadata.source_id.clone(),
+                        source_agent: h.metadata.source_agent.clone(),
+                        source_date: h.metadata.source_date.clone(),
+                        domain: h.metadata.domain.clone(),
+                        // Empty when the store holds only a preview.
+                        content: h.content.unwrap_or_default(),
+                        content_preview: h.metadata.content_preview,
+                        relevance: h.similarity,
+                    })
+                    .collect();
+                (hits, None)
+            }
+            Err(e) => {
+                let reason = format!("lit kNN lane failed: {e}");
+                tracing::warn!(query = %query, error = %e, "synthesize: lit kNN lane error");
+                (vec![], Some(reason))
             }
         }
-    );
+    } else {
+        (vec![], None)
+    };
 
     tracing::info!(
         target: "ttd_perf",
@@ -795,43 +917,33 @@ async fn run_three_lane_fusion(
         "ttd_perf: fusion internal hybrid lane"
     );
 
-    // Fold lane degradation reasons.
-    let lane_degraded: Option<String> = [arxiv_degraded, s2_degraded, internal_degraded]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("; ")
-        .into();
-    let lane_degraded = if lane_degraded.as_deref() == Some("") {
-        None
-    } else {
-        lane_degraded
-    };
+    // One entry for each loss, in our own words.
+    let mut losses = lane_losses(arxiv_degraded, s2_degraded, internal_degraded);
 
-    // Three-lane RRF fusion + quality gate.
+    // Three-lane RRF fusion.
     let fused = search::fuse_rrf_three_lane(
         &internal_hits,
         &arxiv_hits,
         &s2_hits,
         search::RRF_K_DEFAULT,
     );
-    let (mut fused, mut degradation_reason) = search::gate_fused(fused, lane_degraded);
+    let (mut fused, gate_reason) = search::gate_fused(fused, None);
+    losses.extend(gate_reason);
 
     // ── Lever B: cross-encoder rerank (reorder + drop floor) ──────────────────
+    let mut reranked = false;
     if rerank_enabled() {
         if let Some(reranker) = ctx.reranker.as_ref() {
             if !fused.is_empty() {
                 let rerank_start = std::time::Instant::now();
-                let docs: Vec<String> = fused
-                    .iter()
-                    .map(|h| format!("{}\n{}", h.title, h.content_preview))
-                    .collect();
+                let docs = judge_texts(ctx.lit_pool.as_ref(), &fused).await;
                 match reranker.svc.rerank(query, &docs).await {
                     Ok(scores) => {
-                        let (reranked, rerank_reason) =
+                        let (reordered, rerank_reason) =
                             search::apply_rerank(fused, &scores, reranker.min_score);
-                        fused = reranked;
-                        degradation_reason = fold_reason(degradation_reason, rerank_reason);
+                        fused = reordered;
+                        reranked = true;
+                        losses.extend(rerank_reason);
                         tracing::info!(
                             target: "ttd_perf",
                             n_after = fused.len(),
@@ -843,16 +955,26 @@ async fn run_three_lane_fusion(
                         tracing::warn!(
                             query = %query,
                             error = %e,
-                            "rerank failed — keeping RRF order (loud-degrade)"
+                            "rerank failed — ordering by similarity (loud-degrade)"
                         );
-                        degradation_reason = fold_reason(
-                            degradation_reason,
-                            Some(format!("cross-encoder reranker unavailable: {e}")),
-                        );
+                        losses.push(lost(
+                            "the reranker failed",
+                            &e.to_string(),
+                            "so the search alone set the order of the first papers",
+                        ));
                     }
                 }
             }
         }
+    }
+
+    // Lane votes say who found a paper, not whether it is about the query. When
+    // no reranker read the texts, similarity to the query decides, and votes
+    // order only the papers the local lane did not reach.
+    if !reranked {
+        let nearest: std::collections::HashMap<&str, usize> =
+            internal_hits.iter().enumerate().map(|(i, h)| (h.source_id.as_str(), i)).collect();
+        fused.sort_by_key(|h| nearest.get(h.source_id.as_str()).copied().unwrap_or(usize::MAX));
     }
 
     // Trim to top_k after gate + rerank.
@@ -861,20 +983,20 @@ async fn run_three_lane_fusion(
     tracing::info!(
         target: "ttd_perf",
         n_fused = fused.len(),
-        degraded = degradation_reason.is_some(),
+        degraded = !losses.is_empty(),
         duration_ms = fusion_start.elapsed().as_millis() as u64,
         "ttd_perf: three-lane fusion complete"
     );
 
     // A3 contract: LocalOnly means no search, no gateway acquire, no ingest.
     if policy == RetrievalPolicy::LocalOnly {
-        return (fused, degradation_reason, vec![]);
+        return (fused, losses, vec![]);
     }
 
     // ── Background full-text promotion (top-k hits) ───────────────────────────
     let promotion_handles = spawn_fulltext_promotion(ctx, &fused);
 
-    (fused, degradation_reason, promotion_handles)
+    (fused, losses, promotion_handles)
 }
 
 /// Spawn background full-text promotion for each hit: ar5iv HTML for `arxiv:*`,
@@ -1130,60 +1252,312 @@ fn spawn_fulltext_promotion(
     promotion_handles
 }
 
-/// arxiv lane — abstract-first, skip-if-ingested. Full-text promotion fires
-/// later on top-k hits.
-async fn run_arxiv_lane_for_synthesize(
-    query: &str,
-    query_vec: &[f32],
-    lit_store: &search::SqliteVecStore,
-    embedder: &dyn base::EmbeddingService,
-    lit_pool: Option<&sqlx::SqlitePool>,
-    gateway: &Arc<search::LitGateway>,
-) -> (Vec<search::ArxivHit>, Option<String>) {
-    use base::{VectorFilters, VectorStore};
-    use search::{Acquire, ArxivClient, ArxivConfig, Endpoint};
+/// One paper as a live service returned it.
+enum Fetched {
+    Arxiv(search::ArxivResult),
+    S2(search::S2PaperFull),
+}
 
-    let client = match ArxivClient::new(ArxivConfig::default()) {
-        Ok(c) => c,
-        Err(e) => {
-            let r = format!("arxiv client build failed: {e}");
-            tracing::warn!(error = %e, "synthesize: arxiv client init failed");
-            return (vec![], Some(r));
+/// The corpus id of a Semantic Scholar paper: its arXiv id when it has one.
+fn s2_paper_id(p: &search::S2PaperFull) -> String {
+    match &p.arxiv_id {
+        Some(id) => format!("arxiv:{id}"),
+        None => format!("s2:{}", p.s2_id),
+    }
+}
+
+impl Fetched {
+    fn id(&self) -> String {
+        match self {
+            Fetched::Arxiv(p) => format!("arxiv:{}", p.arxiv_id),
+            Fetched::S2(p) => s2_paper_id(p),
+        }
+    }
+
+    fn has_abstract(&self) -> bool {
+        let text = match self {
+            Fetched::Arxiv(p) => Some(&p.abstract_text),
+            Fetched::S2(p) => p.abstract_text.as_ref(),
+        };
+        text.is_some_and(|t| !t.trim().is_empty())
+    }
+
+    /// Save the paper and embed its abstract.
+    async fn save(&self, ctx: &LitContext) -> base::AlzinaResult<()> {
+        let (pool, store) = (ctx.lit_pool.as_ref(), ctx.lit_store.as_ref());
+        let embedder = ctx.embedder.as_ref();
+        match self {
+            Fetched::Arxiv(p) => search::persist_arxiv_abstract(pool, store, embedder, p).await,
+            Fetched::S2(p) => match &p.arxiv_id {
+                Some(id) => {
+                    let meta = search::ArxivResult {
+                        arxiv_id: id.clone(),
+                        title: p.title.clone(),
+                        abstract_text: p.abstract_text.clone().unwrap_or_default(),
+                        authors: p.authors.clone(),
+                        published: p
+                            .year
+                            .map(|y| format!("{y}-01-01T00:00:00Z"))
+                            .unwrap_or_default(),
+                    };
+                    search::persist_arxiv_abstract(pool, store, embedder, &meta).await
+                }
+                None => search::persist_s2_abstract(pool, store, embedder, p).await,
+            },
+        }
+    }
+}
+
+/// Papers saved at the same time. Each one waits for an embedding call.
+const SAVES_AT_ONCE: usize = 8;
+/// No save starts later than this after the first. With [`LIVE_LIMIT`] it
+/// leaves a gap search 45 of its 180 seconds for everything else.
+const SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Save every paper the live services returned with an abstract, not only the
+/// ones a lane puts forward. The local search that follows then ranks them all
+/// by similarity to the question. Papers a lane puts forward are saved even
+/// without an abstract, so that the panel can name them.
+///
+/// Both lanes are saved here, best first, so one paper is not saved twice.
+async fn save_fetched(
+    ctx: &LitContext,
+    arxiv: Vec<Fetched>,
+    s2: Vec<Fetched>,
+    top_k: usize,
+    limit: std::time::Duration,
+) {
+    let started = std::time::Instant::now();
+    let ranked = |papers: Vec<Fetched>| papers.into_iter().enumerate();
+    let mut papers: Vec<(usize, Fetched)> = ranked(arxiv).chain(ranked(s2)).collect();
+    papers.sort_by_key(|(rank, _)| *rank);
+    let mut seen = std::collections::HashSet::new();
+    papers.retain(|(rank, p)| (*rank < top_k || p.has_abstract()) && seen.insert(p.id()));
+    if papers.is_empty() {
+        return;
+    }
+
+    let n_papers = papers.len();
+    let (mut n_saved, mut n_known, mut n_late) = (0usize, 0usize, 0usize);
+    let mut saves = tokio::task::JoinSet::new();
+    let mut count = |saved: Result<bool, tokio::task::JoinError>| {
+        if matches!(saved, Ok(true)) {
+            n_saved += 1;
         }
     };
+    for (_, paper) in papers {
+        let id = paper.id();
+        match search::paper_is_ingested(ctx.lit_pool.as_ref(), &id).await {
+            Ok(true) => {
+                n_known += 1;
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                paper_id = %id,
+                error = %e,
+                "synthesize: paper_is_ingested probe failed (DB fault, NOT a confirmed miss); proceeding to re-ingest"
+            ),
+        }
+        if saves.len() >= SAVES_AT_ONCE
+            && let Some(saved) = saves.join_next().await
+        {
+            count(saved);
+        }
+        if started.elapsed() > limit {
+            n_late += 1;
+            continue;
+        }
+        let ctx = ctx.clone();
+        saves.spawn(async move {
+            let saved = paper.save(&ctx).await;
+            if let Err(e) = &saved {
+                tracing::warn!(paper_id = %id, error = %e, "synthesize: saving a paper failed; skipping");
+            }
+            saved.is_ok()
+        });
+    }
+    while let Some(saved) = saves.join_next().await {
+        count(saved);
+    }
+    if n_late > 0 {
+        tracing::warn!(n_late, n_papers, "synthesize: out of time to save every fetched paper");
+    }
+    tracing::info!(
+        target: "ttd_perf",
+        n_papers,
+        n_saved,
+        n_known,
+        n_late,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "ttd_perf: fetched papers saved (abstract only, skip-if-ingested)"
+    );
+}
+
+/// How long one search may wait for arXiv and Semantic Scholar together. What
+/// has arrived by then is used, and the local search runs whatever happened.
+///
+/// In three logged runs every arXiv search that got an answer had it within 68
+/// seconds, queue included. A gap search is abandoned after 180 seconds with
+/// nothing to show, so this leaves half of that for saving papers and for the
+/// local search.
+pub const LIVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Fewer distinct arXiv papers than this, and the lane searches again with
+/// looser queries.
+const ARXIV_ENOUGH: usize = 5;
+/// Papers to ask for in one live search. A call costs the same for 10 or 30,
+/// every paper fetched is saved, and Stage 0 asks for as many.
+const LIVE_RESULTS: usize = 30;
+
+/// What a live lane lost.
+#[derive(Debug, PartialEq)]
+enum LaneLoss {
+    /// Searches failed. Holds the first error as it came.
+    Failed(String),
+    /// Every one of this many queries was answered, and none matched a paper.
+    NoMatch(usize),
+}
+
+/// What a live lane says about its losses, or `None` when they are few.
+///
+/// One query with no match is an ordinary answer. Several queries that all
+/// match nothing mean the service or the queries are at fault. When half or
+/// more were answered, the count at the end of the run is enough: see
+/// [`lost_searches`].
+fn live_lane_loss(n_queries: usize, n_papers: usize, errors: &[String]) -> Option<LaneLoss> {
+    match errors {
+        [] if n_papers == 0 && n_queries > 1 => Some(LaneLoss::NoMatch(n_queries)),
+        [first, ..] if errors.len() * 2 > n_queries => Some(LaneLoss::Failed(first.clone())),
+        _ => None,
+    }
+}
+
+/// How a loss of the first search begins, for one live service.
+fn search_failed(service: &str) -> String {
+    format!("the {service} search failed")
+}
+
+/// The searches that one service left unanswered over the whole run.
+#[derive(Debug, PartialEq)]
+struct LostSearches {
+    service: &'static str,
+    /// More than half got no answer. The review was then built mostly without
+    /// that service, and a reader should know before trusting what it says is
+    /// missing from the literature. Fewer losses are a note, because other
+    /// searches and the local corpus overlap them.
+    mostly: bool,
+    text: String,
+}
+
+/// One entry for each service that left a search unanswered.
+fn lost_searches(gateway: &search::LitGateway) -> Vec<LostSearches> {
+    [("arXiv", search::Endpoint::ArxivSearch), ("Semantic Scholar", search::Endpoint::S2)]
+        .into_iter()
+        .map(|(service, endpoint)| (service, gateway.search_tally(endpoint)))
+        .filter(|(_, tally)| tally.lost > 0)
+        .map(|(service, tally)| LostSearches {
+            service,
+            mostly: tally.lost * 2 > tally.asked,
+            text: format!(
+                "{} of {} {service} look-ups got no answer (refused, failed, too slow or over \
+                 the run's limit)",
+                tally.lost, tally.asked
+            ),
+        })
+        .collect()
+}
+
+/// Add the counts of lost searches to the `losses` of the first search. The
+/// first search and the count can tell of the same outage, so a service that is
+/// already among the losses gets its count there and no second entry. Returns
+/// the counts that are only notes.
+fn add_lost_searches(losses: &mut Vec<String>, counts: Vec<LostSearches>) -> Vec<String> {
+    let mut notes = Vec::new();
+    for LostSearches { service, mostly, text } in counts {
+        if let Some(told) = losses.iter_mut().find(|l| l.starts_with(&search_failed(service))) {
+            told.push_str(&format!(", and in the whole run {text}"));
+        } else if mostly {
+            losses.push(text);
+        } else {
+            notes.push(text);
+        }
+    }
+    notes
+}
+
+/// arxiv lane — returns arXiv's own first `top_k` hits in arXiv's order, and
+/// every paper it fetched. Full-text promotion fires later on top-k hits.
+async fn run_arxiv_lane_for_synthesize(
+    queries: &[String],
+    top_k: usize,
+    deadline: tokio::time::Instant,
+    client: &search::ArxivClient,
+    gateway: &Arc<search::LitGateway>,
+) -> (Vec<search::ArxivHit>, Vec<Fetched>, Option<LaneLoss>) {
+    use search::Endpoint;
 
     // Live probes 2026-07-02/03: this call was single-shot — one transport
     // blip degraded the arXiv lane for the whole run, twice in a row. Route
-    // it through the gateway's clawd-parity backoff. Each ATTEMPT re-acquires
-    // a paced token (1 req/3s courtesy rate) and consumes a budget slot, so
-    // retrying can never exceed the API rate — it only spends bounded budget
-    // on tail reliability.
+    // it through the gateway's clawd-parity backoff. Each ATTEMPT waits for a
+    // paced slot (1 req/3s courtesy rate), so retrying can never exceed the
+    // API rate. Only the first attempt spends budget.
     let search_start = std::time::Instant::now();
-    let search_result = gateway
-        .with_backoff(Endpoint::ArxivSearch, || async {
-            match gateway.acquire(Endpoint::ArxivSearch).await {
-                Acquire::BudgetExhausted => Err(search::RetryAdvice::Fatal(
-                    "arxiv per-run call budget exhausted — lane degraded to local".into(),
-                )),
-                Acquire::Proceed => client.search(query).await.map_err(|e| {
-                    let msg = e.to_string();
-                    if live_lane_error_is_transient(&msg) {
-                        search::RetryAdvice::Retry { error: msg, retry_after: None }
-                    } else {
-                        search::RetryAdvice::Fatal(msg)
-                    }
-                }),
-            }
-        })
-        .await;
-    let arxiv_results = match search_result {
-        Ok(r) => r,
-        Err(e) => {
-            let r = format!("arxiv search failed: {e}");
-            tracing::warn!(error = %e, "synthesize: arxiv search failed");
-            return (vec![], Some(r));
-        }
+    let limit = top_k.max(LIVE_RESULTS);
+    let ask = |expression: String| async move {
+        gateway
+            .arxiv_searches
+            .get_or_fetch(&expression, limit, || {
+                gateway.call(Endpoint::ArxivSearch, || async {
+                    client
+                        .search_up_to(&expression, limit)
+                        .await
+                        .map_err(|e| e.into_retry_advice())
+                })
+            })
+            .await
     };
+    let by_id = |p: &search::ArxivResult| p.arxiv_id.clone();
+    let forms: Vec<_> = queries
+        .iter()
+        .filter_map(|q| search::ArxivQuery::from_text(q).map(|form| (q.as_str(), form)))
+        .collect();
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut strict = Vec::new();
+    // One call for each query. Two in one call share its 30 places, and the
+    // service gives them to whichever has more to say.
+    for (query, form) in &forms {
+        match search::in_time(deadline, ask(form.strict.clone())).await {
+            Ok(papers) => strict.push(papers),
+            Err(e) => {
+                tracing::warn!(query = %query, error = %e, "arXiv search lost");
+                errors.push(e);
+            }
+        }
+    }
+    let mut arxiv_results = search::merge_ranked(strict, by_id);
+    // Too few papers match every term: accept any term, ranked below them. A
+    // failure is not a lack of matches, so it does not set this off.
+    if errors.is_empty() && arxiv_results.len() < ARXIV_ENOUGH.min(top_k) {
+        let mut broad = Vec::new();
+        for (query, form) in &forms {
+            let Some(any_term) = form.broad.clone() else { continue };
+            match search::in_time(deadline, ask(any_term)).await {
+                Ok(papers) => broad.push(papers),
+                Err(e) => {
+                    tracing::warn!(query = %query, error = %e, "arXiv any-term search lost");
+                    errors.push(e);
+                }
+            }
+        }
+        arxiv_results.extend(search::merge_ranked(broad, by_id));
+        arxiv_results = search::merge_ranked(vec![arxiv_results], by_id);
+    }
+    for i in 0..queries.len() {
+        gateway.record_search(Endpoint::ArxivSearch, i >= errors.len());
+    }
+    let notice = live_lane_loss(queries.len(), arxiv_results.len(), &errors);
     tracing::info!(
         target: "ttd_perf",
         n_results = arxiv_results.len(),
@@ -1191,224 +1565,76 @@ async fn run_arxiv_lane_for_synthesize(
         "ttd_perf: arxiv API search"
     );
 
-    if arxiv_results.is_empty() {
-        return (vec![], None);
-    }
-
-    if let Some(pool) = lit_pool {
-        let persist_start = std::time::Instant::now();
-        let mut n_ingested = 0usize;
-        let mut n_skipped = 0usize;
-        for meta in &arxiv_results {
-            let paper_id = format!("arxiv:{}", meta.arxiv_id);
-            let already = match search::paper_is_ingested(pool, &paper_id).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(
-                        paper_id = %paper_id,
-                        error = %e,
-                        "synthesize: paper_is_ingested probe failed (DB fault, NOT a confirmed miss); proceeding to re-ingest"
-                    );
-                    false
-                }
-            };
-            if already {
-                n_skipped += 1;
-                continue;
-            }
-
-            match search::persist_arxiv_abstract(pool, lit_store, embedder, meta).await {
-                Ok(()) => n_ingested += 1,
-                Err(e) => tracing::warn!(
-                    arxiv_id = %meta.arxiv_id,
-                    error = %e,
-                    "synthesize: persist_arxiv_abstract failed; skipping"
-                ),
-            }
-        }
-        tracing::info!(
-            target: "ttd_perf",
-            n_papers = arxiv_results.len(),
-            n_ingested,
-            n_skipped,
-            duration_ms = persist_start.elapsed().as_millis() as u64,
-            "ttd_perf: arxiv abstract-only ingest (skip-if-ingested)"
-        );
-    }
-
-    let filters = VectorFilters::default();
-    let vec_hits = match lit_store.search(query_vec, 10, &filters).await {
-        Ok(h) => h,
-        Err(e) => {
-            let r = format!("arxiv kNN search failed: {e}");
-            tracing::warn!(error = %e, "synthesize: arxiv kNN failed");
-            return (vec![], Some(r));
-        }
-    };
-
-    let hits = vec_hits
-        .into_iter()
-        .map(|h| search::ArxivHit {
-            arxiv_id: h.metadata.source_id.clone(),
-            title: h.metadata.section.clone().unwrap_or_else(|| h.metadata.source_id.clone()),
-            section: h.metadata.section.unwrap_or_default(),
-            content: h.content.unwrap_or_else(|| h.metadata.content_preview.clone()),
-            content_preview: base::truncate_for_preview(&h.metadata.content_preview),
-            relevance: h.similarity,
+    let hits = arxiv_results
+        .iter()
+        .take(top_k)
+        .enumerate()
+        .map(|(i, r)| search::ArxivHit {
+            arxiv_id: format!("arxiv:{}", r.arxiv_id),
+            title: r.title.clone(),
+            section: "Abstract".to_string(),
+            content_preview: base::truncate_for_preview(&r.abstract_text),
+            content: r.abstract_text.clone(),
+            relevance: 1.0 / (i + 1) as f32,
         })
         .collect();
 
-    (hits, None)
+    (hits, arxiv_results.into_iter().map(Fetched::Arxiv).collect(), notice)
 }
 
 /// S2 lane — abstract-first, skip-if-ingested, canonical keying.
-/// Transient-vs-fatal classifier for live-lane search errors (arXiv Atom +
-/// S2 enrich), matched on the lanes' own error message formats.
-///
-/// Transient (retry, paced by the gateway): transport-level send/read
-/// failures — no HTTP exchange completed — plus HTTP 429 and 5xx, plus
-/// truncated-body decode failures. Fatal (surface immediately): everything
-/// else — 4xx bad-query/auth errors that retrying cannot help.
-fn live_lane_error_is_transient(msg: &str) -> bool {
-    let m = msg.to_ascii_lowercase();
-    m.contains("send failed")
-        || m.contains("body read failed")
-        || m.contains("response unreadable")
-        || m.contains("decode failed")
-        || m.contains("http 429")
-        || m.contains("http 5")
-}
-
 async fn run_s2_lane_for_synthesize(
-    query: &str,
+    queries: &[String],
+    top_k: usize,
+    deadline: tokio::time::Instant,
     s2_client: &search::S2Client,
-    lit_pool: Option<&sqlx::SqlitePool>,
-    lit_store: Option<&search::SqliteVecStore>,
-    embedder: Option<&dyn base::EmbeddingService>,
     gateway: &Arc<search::LitGateway>,
-) -> (Vec<search::S2Hit>, Option<String>) {
-    // Same single-shot fix as the arXiv lane (run 1 died here on an S2 429
-    // that was never retried): backoff through the gateway, one paced token
-    // + budget slot per attempt — retries stay under the 1 req/s line.
-    let enrich_result = gateway
-        .with_backoff(search::Endpoint::S2, || async {
-            match gateway.acquire(search::Endpoint::S2).await {
-                search::Acquire::BudgetExhausted => Err(search::RetryAdvice::Fatal(
-                    "S2 per-run call budget exhausted — lane degraded to local".into(),
-                )),
-                search::Acquire::Proceed => s2_client.enrich(query).await.map_err(|e| {
-                    let msg = e.to_string();
-                    if live_lane_error_is_transient(&msg) {
-                        search::RetryAdvice::Retry { error: msg, retry_after: None }
-                    } else {
-                        search::RetryAdvice::Fatal(msg)
-                    }
-                }),
-            }
-        })
-        .await;
-    let s2_results = match enrich_result {
-        Ok(r) => r,
-        Err(e) => {
-            let r = format!("S2 search failed: {e}");
-            tracing::warn!(error = %e, "synthesize: S2 enrich failed");
-            return (vec![], Some(r));
-        }
-    };
-
-    if s2_results.is_empty() {
-        return (vec![], None);
+) -> (Vec<search::S2Hit>, Vec<Fetched>, Option<LaneLoss>) {
+    // No key means no live traffic. Do not spend paced slots to learn that.
+    if !s2_client.is_enabled() {
+        return (vec![], vec![], None);
     }
 
-    let canonical_id = |r: &search::S2Result| -> String {
-        match &r.arxiv_id {
-            Some(aid) => format!("arxiv:{aid}"),
-            None => format!("s2:{}", r.paper_id),
-        }
-    };
-    if let (Some(pool), Some(store), Some(embed)) = (lit_pool, lit_store, embedder) {
-        for r in &s2_results {
-            let paper_id = canonical_id(r);
-            let already = match search::paper_is_ingested(pool, &paper_id).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(
-                        paper_id = %paper_id,
-                        error = %e,
-                        "synthesize: paper_is_ingested probe failed (DB fault, NOT a confirmed miss); proceeding to re-ingest"
-                    );
-                    false
-                }
-            };
-            if already {
-                continue;
-            }
-            let persisted = if let Some(aid) = &r.arxiv_id {
-                let meta = search::ArxivResult {
-                    arxiv_id: aid.clone(),
-                    title: r.title.clone(),
-                    abstract_text: r.abstract_text.clone().unwrap_or_default(),
-                    authors: r.authors.clone(),
-                    published: r
-                        .year
-                        .map(|y| format!("{y}-01-01T00:00:00Z"))
-                        .unwrap_or_default(),
-                };
-                search::persist_arxiv_abstract(pool, store, embed, &meta).await
-            } else {
-                let full = search::S2PaperFull {
-                    s2_id: r.paper_id.clone(),
-                    arxiv_id: None,
-                    title: r.title.clone(),
-                    abstract_text: r.abstract_text.clone(),
-                    year: r.year,
-                    citation_count: r.citation_count.unwrap_or(0),
-                    influential_citation_count: 0,
-                    reference_count: 0,
-                    authors: r.authors.clone(),
-                    venue: None,
-                    doi: None,
-                    open_access_pdf_url: r.open_access_pdf_url.clone(),
-                };
-                search::persist_s2_abstract(pool, store, embed, &full).await
-            };
-            if let Err(e) = persisted {
-                tracing::warn!(
-                    paper_id = %paper_id,
-                    error = %e,
-                    "synthesize: S2-lane abstract persist failed; skipping"
-                );
+    // Stage 0 asks for as many, so the two share answers.
+    let limit = top_k.max(LIVE_RESULTS);
+    let mut errors: Vec<String> = Vec::new();
+    let mut answers = Vec::new();
+    for query in queries {
+        let answer = gateway.s2_searches.get_or_fetch(query, limit, || {
+            gateway.call(search::Endpoint::S2, || async {
+                s2_client.search_papers(query, limit).await.map_err(|e| e.into_retry_advice())
+            })
+        });
+        let answer = search::in_time(deadline, answer).await;
+        gateway.record_search(search::Endpoint::S2, answer.is_ok());
+        match answer {
+            Ok(papers) => answers.push(papers),
+            Err(e) => {
+                tracing::warn!(query = %query, error = %e, "Semantic Scholar search lost");
+                errors.push(e);
             }
         }
     }
+    let papers = search::merge_ranked(answers, |p| p.s2_id.clone());
+    let notice = live_lane_loss(queries.len(), papers.len(), &errors);
 
-    let max_citations = s2_results
+    let hits = papers
         .iter()
-        .filter_map(|r| r.citation_count)
-        .max()
-        .unwrap_or(1)
-        .max(1);
-
-    let hits = s2_results
-        .iter()
-        .map(|r| {
-            let body = r.abstract_text.clone().unwrap_or_default();
-            let preview = base::truncate_for_preview(&body);
-            let relevance = r
-                .citation_count
-                .map(|c| (c as f32 / max_citations as f32).clamp(0.0, 1.0))
-                .unwrap_or(0.3);
+        .take(top_k)
+        .enumerate()
+        .map(|(i, p)| {
+            let body = p.abstract_text.clone().unwrap_or_default();
             search::S2Hit {
-                paper_id: canonical_id(r),
-                title: r.title.clone(),
+                paper_id: s2_paper_id(p),
+                title: p.title.clone(),
+                content_preview: base::truncate_for_preview(&body),
                 content: body,
-                content_preview: preview,
-                relevance,
+                relevance: 1.0 / (i + 1) as f32,
             }
         })
         .collect();
 
-    (hits, None)
+    (hits, papers.into_iter().map(Fetched::S2).collect(), notice)
 }
 
 // ── Citation metadata ──────────────────────────────────────────────────────
@@ -1439,7 +1665,14 @@ async fn fetch_paper_meta(
         Ok(rows) => {
             for (paper_id, title, year, authors_json, url) in rows {
                 let authors: Vec<String> = serde_json::from_str(&authors_json).unwrap_or_default();
-                map.insert(paper_id, PaperMeta { authors, year, title, url });
+                // The stored text decides: the label can say "indexed" for an abstract.
+                let full_text = search::has_fulltext(pool, &paper_id)
+                    .await
+                    .inspect_err(|e| {
+                        tracing::warn!(paper_id = %paper_id, error = %e, "full text check failed");
+                    })
+                    .ok();
+                map.insert(paper_id, PaperMeta { authors, year, title, url, full_text });
             }
         }
         Err(e) => {
@@ -1450,6 +1683,80 @@ async fn fetch_paper_meta(
         }
     }
     map
+}
+
+/// What to publish in place of each private name of a file added from disk:
+/// `(private text, public text)`, longest first, so that no name is replaced
+/// inside a longer one.
+///
+/// A stored id holds the path below the folder that was added, such as
+/// `local:Client/2026/plan.pdf`, and the link is the whole path. Only the file
+/// name goes out. Files that share a name are numbered. A model may also write
+/// the path without `local:`, or cite (`named`) an id that is not in the store.
+async fn public_local_ids(
+    pool: &sqlx::SqlitePool,
+    named: Vec<String>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let stored: Vec<(String, String)> =
+        sqlx::query_as("SELECT paper_id, url FROM papers WHERE source = 'local' ORDER BY paper_id")
+            .fetch_all(pool)
+            .await?;
+    let known: std::collections::BTreeSet<String> = stored.iter().map(|(id, _)| id.clone()).collect();
+    let unknown = named.into_iter().filter(|id| id.starts_with("local:") && !known.contains(id));
+    let mut files = stored.clone();
+    files.extend(unknown.map(|id| (id, String::new())));
+
+    let in_folder = |text: &str| text.contains(['/', '\\']);
+    let mut used: std::collections::BTreeSet<String> =
+        files.iter().filter(|(id, _)| !in_folder(id)).map(|(id, _)| id.clone()).collect();
+    let mut names: std::collections::BTreeMap<String, String> = Default::default();
+    for (id, url) in files {
+        let mut public = id.clone();
+        if in_folder(&id) && !names.contains_key(&id) {
+            let name = id.rsplit(['/', '\\']).next().unwrap_or_default();
+            public = (1..)
+                .map(|n| if n == 1 { format!("local:{name}") } else { format!("local:{name} ({n})") })
+                .find(|candidate| !used.contains(candidate))
+                .expect("numbers do not run out");
+            used.insert(public.clone());
+            let bare = public.trim_start_matches("local:").to_string();
+            names.insert(id.trim_start_matches("local:").to_string(), bare);
+            names.insert(id, public.clone());
+        }
+        if in_folder(&url) {
+            names.insert(url, public.trim_start_matches("local:").to_string());
+        }
+    }
+    let mut names: Vec<(String, String)> = names.into_iter().collect();
+    names.sort_by_key(|(private, _)| std::cmp::Reverse(private.len()));
+    Ok(names)
+}
+
+fn replace_ids(text: &str, ids: &[(String, String)]) -> String {
+    ids.iter().fold(text.to_string(), |text, (stored, public)| text.replace(stored, public))
+}
+
+/// `ids` as the review may publish them.
+fn public_names(ids: &[String], public: &[(String, String)]) -> Vec<String> {
+    ids.iter().map(|id| replace_ids(id, public)).collect()
+}
+
+/// `synthesis` with every stored id, in any of its texts, replaced.
+fn with_public_ids(
+    synthesis: &SynthesisArtifact,
+    ids: &[(String, String)],
+) -> anyhow::Result<SynthesisArtifact> {
+    fn walk(value: &mut serde_json::Value, ids: &[(String, String)]) {
+        match value {
+            serde_json::Value::String(text) => *text = replace_ids(text, ids),
+            serde_json::Value::Array(items) => items.iter_mut().for_each(|v| walk(v, ids)),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(|v| walk(v, ids)),
+            _ => {}
+        }
+    }
+    let mut value = serde_json::to_value(synthesis)?;
+    walk(&mut value, ids);
+    Ok(serde_json::from_value(value)?)
 }
 
 // ── Orchestration ──────────────────────────────────────────────────────────
@@ -1505,6 +1812,7 @@ pub async fn run_review(
     // Both yield `(fused_hits, fusion_notice, topicality_notice, seed_notice)`
     // with non-empty `fused_hits` (each path returns a degraded result early on
     // an empty panel). Stage-1/2 gap-fill runs identically afterwards.
+    let mut gate_failure: Option<String> = None;
     let (fused_hits, fusion_notice, topicality_notice, seed_notice) = if !opts.seed_papers.is_empty()
     {
         let (seed_hits, failures) = crate::seed::resolve_seeds(&opts.seed_papers, ctx).await;
@@ -1515,10 +1823,9 @@ pub async fn run_review(
             None
         } else {
             Some(format!(
-                "{} of {} seed paper(s) unresolved: {}",
+                "{} of the {} seed papers could not be found, and the log says which",
                 failures.len(),
                 opts.seed_papers.len(),
-                failures.join("; ")
             ))
         };
 
@@ -1532,9 +1839,11 @@ pub async fn run_review(
             tracing::warn!(run_id = %run_id, "synthesize: no seed papers resolved — degraded");
             return Ok(ReviewResult {
                 synthesis_yaml: String::new(),
+                review_markdown: String::new(),
                 graph_markdown: String::new(),
                 run_id,
-                bib_count: 0,
+                papers_collected: Some(0),
+                quoted_citations: (0, 0),
                 narrative: String::new(),
                 degraded: true,
                 notice,
@@ -1555,18 +1864,29 @@ pub async fn run_review(
             await_promotions(handles, &run_id).await;
         }
 
-        (seed_hits, None, None, seed_note)
+        (seed_hits, Vec::new(), None, seed_note)
     } else {
         // Stage 0: citation-graph exploration (S2-driven). Skipped under
         // corpus-only (no web), and a cheap no-op when S2 is disabled (enrich
-        // returns empty).
+        // returns empty). Its short queries also drive the first live search.
+        let mut live_queries = vec![trimmed.clone()];
+        let mut losses = Vec::new();
         if opts.scope == Scope::CorpusPlusWeb {
             let stage0_start = std::time::Instant::now();
             let explore_cfg = search::ExploreConfig::from_env();
-            let seed_queries = decompose_seed_queries(&executor, &trimmed, model).await;
+            live_queries = match decompose_seed_queries(&executor, &trimmed, model).await {
+                Ok(queries) => queries,
+                Err(e) => return Ok(refused_before_review(run_id, &e)),
+            };
+            if live_queries == [trimmed.clone()] {
+                losses.push(
+                    "the question was not split into short queries, so live search used it whole"
+                        .to_string(),
+                );
+            }
             let stats = search::explore_from_queries(
                 &trimmed,
-                &seed_queries,
+                &live_queries,
                 &explore_cfg,
                 ctx.s2_client.as_ref(),
                 &ctx.gateway,
@@ -1583,16 +1903,23 @@ pub async fn run_review(
                 s2_calls = stats.s2_calls,
                 cache_hits = stats.s2_cache_hits,
                 budget_exhausted = stats.budget_exhausted,
+                seeds = ?stats.seeds,
+                seeds_without_references = stats.seeds_without_references,
                 duration_ms = stage0_start.elapsed().as_millis() as u64,
                 "ttd_perf: stage-0 smart_explore"
             );
+            for note in &stats.notes {
+                tracing::warn!(run_id = %run_id, note = %note, "stage-0 exploration lost ground");
+            }
         } else {
             tracing::info!(run_id = %run_id, "scope=corpus-only — skipping Stage-0 web exploration");
         }
 
         // Call site 1: initial-panel fusion (policy set by scope).
-        let (fused_hits, fusion_notice, promotion_handles) =
-            run_three_lane_fusion(ctx, &trimmed, top_k, live_policy).await;
+        let (fused_hits, fusion_losses, promotion_handles) =
+            run_fusion_with_live_queries(ctx, &trimmed, &live_queries, top_k, live_policy).await;
+        losses.extend(fusion_losses);
+        let fusion_notice = losses;
         tracing::info!(
             target: "ttd_perf",
             run_id = %run_id,
@@ -1603,16 +1930,18 @@ pub async fn run_review(
 
         if fused_hits.is_empty() {
             let notice =
-                fusion_notice.unwrap_or_else(|| "no sources returned by three-lane fusion".into());
+                if fusion_notice.is_empty() { "the first search found no papers".into() } else { fusion_notice.join("; ") };
             let notice_msg = format!(
                 "⚠ Synthesis degraded: {notice}. No panel built — returning empty synthesis."
             );
             tracing::warn!(run_id = %run_id, reason = %notice, "synthesize: empty panel — degraded");
             return Ok(ReviewResult {
                 synthesis_yaml: String::new(),
+                review_markdown: String::new(),
                 graph_markdown: String::new(),
                 run_id,
-                bib_count: 0,
+                papers_collected: Some(0),
+                quoted_citations: (0, 0),
                 narrative: String::new(),
                 degraded: true,
                 notice: notice_msg,
@@ -1623,12 +1952,29 @@ pub async fn run_review(
         await_promotions(promotion_handles, &run_id).await;
 
         // Lever A: topicality gate (LLM, binary drop).
-        let (fused_hits, topicality_notice) = if topicality_enabled() {
-            topicality_gate(&executor, &trimmed, fused_hits, model).await
+        let (fused_hits, gate_notice) = if topicality_enabled() {
+            match topicality_gate(&executor, &trimmed, fused_hits, model, ctx.lit_pool.as_ref())
+                .await {
+                Ok(screened) => screened,
+                Err(e) => return Ok(refused_before_review(run_id, &e)),
+            }
         } else {
             (fused_hits, None)
         };
 
+        // A gate that failed is a loss. What a working one did is a note.
+        let topicality_notice = match gate_notice {
+            Some(GateNotice::Failed(raw)) => {
+                gate_failure = Some(lost(
+                    "the check for off-topic papers did not work",
+                    &raw,
+                    "with all sources kept",
+                ));
+                None
+            }
+            Some(GateNotice::Screened(notice)) => Some(notice),
+            None => None,
+        };
         (fused_hits, fusion_notice, topicality_notice, None)
     };
 
@@ -1643,9 +1989,11 @@ pub async fn run_review(
             tracing::warn!(run_id = %run_id, error = %e, "synthesize: build_panel failed");
             return Ok(ReviewResult {
                 synthesis_yaml: String::new(),
+                review_markdown: String::new(),
                 graph_markdown: String::new(),
                 run_id,
-                bib_count: 0,
+                papers_collected: Some(0),
+                quoted_citations: (0, 0),
                 narrative: String::new(),
                 degraded: true,
                 notice,
@@ -1668,9 +2016,11 @@ pub async fn run_review(
         tracing::warn!(run_id = %run_id, "synthesize: panel empty after build_panel");
         return Ok(ReviewResult {
             synthesis_yaml: String::new(),
+            review_markdown: String::new(),
             graph_markdown: String::new(),
             run_id,
-            bib_count: 0,
+            papers_collected: Some(0),
+            quoted_citations: (0, 0),
             narrative: String::new(),
             degraded: true,
             notice,
@@ -1702,6 +2052,17 @@ pub async fn run_review(
         );
     }
 
+    let pre_notices = PreNotices {
+        fusion: fusion_notice,
+        gate_failure,
+        topicality: topicality_notice,
+        seed: seed_notice,
+        resumed: None,
+        version: None,
+        ..PreNotices::default()
+    };
+    store_notices(&checkpoint_store, &run_id, &pre_notices, &ctx.gateway).await;
+
     run_engine_and_finish(
         ctx,
         &trimmed,
@@ -1710,11 +2071,7 @@ pub async fn run_review(
         &question_id,
         panel,
         ResumeState::default(),
-        PreNotices {
-            fusion: fusion_notice,
-            topicality: topicality_notice,
-            seed: seed_notice,
-        },
+        pre_notices,
         handler_start,
     )
     .await
@@ -1727,14 +2084,69 @@ pub async fn run_review(
 /// fails) — a flat list cannot reproduce the exact strings. Fresh runs fill
 /// these from the retrieval path; [`resume_review`] passes
 /// `PreNotices::default()` (the retrieval path is skipped on resume).
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct PreNotices {
-    /// Three-lane fusion degradation (partial sources).
-    fusion: Option<String>,
+    /// What the first search lost, one entry each.
+    fusion: Vec<String>,
+    /// The topicality gate failed, so nothing was screened out.
+    gate_failure: Option<String>,
     /// Topicality-gate outcome worth surfacing.
     topicality: Option<String>,
     /// Seed-paper resolution failures.
     seed: Option<String>,
+    /// What a resumed run must say about its restart.
+    resumed: Option<String>,
+    /// The checkpoints came from another version of the code.
+    version: Option<String>,
+    /// Searches so far, and how many got no answer. A resumed run counts on.
+    #[serde(default)]
+    arxiv_searches: search::SearchTally,
+    #[serde(default)]
+    s2_searches: search::SearchTally,
+}
+
+/// Where the notices from before the engine are kept for a resume: beside the
+/// stage checkpoints, under a name of their own.
+const NOTICES_STAGE: &str = "notices";
+
+/// Keep the notices of the first start, with the searches counted so far. A failure is logged and does not stop the
+/// run: a later resume then says that they were not kept.
+async fn store_notices(
+    store: &SqliteCheckpointStore,
+    run_id: &str,
+    notices: &PreNotices,
+    gateway: &search::LitGateway,
+) {
+    let notices = PreNotices {
+        arxiv_searches: gateway.search_tally(search::Endpoint::ArxivSearch),
+        s2_searches: gateway.search_tally(search::Endpoint::S2),
+        ..notices.clone()
+    };
+    let saved = match serde_json::to_string(&notices) {
+        Ok(json) => {
+            let version = orchestration::ttd::artifact::code_version();
+            let saved = store.save_stage(run_id, NOTICES_STAGE, &json, &version).await;
+            saved.map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = saved {
+        tracing::warn!(run_id = %run_id, error = %e, "synthesize: start notices not saved");
+    }
+}
+
+/// The notices of the first start, read back for a resume.
+///
+/// A run from before notices were stored has none. The files then say so,
+/// because "no notice" would read as "no loss".
+async fn stored_notices(store: &SqliteCheckpointStore, run_id: &str) -> PreNotices {
+    let stored = load_stage_lenient(store, run_id, NOTICES_STAGE).await;
+    stored.and_then(|cp| serde_json::from_str(&cp.payload).ok()).unwrap_or_else(|| PreNotices {
+        resumed: Some(
+            "this run was resumed, and any losses from its first search were not kept".to_string(),
+        ),
+        ..PreNotices::default()
+    })
 }
 
 /// Cap on engine degradation reasons shown verbatim in the notice; the rest
@@ -1769,6 +2181,112 @@ fn fold_note(degraded: bool, notice: String, note: Option<String>) -> (bool, Str
 fn uncovered_papers_note(ids: &[String]) -> Option<String> {
     (!ids.is_empty()).then(|| {
         format!("papers read but not cited by any claim: {} ({})", ids.len(), ids.join(", "))
+    })
+}
+
+/// What the published review says about its own making.
+fn review_header(
+    question: &str,
+    opts: &ReviewOptions,
+    run_id: &str,
+    top_k: usize,
+    papers_collected: Option<usize>,
+    degraded: bool,
+    notice: &str,
+) -> ReviewHeader {
+    ReviewHeader {
+        question: question.to_string(),
+        run: RunInfo {
+            id: run_id.to_string(),
+            degraded,
+            notice: notice.to_string(),
+            losses: Vec::new(),
+            notes: Vec::new(),
+            espigue_version: env!("CARGO_PKG_VERSION").to_string(),
+            papers_collected,
+            settings: RunSettings {
+                profile: prompt_profile_str(opts.profile).to_string(),
+                scope: scope_str(opts.scope).to_string(),
+                top_k,
+                seed_papers: opts.seed_papers.clone(),
+                embedding_model: opts.embedding_model.clone(),
+            },
+        },
+        models: Models {
+            draft: opts.model.clone(),
+            merge: opts.merger_model.clone().unwrap_or_else(|| opts.model.clone()),
+        },
+    }
+}
+
+/// One loss in our own words: what failed, the HTTP status if there was one, and
+/// what that means for the review.
+///
+/// `raw` is the error as it came. It can hold a provider's reply, an account
+/// name or a path, so only the log gets it.
+fn lost(what: &str, raw: &str, so: &str) -> String {
+    tracing::warn!(loss = what, raw, "synthesize: the review lost something");
+    format!("{what}{}, {so}", orchestration::ttd::config::http_status(raw))
+}
+
+/// What the three searches lost, one entry each.
+fn lane_losses(
+    arxiv: Option<LaneLoss>,
+    s2: Option<LaneLoss>,
+    local: Option<String>,
+) -> Vec<String> {
+    let so = "so papers it would have found may be missing";
+    let mut losses = Vec::new();
+    for (service, loss) in [("arXiv", arxiv), ("Semantic Scholar", s2)] {
+        losses.extend(loss.map(|loss| match loss {
+            LaneLoss::Failed(raw) => lost(&search_failed(service), &raw, so),
+            LaneLoss::NoMatch(n) => format!(
+                "{service} found nothing for any of {n} queries, so papers on the question may \
+                 be missing"
+            ),
+        }));
+    }
+    losses.extend(local.map(|raw| lost("the search of the local store failed", &raw, so)));
+    losses
+}
+
+/// Longest cause in the notice of a failed run, in characters.
+const MAX_REASON_CHARS: usize = 200;
+
+/// The start of an error, on one line: up to a JSON or HTML body, or to
+/// [`MAX_REASON_CHARS`]. Only for the notice of a failed run, which goes to the
+/// person who started it. Nothing from it is published.
+fn short_reason(reason: &str) -> String {
+    let line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = line.find(['{', '<']).unwrap_or(line.len());
+    let kept: String = line[..body].chars().take(MAX_REASON_CHARS).collect();
+    let kept = kept.trim_end_matches([' ', ':']);
+    if kept.len() == line.len() { line } else { format!("{kept} …") }
+}
+
+/// Every loss of a run once, in the order the notice gives them.
+fn all_losses(
+    fusion: &[String],
+    engine: &[String],
+    coverage: &Option<String>,
+) -> Vec<String> {
+    let mut losses: Vec<String> = Vec::new();
+    for loss in fusion.iter().chain(engine).chain(coverage) {
+        if !losses.contains(loss) {
+            losses.push(loss.clone());
+        }
+    }
+    losses
+}
+
+/// Note for cited ids that match no stored paper, or `None` when all match.
+fn unknown_papers_note(ids: &[String]) -> Option<String> {
+    (!ids.is_empty()).then(|| {
+        format!(
+            "these cited ids match no paper in the store, so the paper may be miscounted or \
+             wrongly named: {}",
+            ids.join(", ")
+        )
     })
 }
 
@@ -1810,7 +2328,11 @@ fn gap_contexts(hits: Vec<FusedHit>) -> (Vec<orchestration::ttd::stages::Retriev
 /// A panel with no full text at all is a degradation and has its own notice.
 fn partial_coverage_note(n_fulltext: usize, n_experts: usize) -> Option<String> {
     (n_fulltext > 0 && n_fulltext < n_experts).then(|| {
-        format!("{n_fulltext} of {n_experts} papers read in full, the rest from their abstracts")
+        format!(
+            "the first search chose {n_experts} papers, and the run had the full text of {n_fulltext} \
+             and only the abstract of {}",
+            n_experts - n_fulltext
+        )
     })
 }
 
@@ -1828,6 +2350,20 @@ fn unsearchable_abstracts_note(n: usize) -> Option<String> {
             "{n} paper(s) in this store cannot be found by their abstract until they are \
              fetched again, for example with --seed-papers"
         )
+    })
+}
+
+/// Note for internal ids left in running prose, or `None` when there are none.
+fn leftover_ids_note(ids: &[String]) -> Option<String> {
+    (!ids.is_empty()).then(|| {
+        match ids {
+            [one] => format!("the label {one} in the text is internal and means nothing to a reader"),
+            [rest @ .., last] => format!(
+                "the labels {} and {last} in the text are internal and mean nothing to a reader",
+                rest.join(", ")
+            ),
+            [] => String::new(),
+        }
     })
 }
 
@@ -1887,10 +2423,15 @@ async fn run_engine_and_finish(
         Scope::CorpusPlusWeb => RetrievalPolicy::Live,
     };
     let checkpoint_store = Arc::new(SqliteCheckpointStore::new((*ctx.lit_pool).clone()));
+    let notices_so_far = pre_notices.clone();
     let PreNotices {
-        fusion: fusion_notice,
+        fusion: mut fusion_notice,
+        gate_failure,
         topicality: topicality_notice,
         seed: seed_notice,
+        resumed: resumed_notice,
+        version: version_note,
+        ..
     } = pre_notices;
 
     match search::text_held_in_store(ctx.lit_pool.as_ref()).await {
@@ -1972,7 +2513,7 @@ async fn run_engine_and_finish(
                             "synthesize: per-gap retrieval timed out after 180s — \
                              degrading to empty retrieval for this gap"
                         );
-                        (Vec::new(), None, Vec::new())
+                        (Vec::new(), Vec::new(), Vec::new())
                     }
                 };
                 let found: Vec<String> = hits.iter().map(|h| h.source_id.clone()).collect();
@@ -2049,10 +2590,15 @@ async fn run_engine_and_finish(
     // arrive on the success path — captured here, folded into the notice below.
     let mut engine_degradations: Vec<String> = Vec::new();
     let mut uncovered_papers: Vec<String> = Vec::new();
-    let (synthesis_yaml, graph_markdown, narrative, run_degraded, run_notice) = match engine_result {
+    // Internal ids the writer left in running prose: a note for the reader.
+    let mut leftover_ids: Vec<String> = Vec::new();
+    // Cited ids with no stored paper: a mistyped id, or a failed lookup.
+    let mut unknown_papers: Vec<String> = Vec::new();
+    // The finished review, serialised once the run's notice is known.
+    let mut published = None;
+    let (engine_yaml, graph_markdown, narrative, run_degraded, run_notice) = match engine_result {
         Ok(mut result) => {
             engine_degradations = std::mem::take(&mut result.degradations);
-            uncovered_papers = std::mem::take(&mut result.uncovered_papers);
             let claims = &result.synthesis.claims;
             let cited: Vec<String> = claims.iter().flat_map(|c| c.sources.clone()).collect();
             let quotes: Vec<(String, bool)> = claims
@@ -2061,35 +2607,37 @@ async fn run_engine_and_finish(
                 .map(|q| (q.source.clone(), q.status.as_deref() == Some("verified")))
                 .collect();
             log_text_held(ctx.lit_pool.as_ref(), &run_id, "review", &cited, Some(&quotes)).await;
-            let graph_markdown = result.graph.to_markdown();
+            let claims = &result.synthesis.claims;
+            let named = claims.iter().flat_map(|c| {
+                c.sources.iter().chain(c.quotes.iter().map(|q| &q.source)).cloned()
+            });
+            let public_ids = public_local_ids(ctx.lit_pool.as_ref(), named.collect()).await?;
+            let graph_markdown = replace_ids(&result.graph.to_markdown(), &public_ids);
+            // The published notes name these papers, so their private names go too.
+            uncovered_papers = public_names(&result.uncovered_papers, &public_ids);
             let narrative = result.synthesis.narrative.clone();
-            let yaml = match profile {
-                PromptProfile::V2LitReview | PromptProfile::V3LitReviewLong => {
-                    let mut cited: Vec<String> = Vec::new();
-                    for c in &result.synthesis.claims {
-                        for s in &c.sources {
-                            if !cited.contains(s) {
-                                cited.push(s.clone());
-                            }
-                        }
-                    }
-                    let meta = fetch_paper_meta(ctx.lit_pool.as_ref(), &cited).await;
-                    apply_author_year_citations(&mut result.synthesis, &meta);
-                    match result.synthesis.to_yaml() {
-                        Ok(y) => y,
-                        Err(e) => {
-                            tracing::warn!(
-                                run_id = %run_id,
-                                error = %e,
-                                "synthesize: citation re-serialise failed; emitting pre-citation yaml"
-                            );
-                            result.yaml
-                        }
+            let mut cited: Vec<String> = Vec::new();
+            for c in &result.synthesis.claims {
+                for s in &c.sources {
+                    if !cited.contains(s) {
+                        cited.push(s.clone());
                     }
                 }
-                PromptProfile::V1Delphi => result.yaml,
-            };
-            (yaml, graph_markdown, narrative, false, String::new())
+            }
+            let mut meta = fetch_paper_meta(ctx.lit_pool.as_ref(), &cited).await;
+            if !public_ids.is_empty() {
+                result.synthesis = with_public_ids(&result.synthesis, &public_ids)?;
+                result.yaml = result.synthesis.to_yaml()?;
+                meta = meta
+                    .into_iter()
+                    .map(|(id, m)| (replace_ids(&id, &public_ids), m))
+                    .collect();
+            }
+            let citations = apply_author_year_citations(&mut result.synthesis, &meta);
+            leftover_ids = citations.leftover_ids;
+            unknown_papers = citations.unknown_papers;
+            published = Some((result.synthesis, citations.references));
+            (result.yaml, graph_markdown, narrative, false, String::new())
         }
         Err(e) => {
             // B3: mark the run failed so it shows up as resumable. Loud but
@@ -2101,39 +2649,49 @@ async fn run_engine_and_finish(
                     "synthesize: mark_run_status(failed) failed"
                 );
             }
+            // Stage 1 searches too. Save its counts for the resumed run.
+            store_notices(&checkpoint_store, &run_id, &notices_so_far, &ctx.gateway).await;
             let notice = format!(
-                "⚠ Synthesis degraded: engine run failed: {e}. Bibliography may be partial. \
-                 Resume with: espigue resume {run_id}"
+                "⚠ Synthesis degraded: engine run failed: {}. Bibliography may be partial. \
+                 Resume with: espigue resume {run_id}",
+                short_reason(&e.to_string())
             );
             tracing::warn!(run_id = %run_id, error = %e, "synthesize: run_engine_with_bib failed");
             (String::new(), String::new(), String::new(), true, notice)
         }
     };
 
-    // Count bibliography rows for this run_id.
-    let bib_count: usize = match sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM synthesis_bibliography WHERE run_id = ?",
+    // Every paper the run found: those its first search chose, and those it took a
+    // passage from. The table has a row for each passage.
+    let papers_collected: Option<usize> = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT source_id FROM synthesis_bibliography WHERE run_id = ?",
     )
     .bind(&run_id)
-    .fetch_one(ctx.lit_pool.as_ref())
+    .fetch_all(ctx.lit_pool.as_ref())
     .await
-    {
-        Ok(n) => n as usize,
-        Err(e) => {
-            tracing::warn!(
-                run_id = %run_id,
-                error = %e,
-                "synthesize: bibliography count query failed — reporting 0 (DB fault)"
-            );
-            0
-        }
-    };
+    .map(|ids| {
+        let chosen = panel.iter().map(|expert| expert.expert_id.as_str().to_string());
+        ids.into_iter().chain(chosen).collect::<std::collections::BTreeSet<_>>().len()
+    })
+    .inspect_err(|e| {
+        tracing::warn!(run_id = %run_id, error = %e, "synthesize: paper count query failed");
+    })
+    .ok();
+
+    // The gate runs before the engine, so its failure comes first.
+    let engine_degradations: Vec<String> =
+        gate_failure.into_iter().chain(engine_degradations).collect();
+
+    let searches_notes = add_lost_searches(&mut fusion_notice, lost_searches(&ctx.gateway));
+
+    // Every loss, for the YAML. The notice names only the first few.
+    let losses = all_losses(&fusion_notice, &engine_degradations, &coverage_notice);
 
     // Compose the final notice.
     let (degraded, notice) = if run_degraded {
-        (true, run_notice)
-    } else if let Some(ref fusion_n) = fusion_notice {
-        (true, format!("⚠ Synthesis degraded (partial sources): {fusion_n}"))
+        (true, run_notice.clone())
+    } else if !fusion_notice.is_empty() {
+        (true, format!("⚠ Synthesis degraded (partial sources): {}", fusion_notice.join("; ")))
     } else {
         (false, String::new())
     };
@@ -2147,16 +2705,54 @@ async fn run_engine_and_finish(
     };
     let left_out_note =
         passages_left_out_note(n_left_out_total.load(std::sync::atomic::Ordering::Relaxed));
-    let (degraded, notice) = fold_note(degraded, notice, coverage_note);
-    let (degraded, notice) = fold_note(degraded, notice, left_out_note);
-    let (degraded, notice) = fold_note(degraded, notice, abstracts_note);
-    let (degraded, notice) = fold_note(degraded, notice, topicality_notice);
-    let (degraded, notice) = fold_note(degraded, notice, seed_notice);
-    let (degraded, notice) = fold_note(degraded, notice, uncovered_papers_note(&uncovered_papers));
+    let mut notes = searches_notes;
+    notes.extend([
+        coverage_note,
+        left_out_note,
+        abstracts_note,
+        topicality_notice,
+        seed_notice,
+        resumed_notice,
+        leftover_ids_note(&leftover_ids),
+        uncovered_papers_note(&uncovered_papers),
+        unknown_papers_note(&unknown_papers),
+    ].into_iter().flatten());
+    let (degraded, notice) = notes
+        .iter()
+        .fold((degraded, notice), |(d, n), note| fold_note(d, n, Some(note.clone())));
+    // For whoever debugs the run: the YAML has it, the first screen does not.
+    let (degraded, notice) = fold_note(degraded, notice, version_note);
+
+    // A failed run publishes nothing, and its losses are saved for the resume,
+    // which reports them. So it gives the cause once, and ends with the command.
+    let notice = if run_degraded { run_notice } else { notice };
+
+    let (synthesis_yaml, review_markdown) = match &published {
+        None => (engine_yaml, String::new()),
+        Some((synthesis, references)) => {
+            let mut header = review_header(question, opts, &run_id, top_k, papers_collected, degraded, &notice);
+            header.run.losses = losses;
+            header.run.notes = notes;
+            let yaml = match profile {
+                PromptProfile::V1Delphi => engine_yaml,
+                _ => emit_review(synthesis, &header, references).unwrap_or_else(|e| {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        error = %e,
+                        "synthesize: citation re-serialise failed; emitting pre-citation yaml"
+                    );
+                    engine_yaml
+                }),
+            };
+            (yaml, render_review(synthesis, &header, references))
+        }
+    };
+
+    let quoted_citations = published.as_ref().map_or((0, 0), |(s, _)| count_quoted(s));
 
     tracing::info!(
         run_id = %run_id,
-        bib_count = bib_count,
+        papers_collected = ?papers_collected,
         degraded = degraded,
         duration_ms = handler_start.elapsed().as_millis() as u64,
         "synthesize: completed"
@@ -2175,9 +2771,11 @@ async fn run_engine_and_finish(
 
     Ok(ReviewResult {
         synthesis_yaml,
+        review_markdown,
         graph_markdown,
         run_id,
-        bib_count,
+        papers_collected,
+        quoted_citations,
         narrative,
         degraded,
         notice,
@@ -2223,11 +2821,18 @@ fn decode_checkpoint<T: serde::de::DeserializeOwned>(
     cp: Option<StageCheckpoint>,
     stage: &str,
     versions: &mut Vec<String>,
+    degradations: &mut Vec<String>,
 ) -> Option<T> {
     let cp = cp?;
-    match serde_json::from_str::<T>(&cp.payload) {
-        Ok(v) => {
+    match decode_checkpoint_payload::<T>(&cp.payload) {
+        Ok((v, saved)) => {
             versions.push(cp.code_version);
+            // Each stage saves every loss so far, so later lists repeat earlier ones.
+            for reason in saved {
+                if !degradations.contains(&reason) {
+                    degradations.push(reason);
+                }
+            }
             Some(v)
         }
         Err(e) => {
@@ -2252,10 +2857,14 @@ fn resume_state_from_checkpoints(
     narrative: Option<StageCheckpoint>,
 ) -> (ResumeState, Vec<String>) {
     let mut versions = Vec::new();
-    let graph = decode_checkpoint::<ArgumentationGraph>(graph, "graph", &mut versions);
-    let synthesis = decode_checkpoint::<SynthesisArtifact>(synthesis, "synthesis", &mut versions);
-    let narrative = decode_checkpoint::<String>(narrative, "narrative", &mut versions);
-    (ResumeState { graph, synthesis, narrative }, versions)
+    let mut degradations = Vec::new();
+    let graph = decode_checkpoint::<ArgumentationGraph>(graph, "graph", &mut versions, &mut degradations);
+    let synthesis = decode_checkpoint::<SynthesisArtifact>(
+        synthesis, "synthesis", &mut versions, &mut degradations,
+    );
+    let narrative =
+        decode_checkpoint::<String>(narrative, "narrative", &mut versions, &mut degradations);
+    (ResumeState { graph, synthesis, narrative, degradations }, versions)
 }
 
 /// Provenance note when restored checkpoints were written at a different
@@ -2364,7 +2973,13 @@ pub async fn resume_review(run_id: &str, ctx: &LitContext) -> anyhow::Result<Rev
         "resume: run restored — re-entering engine with completed stages skipped"
     );
 
-    let mut result = run_engine_and_finish(
+    let mut pre_notices = stored_notices(&store, run_id).await;
+    pre_notices.version = version_note;
+    ctx.gateway
+        .restore_search_tally(search::Endpoint::ArxivSearch, pre_notices.arxiv_searches);
+    ctx.gateway.restore_search_tally(search::Endpoint::S2, pre_notices.s2_searches);
+
+    run_engine_and_finish(
         ctx,
         &record.question,
         &opts,
@@ -2372,19 +2987,10 @@ pub async fn resume_review(run_id: &str, ctx: &LitContext) -> anyhow::Result<Rev
         &record.question_id,
         panel,
         resume,
-        PreNotices::default(),
+        pre_notices,
         handler_start,
     )
-    .await?;
-
-    if let Some(note) = version_note {
-        result.notice = if result.notice.is_empty() {
-            note
-        } else {
-            format!("{}; {note}", result.notice)
-        };
-    }
-    Ok(result)
+    .await
 }
 
 /// Finalise a successful run: mark `synthesis_runs.status = "complete"` and
@@ -2452,25 +3058,6 @@ mod tests {
         assert!(got.iter().all(|e| e.prose.ends_with(e.expert_id.as_str())));
     }
 
-    /// Transient classifier matches the live lanes' own error formats:
-    /// transport send/read failures, 429, and 5xx retry; 4xx surface fatal.
-    #[test]
-    fn live_lane_transient_classifier() {
-        // Transient — the exact live-probe failure classes.
-        assert!(live_lane_error_is_transient(
-            "search error: arxiv send failed: error sending request for url (…)"
-        ));
-        assert!(live_lane_error_is_transient("search error: S2 send failed: connection reset"));
-        assert!(live_lane_error_is_transient("search error: S2 HTTP 429 Too Many Requests: {…}"));
-        assert!(live_lane_error_is_transient("search error: arxiv HTTP 503 Service Unavailable: …"));
-        assert!(live_lane_error_is_transient("arxiv Atom body read failed: timed out"));
-        assert!(live_lane_error_is_transient("S2 response decode failed: EOF while parsing"));
-        // Fatal — retrying cannot help.
-        assert!(!live_lane_error_is_transient("search error: arxiv HTTP 404: not found"));
-        assert!(!live_lane_error_is_transient("search error: S2 HTTP 403: auth failed"));
-        assert!(!live_lane_error_is_transient("arxiv search endpoint not found"));
-    }
-
     #[test]
     fn parse_keep_indices_handles_clean_and_prose_replies() {
         assert_eq!(parse_keep_indices("0, 2, 5", 6), [0, 2, 5].into_iter().collect());
@@ -2509,6 +3096,352 @@ mod tests {
                 "prompt_profile_str({profile:?}) must parse back"
             );
         }
+    }
+
+    /// A question answered from three papers, with every stage already done, so
+    /// that a run goes straight to publishing and calls no model.
+    async fn publish(pre_notices: PreNotices, synthesis: &str) -> ReviewResult {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let mut cfg = crate::context::ContextConfig::new(&db, "unused".into());
+        cfg.rerank_model = None;
+        let ctx = LitContext::open(cfg).await.unwrap();
+        sqlx::query(
+            "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at) VALUES \
+             ('local:Secret/a.pdf', 'local', 'a.pdf', '/Users/me/Secret/a.pdf', '[]', 'now'), \
+             ('local:Other/a.pdf', 'local', 'a.pdf', '/Users/me/Other/a.pdf', '[]', 'now')",
+        )
+        .execute(ctx.lit_pool.as_ref())
+        .await
+        .unwrap();
+        for (id, name) in [("arxiv:p1", "Ann Lee"), ("arxiv:p2", "Bo Roy"), ("arxiv:p3", "Cy Fox")] {
+            sqlx::query(
+                "INSERT INTO papers (paper_id, source, title, url, year, authors, fetched_at) \
+                 VALUES (?, 'arxiv', 'A title', 'https://example.org/' || ?, 2024, ?, 'now')",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(format!("[\"{name}\"]"))
+            .execute(ctx.lit_pool.as_ref())
+            .await
+            .unwrap();
+        }
+        // The first search chose a fourth paper, and nothing was taken from it.
+        for sql in [
+            "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at) \
+             VALUES ('arxiv:p4', 'arxiv', 'T', 'u', '[]', 'now')",
+            "INSERT INTO lit_chunks (source_type, source_id, chunk_index, content_preview, \
+             indexed_at, content, paper_id, section) \
+             VALUES ('arxiv', 'p4', 0, 'x', 'now', 'Some text', 'arxiv:p4', 'Abstract')",
+        ] {
+            sqlx::query(sql).execute(ctx.lit_pool.as_ref()).await.unwrap();
+        }
+        let panel =
+            panel_from_source_ids(ctx.lit_pool.as_ref(), &["arxiv:p4".to_string()]).await.unwrap();
+        // Four passages from three papers.
+        for (i, id) in ["arxiv:p1", "arxiv:p1", "arxiv:p2", "arxiv:p3"].iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO synthesis_bibliography (run_id, source_id, expert_id, \
+                 quote_normalised, stage, denoise_step, added_at) \
+                 VALUES ('run-1', ?, ?, ?, 'graph', 0, 'now')",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(format!("passage {i}"))
+            .execute(ctx.lit_pool.as_ref())
+            .await
+            .unwrap();
+        }
+        let mut done = SynthesisArtifact::new("s", "r", "q", "small", "v3");
+        done.claims = serde_yaml::from_str(synthesis).unwrap();
+        let mut graph = ArgumentationGraph::new("s", "r", "q", "small", "v3");
+        graph.nodes = serde_yaml::from_str(
+            "[{id: n1, claim: A node., expert_id: 'local:Secret/a.pdf'}]",
+        )
+        .unwrap();
+        #[allow(clippy::needless_update)] // the type may gain fields
+        let resume = ResumeState {
+            graph: Some(graph),
+            synthesis: Some(done),
+            narrative: Some("## Introduction\n\nIt helps [C1].".to_string()),
+            ..ResumeState::default()
+        };
+        run_engine_and_finish(
+            &ctx,
+            "Does it help?",
+            &ReviewOptions { model: "small".into(), ..ReviewOptions::default() },
+            "run-1".to_string(),
+            "q-1",
+            panel,
+            resume,
+            pre_notices,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Losses from before the engine survive a restart, and a run that never
+    /// stored them says so.
+    #[tokio::test]
+    async fn a_resumed_run_still_reports_its_first_losses() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        search::lit_migrate(&pool, 8).await.unwrap();
+        let store = SqliteCheckpointStore::new(pool);
+        let first = PreNotices { fusion: vec!["S2 search failed".into()], ..PreNotices::default() };
+        store_notices(&store, "new", &first, &search::LitGateway::new(0, 0, 0, false)).await;
+
+        let r = publish(stored_notices(&store, "new").await, ONE_CLAIM).await;
+        assert!(r.degraded && r.review_markdown.contains("S2 search failed"), "{}", r.notice);
+
+        let r = publish(stored_notices(&store, "old").await, ONE_CLAIM).await;
+        for file in [&r.review_markdown, &r.synthesis_yaml] {
+            assert!(file.contains("losses from its first search were not kept"), "{file}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cited_id_with_no_paper_is_reported() {
+        let r = publish(PreNotices::default(), ONE_CLAIM).await;
+        assert!(!r.notice.contains("match no paper"), "{}", r.notice);
+        let typo = ONE_CLAIM.replace("'arxiv:p2'", "'arxiv:p'");
+        let r = publish(PreNotices::default(), &typo).await;
+        assert!(r.notice.contains("match no paper in the store") && r.notice.ends_with(": arxiv:p"));
+        assert!(r.review_markdown.contains("match no paper in the store"), "{}", r.review_markdown);
+        assert!(r.review_markdown.contains("1 of them cited. Of those 1,"), "{}", r.review_markdown);
+    }
+
+    /// A file added from disk is published by its name, never by its folders.
+    #[tokio::test]
+    async fn local_paths_stay_out_of_the_files() {
+        let claims = ONE_CLAIM
+            .replace("'arxiv:p1'", "'local:Secret/a.pdf'")
+            .replace("'arxiv:p2'", "'local:Other/a.pdf', 'local:Secret/typo.pdf'")
+            + "  method: Read Secret/a.pdf and /Users/me/Other/a.pdf
+  counterarguments: [Not in Secret/a.pdf]
+";
+        let r = publish(PreNotices::default(), &claims).await;
+        for file in [&r.review_markdown, &r.synthesis_yaml, &r.graph_markdown] {
+            assert!(!file.contains("Secret") && !file.contains("/Users"), "{file}");
+        }
+        assert!(r.graph_markdown.contains("local:a.pdf"), "{}", r.graph_markdown);
+        assert!(r.notice.contains("local:typo.pdf") && !r.notice.contains("Secret"), "{}", r.notice);
+        assert_eq!(r.quoted_citations, (1, 3));
+        assert!(r.synthesis_yaml.contains("Read a.pdf (2) and a.pdf"), "{}", r.synthesis_yaml);
+        assert!(r.review_markdown.contains("(a.pdf (2); a.pdf†; typo.pdf†)"), "{}", r.review_markdown);
+    }
+
+    /// The whole way: the gate fails, the run dies, and the resumed review still
+    /// says that nothing was screened. Everything else about the run is clean.
+    #[tokio::test]
+    async fn a_failed_gate_is_still_reported_after_a_resume() {
+        struct Flat;
+        #[async_trait::async_trait]
+        impl base::EmbeddingService for Flat {
+            async fn embed(&self, _: &str, _: EmbeddingTask) -> base::AlzinaResult<Vec<f32>> {
+                Ok(vec![0.5; 8])
+            }
+            async fn embed_batch(
+                &self,
+                texts: &[String],
+                _: EmbeddingTask,
+            ) -> base::AlzinaResult<Vec<Vec<f32>>> {
+                Ok(vec![vec![0.5; 8]; texts.len()])
+            }
+            fn dimensions(&self) -> usize {
+                8
+            }
+        }
+        struct Down;
+        #[async_trait::async_trait]
+        impl AgentExecutor for Down {
+            async fn execute(
+                &self,
+                _: &base::identity::AgentId,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> base::AlzinaResult<String> {
+                Err(base::error::AlzinaError::Orchestration("HTTP 503".into()))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        for (name, text) in [("thaw.md", "Permafrost releases methane. "), ("food.md", "Cans keep food. ")] {
+            std::fs::write(docs.join(name), text.repeat(40)).unwrap();
+        }
+        let db = dir.path().join("t.db");
+        let mut cfg = crate::context::ContextConfig::new(&db, "unused".into());
+        cfg.embedding_dim = 8;
+        cfg.rerank_model = None;
+        let mut ctx = LitContext::open(cfg).await.unwrap();
+        ctx.embedder = Arc::new(Flat);
+        ctx.executor = Arc::new(Down);
+        assert_eq!(crate::ingest::ingest_dir(&docs, &ctx).await.unwrap().files_ingested, 2);
+        let opts = ReviewOptions {
+            scope: Scope::CorpusOnly,
+            embedding_dim: 8,
+            ..ReviewOptions::default()
+        };
+        let died = run_review("Does permafrost release methane?", &opts, &ctx).await.unwrap();
+        assert!(died.synthesis_yaml.is_empty() && died.degraded, "{}", died.notice);
+
+        // Stand in for the stages that a second try would finish.
+        let store = SqliteCheckpointStore::new((*ctx.lit_pool).clone());
+        let graph = ArgumentationGraph::new("s", "r", "q", "m", "v3");
+        let synthesis = SynthesisArtifact::new("s", "r", "q", "m", "v3");
+        for (stage, payload) in [
+            ("graph", serde_json::to_string(&graph).unwrap()),
+            ("synthesis", serde_json::to_string(&synthesis).unwrap()),
+            ("narrative", "\"## Introduction\"".to_string()),
+        ] {
+            let version = orchestration::ttd::artifact::code_version();
+            store.save_stage(&died.run_id, stage, &payload, &version).await.unwrap();
+        }
+        let r = resume_review(&died.run_id, &ctx).await.unwrap();
+        assert!(r.degraded, "{}", r.notice);
+        assert!(r.notice.starts_with("⚠ Synthesis degraded: the check for off-topic papers did not work (HTTP 503)"), "{}", r.notice);
+        for file in [&r.review_markdown, &r.synthesis_yaml] {
+            assert!(file.contains("all sources kept"), "{file}");
+        }
+    }
+
+    /// The notice stops at a few losses. The files give them all.
+    #[tokio::test]
+    async fn every_loss_reaches_the_files() {
+        let engine: Vec<String> = [1, 2, 3, 4, 5, 6, 6].map(|n| format!("draft {n} failed")).into();
+        let losses = all_losses(&["S2 failed".into()], &engine, &Some("abstracts only".into()));
+        assert_eq!(losses.len(), 8);
+        assert_eq!((losses[0].as_str(), losses[6].as_str()), ("S2 failed", "draft 6 failed"));
+
+        let lost = PreNotices {
+            fusion: vec!["S2 failed".into()],
+            gate_failure: Some("gate down".into()),
+            ..PreNotices::default()
+        };
+        let r = publish(lost, ONE_CLAIM).await;
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&r.synthesis_yaml).unwrap();
+        assert_eq!(yaml["run"]["losses"][0], "S2 failed");
+        assert_eq!(yaml["run"]["losses"][1], "gate down");
+        // The third is the test's own: its one chosen paper is an abstract.
+        assert_eq!(yaml["run"]["losses"].as_sequence().unwrap().len(), 3);
+        assert!(r.review_markdown.contains("**Lost in this run (3):** S2 failed; gate down; "), "{}", r.review_markdown);
+    }
+
+    /// A note for whoever debugs the run stays off the first screen.
+    #[tokio::test]
+    async fn the_code_version_note_is_only_in_the_yaml() {
+        let lost = PreNotices { version: Some("written at v1".into()), ..PreNotices::default() };
+        let r = publish(lost, ONE_CLAIM).await;
+        assert!(r.synthesis_yaml.contains("written at v1"), "{}", r.synthesis_yaml);
+        assert!(!r.review_markdown.contains("written at v1"), "{}", r.review_markdown);
+    }
+
+    /// Each failed search is its own loss, and nothing a provider wrote gets out.
+    #[test]
+    fn losses_are_told_one_by_one_in_our_own_words() {
+        let losses = lane_losses(
+            Some(LaneLoss::Failed("arxiv search failed: HTTP 503 <html>down</html>".into())),
+            Some(LaneLoss::Failed(
+                "S2 search failed: HTTP 429 {\"message\": \"key abc of jo@x.org\"}".into(),
+            )),
+            Some("lit kNN lane failed: disk full at /Users/jo/x.db".into()),
+        );
+        let so = "so papers it would have found may be missing";
+        assert_eq!(
+            losses,
+            [
+                format!("the arXiv search failed (HTTP 503), {so}"),
+                format!("the Semantic Scholar search failed (HTTP 429), {so}"),
+                format!("the search of the local store failed, {so}"),
+            ]
+        );
+    }
+
+    const ONE_CLAIM: &str = "- text: It helps.
+  sources: ['arxiv:p1', 'arxiv:p2']
+  quotes:
+  - {source: 'arxiv:p1', text: It helps a great deal in every one of the tests, status: verified}
+";
+
+    /// What a run hands to the command line, from the real publishing code.
+    #[tokio::test]
+    async fn a_run_publishes_its_state_and_its_counts() {
+        let lost = PreNotices { fusion: vec!["S2 search failed".into()], ..PreNotices::default() };
+        let r = publish(lost, ONE_CLAIM).await;
+        assert!(r.degraded);
+        assert_eq!(r.quoted_citations, (1, 2));
+
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&r.synthesis_yaml).unwrap();
+        assert_eq!(yaml["question"], "Does it help?");
+        assert_eq!(yaml["run"]["degraded"], true);
+        assert!(yaml["run"]["notice"].as_str().unwrap().contains("S2 search failed"));
+        // Three with a passage, and the one that only the first search chose.
+        assert_eq!(yaml["run"]["papers_collected"], 4);
+        assert_eq!(yaml["references"][1]["label"], "Roy, 2024");
+
+        assert!(r.review_markdown.starts_with("# Does it help?\n"), "{}", r.review_markdown);
+        for want in ["S2 search failed", "Papers: 4 found in all searches, 2 of them cited.", "may not support its finding"] {
+            assert!(r.review_markdown.contains(want), "no {want:?} in {}", r.review_markdown);
+        }
+    }
+
+    #[tokio::test]
+    async fn paper_meta_says_which_papers_were_read_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let ctx = LitContext::open(crate::context::ContextConfig::new(&db, "unused".into()));
+        let pool = ctx.await.unwrap().lit_pool;
+        // p2 is labelled as full text, but only its abstract is stored.
+        for (id, status, section) in
+            [("p1", "indexed", "Method"), ("p2", "indexed", "Abstract"), ("p3", "none", "Abstract")]
+        {
+            sqlx::query(
+                "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at, \
+                 fulltext_status) VALUES (?, 'arxiv', 'T', 'u', '[\"Ann Lee\"]', 'now', ?)",
+            )
+            .bind(id)
+            .bind(status)
+            .execute(pool.as_ref())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO lit_chunks (source_type, source_id, chunk_index, content_preview, \
+                 indexed_at, content, paper_id, section) \
+                 VALUES ('arxiv', 'c', 0, 'x', 'now', 'Some text', ?, ?)",
+            )
+            .bind(id)
+            .bind(section)
+            .execute(pool.as_ref())
+            .await
+            .unwrap();
+        }
+        let ids = ["p1", "p2", "p3"].map(str::to_string);
+        let meta = fetch_paper_meta(&pool, &ids).await;
+        assert_eq!(meta["p1"].authors, ["Ann Lee"]);
+        assert_eq!(
+            ids.map(|id| meta[&id].full_text),
+            [Some(true), Some(false), Some(false)]
+        );
+    }
+
+    #[test]
+    fn review_header_names_both_models_and_the_run_state() {
+        let opts = ReviewOptions {
+            model: "small".into(),
+            merger_model: Some("large".into()),
+            ..ReviewOptions::default()
+        };
+        let h = review_header("Why?", &opts, "run-1", 7, Some(40), true, "a lane failed");
+        assert_eq!((h.question.as_str(), h.run.id.as_str()), ("Why?", "run-1"));
+        assert_eq!((h.models.draft.as_str(), h.models.merge.as_str()), ("small", "large"));
+        assert_eq!((h.run.degraded, h.run.notice.as_str()), (true, "a lane failed"));
+        assert_eq!((h.run.settings.top_k, h.run.papers_collected), (7, Some(40)));
+
+        let one_model = ReviewOptions { merger_model: None, ..opts };
+        let h = review_header("Why?", &one_model, "run-1", 7, Some(40), false, "");
+        assert_eq!(h.models.merge, "small");
     }
 
     #[test]
@@ -2560,17 +3493,6 @@ mod tests {
         assert_eq!(seeds, opts.seed_papers);
         let ids: Vec<String> = serde_json::from_str(&rec.panel_source_ids).unwrap();
         assert_eq!(ids, panel_ids);
-    }
-
-    #[test]
-    fn fold_reason_joins_with_separator() {
-        assert_eq!(
-            fold_reason(Some("a".into()), Some("b".into())),
-            Some("a; b".into())
-        );
-        assert_eq!(fold_reason(Some("a".into()), None), Some("a".into()));
-        assert_eq!(fold_reason(None, Some("b".into())), Some("b".into()));
-        assert_eq!(fold_reason(None, None), None);
     }
 
     // ── Resume (B4) ────────────────────────────────────────────────────────
@@ -2703,6 +3625,23 @@ mod tests {
         assert!(versions.is_empty(), "corrupt checkpoints must not report a code_version");
     }
 
+    /// #11: losses saved with a checkpoint come back on resume, once each.
+    #[test]
+    fn resume_state_restores_saved_degradations() {
+        let graph = ArgumentationGraph::new("s1", "r1", "q1", "m", "p1");
+        let lossy = serde_json::json!({"artifact": graph, "degradations": ["a"]}).to_string();
+        let narrative = r#"{"artifact":"The narrative.","degradations":["a","b"]}"#;
+        let (state, versions) = resume_state_from_checkpoints(
+            Some(cp("graph", lossy, "v1")),
+            None,
+            Some(cp("narrative", narrative.into(), "v1")),
+        );
+        assert_eq!(state.graph.unwrap().question_id, "q1");
+        assert_eq!(state.narrative.as_deref(), Some("The narrative."));
+        assert_eq!(state.degradations, vec!["a", "b"]);
+        assert_eq!(versions.len(), 2);
+    }
+
     /// code_version note: silent on match, named on mismatch, distinct
     /// versions deduped in first-seen order.
     #[test]
@@ -2738,6 +3677,11 @@ mod tests {
             "⚠ Synthesis note: papers read but not cited by any claim: 2 (arxiv:1, s2:2)"
         );
         assert_eq!(uncovered_papers_note(&[]), None);
+
+        // The review publishes its notes, so a file keeps its folder private.
+        let public = [("local:Client/plan.pdf".to_string(), "local:plan.pdf".to_string())];
+        let ids = public_names(&["local:Client/plan.pdf".to_string()], &public);
+        assert!(uncovered_papers_note(&ids).unwrap().ends_with("1 (local:plan.pdf)"));
     }
 
     // ── C3: engine degradations fold into degraded + notice ──────────────────
@@ -2861,7 +3805,7 @@ mod tests {
 
         let (hits, notice, _) =
             run_three_lane_fusion(&ctx, "query", 10, RetrievalPolicy::LocalOnly).await;
-        assert_eq!(notice, None);
+        assert!(notice.is_empty());
         assert_eq!(hits[0].content_preview.len(), 200, "the reranker's input is unchanged");
         let (contexts, _) = gap_contexts(hits);
 
@@ -2954,13 +3898,7 @@ mod tests {
         let panel = panel_from_source_ids(&ctx.lit_pool, &ids).await.unwrap();
         let opts = ReviewOptions { scope: Scope::CorpusOnly, ..ReviewOptions::default() };
 
-        let log = dir.path().join("run.log");
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(std::fs::File::create(&log).unwrap()))
-            .finish();
-
-        let run = run_engine_and_finish(
+        let result = run_engine_and_finish(
             &ctx,
             "question",
             &opts,
@@ -2970,35 +3908,19 @@ mod tests {
             ResumeState::default(),
             PreNotices::default(),
             std::time::Instant::now(),
-        );
-        let result = tracing::instrument::WithSubscriber::with_subscriber(run, subscriber)
-            .await
-            .unwrap();
+        )
+        .await
+        .unwrap();
 
-        let log = std::fs::read_to_string(log).unwrap();
-        let held: std::collections::BTreeSet<&str> = log
-            .lines()
-            .filter(|l| l.contains("ttd_perf: text held"))
-            .map(|l| l.split_once("step=").unwrap().1)
-            .collect();
-        let kinds = "abstract_only=8 full_text=1 no_text=0";
-        let quotes = |abstract_only, full_text| {
-            format!(
-                "abstract_only_quotes_verified={} abstract_only_quotes_rejected={} \
-                 full_text_quotes_verified={full_text} full_text_quotes_rejected=0 \
-                 no_text_quotes_verified=0 no_text_quotes_rejected=0",
-                abstract_only,
-                1 - abstract_only,
-            )
-        };
+        let held: std::collections::BTreeSet<_> = TEXT_HELD_LINES.take().into_iter().collect();
         let want = [
-            format!("\"gap\" papers=9 {kinds}"),
-            format!("\"graph\" papers=9 {kinds} {}", quotes(1, 1)),
-            "\"panel\" papers=2 abstract_only=1 full_text=1 no_text=0".to_string(),
-            format!("\"review\" papers=2 abstract_only=1 full_text=1 no_text=0 {}", quotes(0, 1)),
-            format!("\"store\" papers=9 {kinds}"),
+            ("gap", [8, 1, 0], None),
+            ("graph", [8, 1, 0], Some([(1, 0), (1, 0), (0, 0)])),
+            ("panel", [1, 1, 0], None),
+            ("review", [1, 1, 0], Some([(0, 1), (1, 0), (0, 0)])),
+            ("store", [8, 1, 0], None),
         ];
-        assert_eq!(held.into_iter().collect::<Vec<_>>(), want);
+        assert_eq!(held.into_iter().collect::<Vec<_>>(), want.map(|(s, p, q)| (s.to_string(), p, q)));
 
         let prompts = executor.0.lock().unwrap();
         assert!(!prompts.is_empty(), "the gap must reach a prompt");
@@ -3006,11 +3928,13 @@ mod tests {
             assert!(prompt.contains("The finding is here."), "a preview reached the prompt");
         }
         for note in [
-            "1 of 2 papers read in full",
+            "the first search chose 2 papers, and the run had the full text of 1",
             "found by gap searches did not fit in a prompt",
             "9 paper(s) in this store cannot be found by their abstract",
         ] {
             assert!(result.notice.contains(note), "{note:?} is missing: {}", result.notice);
+            assert!(result.review_markdown.contains(note), "{note:?} is not in review.md");
+            assert!(result.synthesis_yaml.contains(note), "{note:?} is not in synthesis.yaml");
         }
     }
 
@@ -3042,7 +3966,7 @@ mod tests {
     #[test]
     fn partial_coverage_is_reported_as_a_ratio() {
         let note = partial_coverage_note(5, 8).unwrap();
-        assert!(note.starts_with("5 of 8 papers read in full"), "{note}");
+        assert!(note.starts_with("the first search chose 8 papers, and the run had the full text of 5"), "{note}");
         assert_eq!(partial_coverage_note(8, 8), None);
         assert_eq!(partial_coverage_note(0, 8), None);
     }
@@ -3085,5 +4009,227 @@ mod tests {
         let (degraded, notice) = fold_note(degraded, notice, Some("seed".into()));
         assert!(!degraded);
         assert_eq!(notice, "⚠ Synthesis note: topicality; seed");
+    }
+
+    /// #11: a refusal at the topicality gate must end the run before the panel
+    /// is recorded: a resume would use the unscreened panel and not say so. An
+    /// ordinary failure still keeps every source and says that.
+    #[tokio::test]
+    async fn refused_account_at_the_topicality_gate_records_no_run() {
+        use async_trait::async_trait;
+        use base::error::AlzinaError;
+
+        struct FlatEmbedder;
+        #[async_trait]
+        impl base::EmbeddingService for FlatEmbedder {
+            async fn embed(&self, _t: &str, _k: EmbeddingTask) -> base::AlzinaResult<Vec<f32>> {
+                Ok(vec![0.5; 8])
+            }
+            async fn embed_batch(
+                &self,
+                texts: &[String],
+                _k: EmbeddingTask,
+            ) -> base::AlzinaResult<Vec<Vec<f32>>> {
+                Ok(vec![vec![0.5; 8]; texts.len()])
+            }
+            fn dimensions(&self) -> usize {
+                8
+            }
+        }
+        /// Every model call fails, and the tasks are recorded in order.
+        struct Down {
+            refused: bool,
+            tasks: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl AgentExecutor for Down {
+            async fn execute(
+                &self,
+                _a: &base::identity::AgentId,
+                _i: &str,
+                _m: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                self.tasks.lock().unwrap().push(task.to_string());
+                Err(if self.refused {
+                    AlzinaError::AccountRejected("HTTP 402".into())
+                } else {
+                    AlzinaError::Orchestration("HTTP 503: <html>down</html>".into())
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        for (name, text) in [
+            ("thaw.md", "Permafrost thaw releases methane under warming. "),
+            ("food.md", "Canned food shelf life depends on heat and storage. "),
+        ] {
+            std::fs::write(docs.join(name), text.repeat(20)).unwrap();
+        }
+        let db = Box::leak(tmp.path().join("t.db").into_boxed_path());
+        let mut cfg = crate::context::ContextConfig::new(db, "k".into());
+        cfg.embedding_dim = 8;
+        cfg.rerank_model = None;
+        let mut ctx = LitContext::open(cfg).await.unwrap();
+        ctx.embedder = Arc::new(FlatEmbedder);
+        assert_eq!(crate::ingest::ingest_dir(&docs, &ctx).await.unwrap().files_ingested, 2);
+        let opts = ReviewOptions {
+            scope: Scope::CorpusOnly,
+            embedding_dim: 8,
+            ..ReviewOptions::default()
+        };
+
+        for refused in [true, false] {
+            let model = Arc::new(Down { refused, tasks: Default::default() });
+            ctx.executor = model.clone();
+            let result =
+                run_review("Does permafrost thaw release methane?", &opts, &ctx).await.unwrap();
+            let tasks = model.tasks.lock().unwrap().clone();
+            assert_eq!(tasks[0], "topicality_gate", "the gate must have run");
+            assert_eq!(tasks.len() == 1, refused, "{tasks:?}");
+            assert!(result.degraded);
+            let store = SqliteCheckpointStore::new((*ctx.lit_pool).clone());
+            let recorded = store.load_run(&result.run_id).await.unwrap().is_some();
+            assert_eq!(recorded, !refused, "{}", result.notice);
+            if refused {
+                assert!(result.notice.contains("model account rejected"), "{}", result.notice);
+            } else {
+                // The failed run names its own cause. The resume reports this one.
+                let kept = stored_notices(&store, &result.run_id).await.gate_failure.unwrap();
+                assert!(kept.contains("all sources kept"), "{kept}");
+                assert_eq!(result.notice.matches("HTTP 503").count(), 1, "{}", result.notice);
+                assert!(!result.notice.contains("<html>"), "{}", result.notice);
+                let command = format!("Resume with: espigue resume {}", result.run_id);
+                assert!(result.notice.ends_with(&command), "{}", result.notice);
+            }
+        }
+    }
+
+    /// #11: the seed query passes a refusal up too. Only the function is tested:
+    /// the step after it searches the web.
+    #[tokio::test]
+    async fn refused_account_at_the_seed_query_is_an_error() {
+        struct Fails(bool);
+        #[async_trait::async_trait]
+        impl AgentExecutor for Fails {
+            async fn execute(
+                &self,
+                _a: &base::identity::AgentId,
+                _i: &str,
+                _m: &str,
+                _t: &str,
+            ) -> base::AlzinaResult<String> {
+                Err(if self.0 {
+                    base::error::AlzinaError::AccountRejected("HTTP 402".into())
+                } else {
+                    base::error::AlzinaError::Orchestration("HTTP 503".into())
+                })
+            }
+        }
+        let refused: Arc<dyn AgentExecutor> = Arc::new(Fails(true));
+        let result = decompose_seed_queries(&refused, "the question", "m").await;
+        assert!(matches!(result, Err(base::error::AlzinaError::AccountRejected(_))), "{result:?}");
+
+        let outage: Arc<dyn AgentExecutor> = Arc::new(Fails(false));
+        let queries = decompose_seed_queries(&outage, "the question", "m").await.unwrap();
+        assert_eq!(queries, vec!["the question"]);
+    }
+
+    /// A run loses something before the engine, loses a trajectory in Stage 1,
+    /// and dies in Stage 2. Its graph also holds a verdict that is now wrong.
+    /// The resumed review gives each loss once, and counts the checked quote,
+    /// which replaces one that the model made up.
+    #[tokio::test]
+    async fn a_resumed_review_gives_each_loss_once_and_counts_rechecked_quotes() {
+        use base::error::AlzinaError;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const QUOTE: &str = "Permafrost thaw releases methane under warming in every year of the study.";
+        #[derive(Default)]
+        struct Model {
+            healthy: AtomicBool,
+            gaps_asked: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl AgentExecutor for Model {
+            async fn execute(
+                &self,
+                _: &base::identity::AgentId,
+                _: &str,
+                _: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                let healthy = self.healthy.load(Ordering::SeqCst);
+                let lost = match task {
+                    "topicality_gate" | "synthesis_draft" => !healthy,
+                    "gap_identify" => self.gaps_asked.fetch_add(1, Ordering::SeqCst) == 0,
+                    _ => false,
+                };
+                if lost {
+                    return Err(AlzinaError::Orchestration(format!("{task} is down")));
+                }
+                Ok(match task {
+                    "extract_single" => format!(
+                        "<graph><node id=\"n1\"><text>Permafrost thaw releases methane under warming.</text><quote>{QUOTE}</quote></node></graph>"
+                    ),
+                    "gap_identify" | "synthesis_gap_identify" => "<gaps></gaps>".into(),
+                    t if t.starts_with("synthesis") => "<synthesis><narrative>N [C1].</narrative><claims>\
+                        <claim id=\"C1\"><text>Permafrost thaw releases methane under warming.</text>\
+                        <sources><source id=\"local:thaw.md\"/></sources>\
+                        <quotes><quote source=\"local:thaw.md\">Not in the file.</quote></quotes></claim></claims></synthesis>".into(),
+                    t if t.starts_with("narrative") => "Thaw releases methane [C1].".into(),
+                    _ => "<fitness_evaluation><score>4</score></fitness_evaluation>".into(),
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        std::fs::write(docs.join("thaw.md"), format!("{QUOTE} ").repeat(9)).unwrap();
+        std::fs::write(docs.join("food.md"), "Canned food keeps for years. ".repeat(20)).unwrap();
+        let db = tmp.path().join("t.db");
+        let mut ctx = LitContext::open(crate::context::ContextConfig {
+            embedding_dim: 4,
+            rerank_model: None,
+            ..crate::context::ContextConfig::new(&db, "unused".into())
+        })
+        .await
+        .unwrap();
+        ctx.embedder = Arc::new(FlatEmbedder);
+        let model = Arc::new(Model::default());
+        ctx.executor = model.clone();
+        crate::ingest::ingest_dir(&docs, &ctx).await.unwrap();
+        let opts = ReviewOptions {
+            scope: Scope::CorpusOnly,
+            embedding_dim: 4,
+            ..ReviewOptions::default()
+        };
+
+        let first = run_review("Does thaw release methane?", &opts, &ctx).await.unwrap();
+        assert!(first.review_markdown.is_empty(), "stage 2 is down");
+        // As if an older rule had rejected the quotes.
+        let changed = sqlx::query(
+            "UPDATE run_checkpoints SET payload = replace(payload, '\"verified\"', '\"absent\"') \
+             WHERE stage = 'graph' AND payload LIKE '%\"verified\"%'",
+        )
+        .execute(ctx.lit_pool.as_ref())
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+
+        model.healthy.store(true, Ordering::SeqCst);
+        let resumed = resume_review(&first.run_id, &ctx).await.unwrap();
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&resumed.synthesis_yaml).unwrap();
+        let losses: Vec<String> = serde_yaml::from_value(yaml["run"]["losses"].clone()).unwrap();
+        for loss in ["the check for off-topic papers did not work", "stopped refining after 0 of 2"] {
+            assert_eq!(losses.iter().filter(|l| l.contains(loss)).count(), 1, "{loss}: {losses:?}");
+            assert_eq!(resumed.notice.matches(loss).count(), 1, "{loss}: {}", resumed.notice);
+        }
+        assert!(!resumed.notice.contains("is down"), "the raw error got out: {}", resumed.notice);
+        assert!(resumed.degraded);
+        assert_eq!(resumed.quoted_citations, (1, 1), "{}", resumed.synthesis_yaml);
     }
 }

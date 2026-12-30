@@ -141,6 +141,13 @@ pub trait Merger<A>: Send + Sync {
         executor: &Arc<dyn AgentExecutor>,
         config: &TtdConfig,
     ) -> Result<A, TtdError>;
+
+    /// True when the merger only takes the best-ranked candidate. Without a
+    /// ranking it would take whichever draft came first, so the stage must end
+    /// instead (#11).
+    fn needs_ranking(&self) -> bool {
+        false
+    }
 }
 
 // ── RetrievedContext ─────────────────────────────────────────────────────────

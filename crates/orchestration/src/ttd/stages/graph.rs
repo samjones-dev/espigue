@@ -620,12 +620,15 @@ impl DraftGen<ArgumentationGraph> for GraphDraftGen {
         // Drain all tasks; sibling-survival semantics (graph_tasks.py:290 return_exceptions=True).
         let mut expert_graphs: Vec<ArgumentationGraph> = Vec::new();
         let mut failed_experts: Vec<String> = Vec::new();
+        let mut first_error: Option<TtdError> = None;
 
         while let Some(join_result) = join_set.join_next().await {
             match join_result {
                 Ok((_expert_id, Ok(graph))) => {
                     expert_graphs.push(graph);
                 }
+                // Dropping the JoinSet stops the other extractions.
+                Ok((_, Err(e))) if e.is_account_rejected() => return Err(e),
                 Ok((expert_id, Err(e))) => {
                     tracing::debug!(
                         expert_id = expert_id.as_str(),
@@ -633,6 +636,7 @@ impl DraftGen<ArgumentationGraph> for GraphDraftGen {
                         "expert extraction failed; continuing with other experts"
                     );
                     failed_experts.push(expert_id);
+                    first_error.get_or_insert(e);
                 }
                 Err(join_err) => {
                     tracing::debug!(
@@ -643,9 +647,9 @@ impl DraftGen<ArgumentationGraph> for GraphDraftGen {
             }
         }
 
-        // Only fail if ALL experts failed.
+        // Only fail if ALL experts failed, and then say why.
         if expert_graphs.is_empty() {
-            return Err(TtdError::NoCandidates);
+            return Err(first_error.unwrap_or(TtdError::NoCandidates));
         }
 
         if !failed_experts.is_empty() {
@@ -1172,6 +1176,10 @@ impl Merger<ArgumentationGraph> for GraphMerger {
         // For Phase 23, the "merge" is the best-first candidate selection.
         Ok(candidates[0].clone())
     }
+
+    fn needs_ranking(&self) -> bool {
+        true
+    }
 }
 
 // ── GraphEvalFitness ──────────────────────────────────────────────────────────
@@ -1229,6 +1237,7 @@ impl EvalFitness<ArgumentationGraph> for GraphEvalFitness {
                             }
                             parsed.score
                         }
+                        Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                         Err(e) => {
                             tracing::debug!(
                                 dimension = dim.name,
@@ -1278,6 +1287,7 @@ impl EvalFitness<ArgumentationGraph> for GraphEvalFitness {
 
                     let score = match executor.execute(&agent_id, &prompt, &self.model, dim).await {
                         Ok(raw) => parse_fitness_score(&raw),
+                        Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                         Err(e) => {
                             tracing::debug!(
                                 dimension = *dim,

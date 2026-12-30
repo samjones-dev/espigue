@@ -219,12 +219,11 @@ pub async fn post_process_synthesis_with_graph(
             // failure must not end the run (#31).
             Err(e) => {
                 let reason = format!(
-                    "stage synthesis revision failed: {e}; merged synthesis kept, \
+                    "stage synthesis revision failed; merged synthesis kept, \
                      {n} papers stay uncovered",
                     n = missing_experts.len(),
                 );
-                tracing::warn!("{reason}");
-                sink.push(reason);
+                sink.push(reason, &e.to_string());
                 None
             }
         }
@@ -256,12 +255,15 @@ pub async fn post_process_synthesis_with_graph(
                 "ttd_perf: revision folded into the merged synthesis"
             );
             if n.refused > 0 && n.backed + n.corrected + n.added == 0 {
-                sink.push(format!(
-                    "stage synthesis revision gave nothing usable: {} of its claims refused; \
-                     merged synthesis kept, {} papers stay uncovered",
-                    n.refused,
-                    missing_experts.len(),
-                ));
+                sink.push(
+                    format!(
+                        "stage synthesis revision gave nothing usable: {} of its claims refused; \
+                         merged synthesis kept, {} papers stay uncovered",
+                        n.refused,
+                        missing_experts.len(),
+                    ),
+                    "",
+                );
             }
             synthesis
         }
@@ -2155,7 +2157,10 @@ time-stamped edges."
             assert_eq!(kept.claims[0].text, "Merged claim.", "{why}");
             assert_eq!(kept.claims[0].sources, ["arxiv:1"], "{why}");
             assert_eq!(reasons.len(), 1, "{why}: {reasons:?}");
-            assert!(reasons[0].contains(why), "{reasons:?}");
+            // The review publishes our words and the status; the log has the cause.
+            let status = if why == "HTTP 500" { " (HTTP 500)" } else { "" };
+            assert!(reasons[0].starts_with("stage synthesis revision failed; "), "{reasons:?}");
+            assert!(reasons[0].ends_with(&format!("papers stay uncovered{status}")), "{reasons:?}");
         }
     }
 

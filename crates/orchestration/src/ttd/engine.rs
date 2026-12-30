@@ -103,8 +103,8 @@ pub trait PanelRefresher: Send + Sync {
 ///
 /// Each `Some` field short-circuits the corresponding engine work in
 /// `run_engine_with_bib`:
-/// - `graph`: skips Stage 1 AND the DB graph re-verify (the checkpoint was
-///   saved after re-verify ran, so its statuses are already final).
+/// - `graph`: skips Stage 1. Its quotes are checked again: the version that
+///   saved it may have used another rule, and the stored texts may have changed.
 /// - `synthesis`: skips the stage-2 panel refresh, Stage 2, the F14 logging
 ///   block, and post-process.
 /// - `narrative`: skips the plan tournament (the plan only feeds Stage 3)
@@ -119,6 +119,9 @@ pub struct ResumeState {
     pub synthesis: Option<SynthesisArtifact>,
     /// Stage-3 narrative restored from the "narrative" checkpoint.
     pub narrative: Option<String>,
+    /// Degradations that were already reported when the restored stages were
+    /// saved (#11). A resumed run reports them again: its output rests on them.
+    pub degradations: Vec<String>,
 }
 
 impl std::fmt::Debug for ResumeState {
@@ -129,6 +132,7 @@ impl std::fmt::Debug for ResumeState {
             .field("graph", &self.graph.is_some())
             .field("synthesis", &self.synthesis.is_some())
             .field("narrative", &self.narrative.is_some())
+            .field("degradations", &self.degradations.len())
             .finish()
     }
 }
@@ -439,14 +443,16 @@ pub async fn run_engine_with_bib(
     let agent_id = &config.agent_id;
     let engine_start = std::time::Instant::now();
 
+    config.ttd_config.degradation_sink.restore(&config.resume.degradations);
+
     // ── Stage 1: Graph extraction ─────────────────────────────────────────────
-    // B2 resume seam: a restored graph checkpoint skips BOTH the graph machine
-    // and the DB re-verify pass — the checkpoint was saved AFTER re-verify ran,
-    // so the restored statuses are already final.
-    let graph = if let Some(g) = config.resume.graph.clone() {
+    // B2 resume seam: a restored graph checkpoint skips the graph machine. The
+    // DB re-verify below runs on it too: it is cheap, makes no model call, and
+    // the saved statuses are only as good as the rule that set them.
+    let mut graph = if let Some(g) = config.resume.graph.clone() {
         tracing::info!(
             run_id = %config.run_id,
-            "checkpoint resume: stage 1 (graph) restored from checkpoint — skipping graph machine and DB re-verify"
+            "checkpoint resume: stage 1 (graph) restored from checkpoint — skipping graph machine"
         );
         g
     } else {
@@ -479,84 +485,86 @@ pub async fn run_engine_with_bib(
             duration_ms = engine_start.elapsed().as_millis() as u64,
             "ttd_perf: stage 1 (graph) complete"
         );
+        graph
+    };
 
-        // ── DB-backed graph quote re-verification (worklist item 4) ──────────
-        // The in-machine verify pass only sees the initial panel; nodes added by
-        // gap-resolve cite retrieval-context papers it cannot check. Re-verify
-        // every quoted node against its cited source's STORED text so the
-        // stage-2 graph markdown carries real statuses for all sources.
-        if let Some(ref refresher) = config.panel_refresher {
-            let quoted_ids: Vec<String> = {
-                let mut seen = std::collections::HashSet::new();
-                graph
-                    .nodes
-                    .iter()
-                    .filter(|n| n.quote.as_deref().map_or(false, |q| !q.trim().is_empty()))
-                    .filter(|n| seen.insert(n.expert_id.clone()))
-                    .map(|n| n.expert_id.clone())
-                    .collect()
-            };
-            if !quoted_ids.is_empty() {
-                match refresher.refresh(&quoted_ids).await {
-                    Ok(resolved) => {
-                        let texts: std::collections::HashMap<String, String> = resolved
-                            .into_iter()
-                            .map(|e| (e.expert_id.as_str().to_string(), e.prose))
-                            .collect();
-                        let (mut n_verified, mut n_other, mut n_unchecked) =
-                            (0usize, 0usize, 0usize);
-                        for node in &mut graph.nodes {
-                            if let Some(q) = node.quote.as_deref().filter(|q| !q.trim().is_empty()) {
-                                // No stored text means nothing to check against:
-                                // keep the in-machine verdict, never claim "absent".
-                                let Some(t) = texts.get(&node.expert_id) else {
-                                    n_unchecked += 1;
-                                    continue;
-                                };
-                                let status =
-                                    crate::ttd::stages::graph::verify_quote_status(q, t);
-                                if status == "verified" { n_verified += 1 } else { n_other += 1 }
-                                node.verification_status = Some(status);
-                            }
+    // ── DB-backed graph quote re-verification (worklist item 4) ──────────
+    // The in-machine verify pass only sees the initial panel; nodes added by
+    // gap-resolve cite retrieval-context papers it cannot check. Re-verify
+    // every quoted node against its cited source's STORED text so the
+    // stage-2 graph markdown carries real statuses for all sources.
+    if let Some(ref refresher) = config.panel_refresher {
+        let quoted_ids: Vec<String> = {
+            let mut seen = std::collections::HashSet::new();
+            graph
+                .nodes
+                .iter()
+                .filter(|n| n.quote.as_deref().map_or(false, |q| !q.trim().is_empty()))
+                .filter(|n| seen.insert(n.expert_id.clone()))
+                .map(|n| n.expert_id.clone())
+                .collect()
+        };
+        if !quoted_ids.is_empty() {
+            match refresher.refresh(&quoted_ids).await {
+                Ok(resolved) => {
+                    let texts: std::collections::HashMap<String, String> = resolved
+                        .into_iter()
+                        .map(|e| (e.expert_id.as_str().to_string(), e.prose))
+                        .collect();
+                    let (mut n_verified, mut n_other, mut n_unchecked) =
+                        (0usize, 0usize, 0usize);
+                    for node in &mut graph.nodes {
+                        if let Some(q) = node.quote.as_deref().filter(|q| !q.trim().is_empty()) {
+                            // No stored text means nothing to check against:
+                            // keep the in-machine verdict, never claim "absent".
+                            let Some(t) = texts.get(&node.expert_id) else {
+                                n_unchecked += 1;
+                                continue;
+                            };
+                            let status =
+                                crate::ttd::stages::graph::verify_quote_status(q, t);
+                            if status == "verified" { n_verified += 1 } else { n_other += 1 }
+                            node.verification_status = Some(status);
                         }
-                        tracing::info!(
-                            target: "ttd_perf",
-                            run_id = %config.run_id,
-                            n_verified,
-                            n_other,
-                            n_unchecked,
-                            "ttd_perf: graph quote re-verification (DB-backed)"
-                        );
                     }
-                    Err(e) => {
-                        tracing::warn!(
-                            run_id = %config.run_id,
-                            error = %e,
-                            "graph quote re-verification: resolver failed — statuses unchanged"
-                        );
-                    }
+                    tracing::info!(
+                        target: "ttd_perf",
+                        run_id = %config.run_id,
+                        n_verified,
+                        n_other,
+                        n_unchecked,
+                        "ttd_perf: graph quote re-verification (DB-backed)"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        run_id = %config.run_id,
+                        error = %e,
+                        "graph quote re-verification: resolver failed — statuses unchanged"
+                    );
                 }
             }
         }
+    }
 
-        if let Some(ref refresher) = config.panel_refresher {
-            let papers: Vec<String> = graph.nodes.iter().map(|n| n.expert_id.clone()).collect();
-            let quotes: Vec<(String, bool)> = graph
-                .nodes
-                .iter()
-                .filter(|n| n.quote.as_deref().is_some_and(|q| !q.trim().is_empty()))
-                .map(|n| {
-                    (n.expert_id.clone(), n.verification_status.as_deref() == Some("verified"))
-                })
-                .collect();
-            refresher.log_text_held(&config.run_id, "graph", &papers, &quotes).await;
-        }
+    if let Some(ref refresher) = config.panel_refresher {
+        let papers: Vec<String> = graph.nodes.iter().map(|n| n.expert_id.clone()).collect();
+        let quotes: Vec<(String, bool)> = graph
+            .nodes
+            .iter()
+            .filter(|n| n.quote.as_deref().is_some_and(|q| !q.trim().is_empty()))
+            .map(|n| {
+                (n.expert_id.clone(), n.verification_status.as_deref() == Some("verified"))
+            })
+            .collect();
+        refresher.log_text_held(&config.run_id, "graph", &papers, &quotes).await;
+    }
 
-        // B2 checkpoint seam: save AFTER the re-verify block so a resumed run
-        // never re-runs the refresher pass.
+    // B2 checkpoint seam: save AFTER the re-verify block. A restored graph is
+    // already saved, and each resume checks it again.
+    if config.resume.graph.is_none() {
         save_checkpoint(config, "graph", &graph).await;
-        graph
-    };
+    }
 
     // ── Stage-2 panel refresh (coverage seam) ────────────────────────────────
     // Union of initial panel ids + graph source ids, first-seen order. The
@@ -889,6 +897,10 @@ pub async fn run_engine_with_bib(
 ///   quoted JSON string, e.g. `"the narrative text"`; load it with
 ///   `serde_json::from_str::<String>`, not as raw text)
 ///
+/// When the run has already reported degradations, the payload is instead
+/// `{"artifact": <the above>, "degradations": [..]}`, so that a resume can
+/// report them again (#11). [`decode_checkpoint_payload`] reads both shapes.
+///
 /// ## Never-kill-the-run contract
 ///
 /// Checkpointing is best-effort. ANY failure — serialisation or store write —
@@ -899,7 +911,13 @@ async fn save_checkpoint<T: serde::Serialize>(config: &EngineConfig, stage: &str
     let Some(store) = config.checkpoint_store.as_ref() else {
         return;
     };
-    let payload = match serde_json::to_string(artifact) {
+    let degradations = config.ttd_config.degradation_sink.reasons();
+    let encoded = if degradations.is_empty() {
+        serde_json::to_string(artifact)
+    } else {
+        serde_json::to_string(&LossyCheckpoint { artifact, degradations })
+    };
+    let payload = match encoded {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(
@@ -922,6 +940,25 @@ async fn save_checkpoint<T: serde::Serialize>(config: &EngineConfig, stage: &str
             "checkpoint save: store write failed — run continues without this checkpoint"
         );
     }
+}
+
+/// A stage artifact saved together with the degradations reported so far.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LossyCheckpoint<T> {
+    artifact: T,
+    degradations: Vec<String>,
+}
+
+/// Decode a payload written by `save_checkpoint`: the artifact, and the
+/// degradations that were known when it was saved. A bare artifact, which is
+/// also what older versions wrote, has none.
+pub fn decode_checkpoint_payload<T: serde::de::DeserializeOwned>(
+    payload: &str,
+) -> serde_json::Result<(T, Vec<String>)> {
+    if let Ok(saved) = serde_json::from_str::<LossyCheckpoint<T>>(payload) {
+        return Ok((saved.artifact, saved.degradations));
+    }
+    serde_json::from_str(payload).map(|artifact| (artifact, Vec::new()))
 }
 
 // ── Stage machine builders ────────────────────────────────────────────────────
@@ -1187,13 +1224,10 @@ fn parse_narrative_statements(
 
     let mut statements = Vec::new();
 
-    // Split on sentence boundaries (simple heuristic — `.`, `!`, `?` + space)
-    for sentence in narrative.split_inclusive(|c| c == '.' || c == '!' || c == '?') {
-        let sentence = sentence.trim();
-        if sentence.is_empty() {
-            continue;
-        }
-
+    for sentence in prose_blocks(narrative)
+        .iter()
+        .flat_map(|block| split_sentences(block))
+    {
         // Extract [Cx] markers from this sentence
         let mut claim_refs = Vec::new();
         let mut i = 0;
@@ -1223,7 +1257,7 @@ fn parse_narrative_statements(
 
         if !claim_refs.is_empty() {
             statements.push(NarrativeStatement {
-                text: sentence.to_string(),
+                text: sentence,
                 claim_refs,
                 expert_refs: vec![], // Phase 25 wires expert_refs from claim sources
             });
@@ -1231,6 +1265,102 @@ fn parse_narrative_statements(
     }
 
     statements
+}
+
+/// Cut markdown into blocks of running prose, one string per paragraph or list
+/// item. Heading lines are dropped, list marks removed and soft line breaks
+/// joined, so no sentence can run across any of them.
+fn prose_blocks(markdown: &str) -> Vec<String> {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut open = false;
+    for line in markdown.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            open = false;
+            continue;
+        }
+        let item = strip_list_mark(line);
+        if open && item.is_none() {
+            let block = blocks.last_mut().expect("an open block exists");
+            block.push(' ');
+            block.push_str(line);
+        } else {
+            blocks.push(item.unwrap_or(line).to_string());
+        }
+        open = true;
+    }
+    blocks
+}
+
+/// The text after a leading `- `, `* `, `+ ` or `1. `, or `None` when the line
+/// is not a list item.
+fn strip_list_mark(line: &str) -> Option<&str> {
+    let after_digits = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    let rest = if after_digits.len() < line.len() {
+        after_digits.strip_prefix(['.', ')'])?
+    } else {
+        line.strip_prefix(['-', '*', '+'])?
+    };
+    rest.starts_with(' ').then(|| rest.trim_start())
+}
+
+/// Short forms whose full stop does not end a sentence.
+const SHORT_FORMS: [&str; 9] = ["al", "e.g", "i.e", "vs", "cf", "approx", "resp", "dr", "prof"];
+
+/// Split one block into sentences.
+///
+/// `.`, `!` or `?` ends a sentence only when white space and then a capital or
+/// an opening mark follow it, or the block ends. A stop inside a number
+/// ("41.5%") or after a short form ("et al.") does not. When in doubt the text
+/// stays joined: a long statement still traces, a cut one does not.
+pub(crate) fn split_sentences(block: &str) -> Vec<String> {
+    let chars: Vec<char> = block.chars().collect();
+    let mut sentences = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        if !matches!(chars[i], '.' | '!' | '?') {
+            i += 1;
+            continue;
+        }
+        // Closing quotes, brackets and emphasis belong to the sentence they end.
+        let mut end = i + 1;
+        while end < chars.len() && matches!(chars[end], '"' | '”' | '\'' | '’' | ')' | ']' | '*' | '_') {
+            end += 1;
+        }
+        let next = (end..chars.len()).find(|&j| !chars[j].is_whitespace());
+        let boundary = match next {
+            None => true,
+            Some(j) => {
+                j > end
+                    && (chars[j].is_uppercase()
+                        || matches!(chars[j], '"' | '“' | '\'' | '‘' | '(' | '[' | '*' | '_'))
+                    && !(chars[i] == '.' && ends_with_short_form(&chars[start..i]))
+            }
+        };
+        if boundary {
+            sentences.push(chars[start..end].iter().collect::<String>().trim().to_string());
+            start = end;
+        }
+        i = end;
+    }
+    let tail = chars[start..].iter().collect::<String>().trim().to_string();
+    if !tail.is_empty() {
+        sentences.push(tail);
+    }
+    sentences
+}
+
+/// True when the text before a full stop ends in a short form or an initial.
+fn ends_with_short_form(before: &[char]) -> bool {
+    let from = before
+        .iter()
+        .rposition(|c| c.is_whitespace() || matches!(c, '(' | '['))
+        .map_or(0, |p| p + 1);
+    let word: String = before[from..].iter().collect();
+    let last = word.rsplit('.').next().unwrap_or("");
+    SHORT_FORMS.contains(&word.to_lowercase().as_str())
+        || (last.chars().count() == 1 && last.chars().all(char::is_uppercase))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1898,6 +2028,58 @@ mod tests {
         assert!(statements[1].claim_refs.contains(&"C1".to_string()));
     }
 
+    fn statement_texts(narrative: &str) -> Vec<String> {
+        let mut synthesis = SynthesisArtifact::new("s", "r", "q", "model", "v3");
+        synthesis.claims = serde_yaml::from_str("[{text: one}, {text: two}]").unwrap();
+        parse_narrative_statements(narrative, &synthesis)
+            .into_iter()
+            .map(|s| s.text)
+            .collect()
+    }
+
+    /// A stop inside a number does not end a sentence.
+    #[test]
+    fn statements_keep_decimal_numbers_whole() {
+        assert_eq!(
+            statement_texts(
+                "Failures run between 41% and 86.7% of the time [C1]. Costs rose 1.5 times [C2]."
+            ),
+            vec![
+                "Failures run between 41% and 86.7% of the time [C1].",
+                "Costs rose 1.5 times [C2].",
+            ]
+        );
+    }
+
+    /// Short forms and initials do not end a sentence.
+    #[test]
+    fn statements_keep_short_forms_whole() {
+        for text in [
+            "Work by Wang et al. (2025) agrees [C1].",
+            "Some designs, e.g. Raft, need a leader [C1].",
+            "Rules by J. Smith apply in the U.S. Senate [C1].",
+        ] {
+            assert_eq!(statement_texts(text), vec![text]);
+        }
+    }
+
+    /// Headings, list marks, line breaks and bold lead-ins stay out of statements.
+    #[test]
+    fn statements_leave_markdown_structure_behind() {
+        assert_eq!(
+            statement_texts(
+                "## Roles\n\nThe simplest claim\nholds [C1].\n\n**A lead-in.** Then the point [C2].\n\
+                 - An item [C1].\n2. A numbered item [C2]"
+            ),
+            vec![
+                "The simplest claim holds [C1].",
+                "Then the point [C2].",
+                "An item [C1].",
+                "A numbered item [C2]",
+            ]
+        );
+    }
+
     // ── Task 2 tests: PromptProfile threading ─────────────────────────────────
 
     /// ENGINE-PROFILE-01: EngineConfig::new() must default to V1Delphi.
@@ -2314,6 +2496,7 @@ mod tests {
                     .expect("synthesis payload must deserialise"),
             ),
             narrative: None,
+            degradations: vec![],
         };
         let config2 = checkpoint_test_config("weave-cp-resume").with_resume(resume);
 
@@ -2324,6 +2507,390 @@ mod tests {
             !result.synthesis.narrative.is_empty(),
             "resumed run must still produce the stage-3 narrative"
         );
+    }
+
+    /// #11: a trajectory lost in Stage 1 is still reported after a resume that
+    /// restores Stage 1, and after a second resume that restores Stage 2 too.
+    #[tokio::test]
+    async fn resume_reports_losses_from_restored_stages() {
+        /// Fails the first `gap_identify`, and every narrative call.
+        struct LosesOneThenDies(AtomicUsize);
+        #[async_trait]
+        impl AgentExecutor for LosesOneThenDies {
+            async fn execute(
+                &self,
+                agent_id: &base::identity::AgentId,
+                instruction: &str,
+                model: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                if task.starts_with("narrative") {
+                    return Err(stub_err("stub: narrative stage down"));
+                }
+                if task == "gap_identify" {
+                    return match self.0.fetch_add(1, Ordering::SeqCst) {
+                        0 => Err(stub_err("one lost call")),
+                        _ => Ok("<gaps></gaps>".into()),
+                    };
+                }
+                ThreeStageStubExecutor.execute(agent_id, instruction, model, task).await
+            }
+        }
+        fn restore(saves: &[(String, String)], stages: &[&str]) -> ResumeState {
+            let payload = |stage: &str| {
+                saves.iter().find(|(s, _)| s == stage && stages.contains(&stage)).map(|(_, p)| p)
+            };
+            let mut state = ResumeState::default();
+            if let Some(p) = payload("graph") {
+                let (graph, lost) = decode_checkpoint_payload(p).unwrap();
+                (state.graph, state.degradations) = (Some(graph), lost);
+            }
+            if let Some(p) = payload("synthesis") {
+                let (synthesis, lost) = decode_checkpoint_payload(p).unwrap();
+                (state.synthesis, state.degradations) = (Some(synthesis), lost);
+            }
+            state
+        }
+
+        let store = Arc::new(RecordingCheckpointStore::new());
+        let saves = store.saves.clone();
+        let mut config = checkpoint_test_config("weave-cp-losses").with_checkpoint_store(store);
+        config.ttd_config.n_initial_drafts = 2;
+        run_engine(&stub_panel(), &config, Arc::new(LosesOneThenDies(AtomicUsize::new(0))))
+            .await
+            .err()
+            .expect("stage 3 is down");
+
+        // The second run restores the graph only, and dies at Stage 3 again.
+        let first = saves.lock().unwrap().clone();
+        let store = Arc::new(RecordingCheckpointStore::new());
+        let saves = store.saves.clone();
+        let config = checkpoint_test_config("weave-cp-losses")
+            .with_checkpoint_store(store)
+            .with_resume(restore(&first, &["graph"]));
+        run_engine(&stub_panel(), &config, Arc::new(LosesOneThenDies(AtomicUsize::new(1))))
+            .await
+            .err()
+            .expect("stage 3 is still down");
+        let second = saves.lock().unwrap().clone();
+        assert_eq!(second.len(), 1, "only stage 2 ran");
+
+        for resume in [restore(&first, &["graph"]), restore(&second, &["synthesis"])] {
+            let config = checkpoint_test_config("weave-cp-losses").with_resume(resume);
+            let result = run_engine(&stub_panel(), &config, Arc::new(ThreeStageStubExecutor))
+                .await
+                .expect("the resumed run succeeds");
+            assert!(
+                result.degradations.iter().any(|r| r.contains("stage graph trajectory")),
+                "the lost trajectory must be reported, got {:?}",
+                result.degradations
+            );
+        }
+    }
+
+    /// #11: the account can be refused at any call. Stage 1 must then end with
+    /// that error and save nothing: at the final re-score a swallowed refusal
+    /// would save a graph that no judge ranked.
+    #[tokio::test]
+    async fn refused_account_in_stage1_saves_no_graph() {
+        /// Every call is refused from the first `from` task on, or after it.
+        struct RefusedFrom {
+            from: &'static str,
+            after: bool,
+            refused: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl AgentExecutor for RefusedFrom {
+            async fn execute(
+                &self,
+                agent_id: &base::identity::AgentId,
+                instruction: &str,
+                model: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                let refused = self.refused.load(Ordering::SeqCst);
+                if task == self.from {
+                    self.refused.store(true, Ordering::SeqCst);
+                }
+                if refused || (task == self.from && !self.after) {
+                    return Err(base::error::AlzinaError::AccountRejected("HTTP 402".into()));
+                }
+                if task == "gap_identify" {
+                    return Ok("<gaps></gaps>".into());
+                }
+                ThreeStageStubExecutor.execute(agent_id, instruction, model, task).await
+            }
+        }
+
+        // One trajectory, one step: after `gap_identify` comes the final re-score.
+        for (from, after) in [("extract_single", false), ("gap_identify", true)] {
+            let store = Arc::new(RecordingCheckpointStore::new());
+            let saves = store.saves.clone();
+            let config = checkpoint_test_config("weave-cp-refused").with_checkpoint_store(store);
+            let executor = RefusedFrom { from, after, refused: Default::default() };
+            let err = run_engine(&stub_panel(), &config, Arc::new(executor))
+                .await
+                .err()
+                .expect("a refused account ends the run");
+            assert!(err.is_account_rejected(), "{from}: {err:?}");
+            assert!(saves.lock().unwrap().is_empty(), "{from}: a graph was saved");
+        }
+    }
+
+    /// Two drafts, "WEAK" and then "STRONG", that the Stage 1 judges can tell
+    /// apart. `fails` decides which calls hit an ordinary outage.
+    struct TwoDrafts<F> {
+        extracts: AtomicUsize,
+        fails: F,
+    }
+    #[async_trait]
+    impl<F: Fn(&str, &str) -> bool + Send + Sync> AgentExecutor for TwoDrafts<F> {
+        async fn execute(
+            &self,
+            agent_id: &base::identity::AgentId,
+            instruction: &str,
+            model: &str,
+            task: &str,
+        ) -> base::AlzinaResult<String> {
+            // Let the other draft take its turn, as a real call would.
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            if (self.fails)(task, instruction) {
+                return Err(stub_err("HTTP 503"));
+            }
+            let graph = |claim: &str| {
+                format!(
+                    r#"<graph><node id="n1"><text>{claim}</text><source>arxiv:2105.14103</source><quote>Permafrost thaw releases</quote></node></graph>"#
+                )
+            };
+            let weak = instruction.contains("WEAK");
+            match task {
+                "extract_single" if self.extracts.fetch_add(1, Ordering::SeqCst) == 0 => Ok(graph("WEAK claim")),
+                "extract_single" => Ok(graph("STRONG claim")),
+                "gap_identify" => {
+                    Ok("<gaps><gap><description>d</description><query>q</query></gap></gaps>".into())
+                }
+                "gap_resolve_patch" | "gap_resolve" => {
+                    Ok(graph(if weak { "WEAK claim refined" } else { "STRONG claim refined" }))
+                }
+                _ if weak => Ok("<fitness_evaluation><score>1</score></fitness_evaluation>".into()),
+                _ => ThreeStageStubExecutor.execute(agent_id, instruction, model, task).await,
+            }
+        }
+    }
+
+    /// Run two drafts for two steps. Returns the result and the saved graph.
+    async fn run_two_drafts(
+        profile: PromptProfile,
+        fails: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
+    ) -> (Result<EngineResult, TtdError>, Option<ArgumentationGraph>) {
+        let store = Arc::new(RecordingCheckpointStore::new());
+        let saves = store.saves.clone();
+        let retriever = CountingRetriever { name: "s2", calls: Arc::new(AtomicUsize::new(0)) };
+        let mut config = checkpoint_test_config("weave-cp-unranked")
+            .with_profile(profile)
+            .with_checkpoint_store(store)
+            .with_retriever(Arc::new(retriever));
+        config.ttd_config.n_initial_drafts = 2;
+        config.ttd_config.n_denoise_steps = 2;
+        let executor = TwoDrafts { extracts: AtomicUsize::new(0), fails };
+        let result = run_engine(&stub_panel(), &config, Arc::new(executor)).await;
+        let saved = saves
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(stage, _)| stage == "graph")
+            .map(|(_, payload)| decode_checkpoint_payload(payload).unwrap().0);
+        (result, saved)
+    }
+
+    /// #11: the Stage 1 merger takes the best-ranked draft and makes no call, so
+    /// it finishes even in a full outage. Without any score it would save
+    /// whichever draft came first. The stage must end, so that a resume runs it.
+    #[tokio::test]
+    async fn stage1_without_any_final_score_saves_no_graph() {
+        for profile in [PromptProfile::V1Delphi, PromptProfile::V3LitReviewLong] {
+            // Control: without an outage the stronger, refined draft is saved.
+            let (result, saved) = run_two_drafts(profile, |_, _| false).await;
+            assert!(result.unwrap().degradations.is_empty(), "{profile:?}");
+            assert_eq!(saved.unwrap().nodes[0].claim, "STRONG claim refined", "{profile:?}");
+
+            // The outage starts at the nth call of a task and does not end.
+            // `lose_weak`: the weak draft also fails its first step on its own.
+            let judge = match profile {
+                PromptProfile::V1Delphi => crate::ttd::weights::GRAPH_WEIGHTS[0].0,
+                _ => crate::ttd::term_sheet::V2_JUDGE_DIMS[0].name,
+            };
+            for (case, from, nth, lose_weak) in [
+                ("both drafts fail in step two", "gap_identify", 3, false),
+                ("only one draft was ever refined", "gap_identify", 3, true),
+                ("step one only pasted raw snippets", "gap_resolve_patch", 1, false),
+                ("only the final judges fail", judge, 5, false),
+            ] {
+                let seen = AtomicUsize::new(0);
+                let down = std::sync::atomic::AtomicBool::new(false);
+                let (result, saved) = run_two_drafts(profile, move |task, instruction| {
+                    if task == from && seen.fetch_add(1, Ordering::SeqCst) + 1 == nth {
+                        down.store(true, Ordering::SeqCst);
+                    }
+                    down.load(Ordering::SeqCst)
+                        || (lose_weak && task == "gap_identify" && instruction.contains("WEAK"))
+                })
+                .await;
+                assert!(saved.is_none(), "{profile:?}, {case}: saved {saved:?}");
+                let err = result.err().expect("the stage ends").to_string();
+                assert!(err.contains("stage graph: the judges scored no draft"), "{case}: {err}");
+            }
+        }
+    }
+
+    /// #11: a missing score for some drafts costs only those drafts their rank.
+    /// Stages 2 and 3 fold all drafts in a model call, so they carry on even
+    /// without any score. Each loss is reported.
+    #[tokio::test]
+    async fn a_missing_final_score_is_reported_and_the_run_goes_on() {
+        let v1 = PromptProfile::V1Delphi;
+        let is_graph_judge = |task: &str| {
+            crate::ttd::weights::GRAPH_WEIGHTS.iter().any(|(name, _)| *name == task)
+        };
+        let (result, saved) = run_two_drafts(v1, move |task, instruction| {
+            is_graph_judge(task) && instruction.contains("WEAK")
+        })
+        .await;
+        assert_eq!(saved.unwrap().nodes[0].claim, "STRONG claim refined");
+        let lost = result.unwrap().degradations;
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert!(lost[0].contains("stage graph trajectory") && lost[0].contains("got no score"), "{lost:?}");
+
+        let (result, _) = run_two_drafts(v1, |task, _| {
+            crate::ttd::weights::SYNTHESIS_WEIGHTS.iter().any(|(name, _)| *name == task)
+        })
+        .await;
+        let lost = result.expect("stages 2 and 3 can merge unranked drafts").degradations;
+        let of = |stage: &str| lost.iter().filter(|r| r.contains(stage) && r.contains("no score")).count();
+        assert_eq!((of("stage synthesis"), of("stage narrative")), (2, 2), "{lost:?}");
+    }
+
+    /// #11: the user reads the error of the run, so every draft and merge must
+    /// pass up what the provider said, and an account refusal must stay typed.
+    #[tokio::test]
+    async fn a_failed_draft_or_merge_keeps_its_cause() {
+        struct FailsTask(&'static str, bool);
+        #[async_trait]
+        impl AgentExecutor for FailsTask {
+            async fn execute(
+                &self,
+                agent_id: &base::identity::AgentId,
+                instruction: &str,
+                model: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                if task == self.0 {
+                    return Err(if self.1 {
+                        base::error::AlzinaError::AccountRejected("the cause".into())
+                    } else {
+                        stub_err("the cause")
+                    });
+                }
+                ThreeStageStubExecutor.execute(agent_id, instruction, model, task).await
+            }
+        }
+        for profile in [PromptProfile::V1Delphi, PromptProfile::V3LitReviewLong] {
+            for task in [
+                "extract_single",
+                "synthesis_draft",
+                "synthesis_merger",
+                "narrative_draft",
+                "narrative_final_merge",
+            ] {
+                for refused in [true, false] {
+                    let config = checkpoint_test_config("weave-cause").with_profile(profile);
+                    let err = run_engine(&stub_panel(), &config, Arc::new(FailsTask(task, refused)))
+                        .await
+                        .err()
+                        .expect("the stage cannot go on without this call");
+                    assert_eq!(err.is_account_rejected(), refused, "{profile:?} {task}: {err:?}");
+                    assert!(err.to_string().contains("the cause"), "{profile:?} {task}: {err}");
+                }
+            }
+        }
+    }
+
+    /// A restored graph keeps no verdict that the present rule and the stored
+    /// text do not support. A paper without stored text keeps its old verdict.
+    #[tokio::test]
+    async fn restored_graph_quotes_are_checked_again() {
+        type Logged = (String, Vec<String>, Vec<(String, bool)>);
+        #[derive(Default)]
+        struct OneText(std::sync::Mutex<Vec<Logged>>);
+        #[async_trait]
+        impl PanelRefresher for OneText {
+            async fn refresh(&self, _ids: &[String]) -> Result<Vec<ExpertResponse>, String> {
+                let mut paper = stub_panel().remove(0);
+                paper.prose = "Here our  first \nresult holds.".into();
+                Ok(vec![paper])
+            }
+            async fn log_text_held(
+                &self,
+                _run_id: &str,
+                step: &str,
+                papers: &[String],
+                quotes: &[(String, bool)],
+            ) {
+                self.0.lock().unwrap().push((step.into(), papers.to_vec(), quotes.to_vec()));
+            }
+        }
+        struct NoCalls;
+        #[async_trait]
+        impl AgentExecutor for NoCalls {
+            async fn execute(
+                &self,
+                _a: &base::identity::AgentId,
+                _i: &str,
+                _m: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                Err(stub_err(&format!("no model call is needed (task={task})")))
+            }
+        }
+
+        const HELD: &str = "arxiv:2105.14103";
+        const NOT_HELD: &str = "arxiv:2105.14104";
+        let mut graph = ArgumentationGraph::new("s", "r", "q", "m", "v");
+        for (id, paper, quote, saved) in [
+            // The old rule compared white space exactly, and rejected this.
+            ("n1", HELD, "our first result holds", "absent"),
+            ("n2", HELD, "a sentence that the paper lacks", "verified"),
+            ("n3", NOT_HELD, "seen once", "verified"),
+            ("n4", NOT_HELD, "never seen", "absent"),
+        ] {
+            graph.nodes.push(crate::ttd::artifact::GraphNode {
+                id: id.into(),
+                claim: "c".into(),
+                expert_id: paper.into(),
+                quote: Some(quote.into()),
+                verification_status: Some(saved.into()),
+            });
+        }
+        let refresher = Arc::new(OneText::default());
+        let config = checkpoint_test_config("weave-cp-recheck")
+            .with_panel_refresher(refresher.clone())
+            .with_resume(ResumeState {
+                graph: Some(graph),
+                synthesis: Some(SynthesisArtifact::new("s", "r", "q", "m", "v")),
+                narrative: Some("Restored.".into()),
+                degradations: vec![],
+            });
+        let result = run_engine(&stub_panel(), &config, Arc::new(NoCalls)).await.unwrap();
+
+        let verdicts: Vec<&str> =
+            result.graph.nodes.iter().map(|n| n.verification_status.as_deref().unwrap()).collect();
+        assert_eq!(verdicts, ["verified", "absent", "verified", "absent"]);
+        let logged = refresher.0.lock().unwrap().clone();
+        let (step, papers, quotes) = logged.first().expect("the text held line is written");
+        assert_eq!((step.as_str(), papers.len()), ("graph", 4));
+        assert_eq!(quotes.iter().map(|(_, ok)| *ok).collect::<Vec<_>>(), [true, false, true, false]);
     }
 
     /// B2: with all three stages restored, the engine makes ZERO LLM calls —
@@ -2354,6 +2921,7 @@ mod tests {
                 "s", "r", "q", "google/gemini-2.5-flash", "v1/synthesis",
             )),
             narrative: Some("Restored narrative.".to_string()),
+            degradations: vec![],
         };
         let config = checkpoint_test_config("weave-cp-full").with_resume(resume);
 

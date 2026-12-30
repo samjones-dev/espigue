@@ -197,9 +197,9 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
         // keeps its last good draft and is reported to the degradation sink.
         // Its siblings run to completion. Two failures still end the stage:
         // a refused account, which drops the siblings at once because they
-        // cannot succeed either, and the failure of every trajectory, which
-        // points to a shared cause. The latter returns the first Err in
-        // trajectory-index order (deterministic).
+        // cannot succeed either, and the failure of every trajectory before
+        // any of them completed a step, which leaves nothing worth keeping. The
+        // latter returns the first Err in trajectory-index order (deterministic).
         let mut states: Vec<DiffusionState<A>> = initial_drafts
             .into_iter()
             .map(|draft| {
@@ -229,20 +229,21 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
                         Err(e) => {
                             let reason = format!(
                                 "stage {stage} trajectory {trajectory} stopped refining after \
-                                 {done} of {steps} denoise steps: {e}; last good draft kept",
+                                 {done} of {steps} denoise steps, and its last good draft was \
+                                 kept",
                                 stage = self.stage_label,
                                 done = state.steps.len(),
                                 steps = self.config.n_denoise_steps,
                             );
-                            tracing::warn!("{reason}");
-                            self.config.degradation_sink.push(reason);
+                            self.config.degradation_sink.push(reason, &e.to_string());
                             Ok(Some(e))
                         }
                     }
                 }
             })
         ).await?;
-        if failures.iter().all(Option::is_some) {
+        let any_refined = states.iter().any(|s| !s.steps.is_empty());
+        if failures.iter().all(Option::is_some) && !any_refined {
             let first = failures.into_iter().flatten().next();
             return Err(first.unwrap_or(TtdError::NoCandidates));
         }
@@ -253,7 +254,9 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
         // runner.py:391-410 confirmed this is a separate post-loop gather.
         //
         // A failed re-score loses only the ranking, not the draft: report it and
-        // use an empty FitnessEval, which sorts last (#11).
+        // use an empty FitnessEval, which sorts last (#11). The stage evaluators
+        // turn failed judge calls into missing scores, so an evaluation without
+        // any score is reported in the same way.
         //
         // A5 rung 4: also concurrent via try_join_all, which preserves INPUT ORDER
         // so final_evals[i] still corresponds to states[i] for
@@ -291,16 +294,26 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
                             )
                             .await
                         {
-                            Ok(eval) => eval,
+                            Ok(eval) => {
+                                if eval.all_none() {
+                                    let reason = format!(
+                                        "stage {stage} trajectory {trajectory} got no score in \
+                                         the final re-score; draft kept but ranked last",
+                                        stage = self.stage_label,
+                                    );
+                                    tracing::warn!("{reason}");
+                                    self.config.degradation_sink.push(reason, "");
+                                }
+                                eval
+                            }
                             Err(e) if e.is_account_rejected() => return Err(e),
                             Err(e) => {
                                 let reason = format!(
                                     "stage {stage} trajectory {trajectory} final re-score \
-                                     failed: {e}; draft kept but ranked last",
+                                     failed, and its draft was kept but ranked last",
                                     stage = self.stage_label,
                                 );
-                                tracing::warn!("{reason}");
-                                self.config.degradation_sink.push(reason);
+                                self.config.degradation_sink.push(reason, &e.to_string());
                                 FitnessEval::new(vec![])
                             }
                         }
@@ -323,6 +336,17 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
         // the winner. `final_evals` is in trajectory-index order (folded above).
         for (traj_idx, ev) in final_evals.iter().enumerate() {
             log_dimension_scores(&self.stage_label, traj_idx, 0, "final", ev);
+        }
+
+        if self.eval_fitness.is_some()
+            && self.merger.needs_ranking()
+            && final_evals.iter().all(FitnessEval::all_none)
+        {
+            return Err(TtdError::SpawnFailed(format!(
+                "stage {stage}: the judges scored no draft in the final re-score, so the best \
+                 one cannot be chosen",
+                stage = self.stage_label,
+            )));
         }
 
         // ── Step 4: sort_candidates_best_first ────────────────────────────────
@@ -470,12 +494,15 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
                 // C3: break-and-keep-best is a quality truncation — report it
                 // so the envelope can mark the run degraded instead of
                 // shipping silent success.
-                self.config.degradation_sink.push(format!(
-                    "stage {stage} trajectory {trajectory} truncated by wall-clock guard \
-                     at denoise step {step} ({elapsed_secs:.0}s > {max}s); best-so-far kept",
-                    stage = self.stage_label,
-                    max = self.config.max_stage_seconds,
-                ));
+                self.config.degradation_sink.push(
+                    format!(
+                        "stage {stage} trajectory {trajectory} truncated by wall-clock guard \
+                         at denoise step {step} ({elapsed_secs:.0}s > {max}s); best-so-far kept",
+                        stage = self.stage_label,
+                        max = self.config.max_stage_seconds,
+                    ),
+                    "",
+                );
                 break;
             }
 
@@ -495,15 +522,18 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
             ) == GuardOutcome::Stop
             {
                 // C3: silent quality truncation — report it (see Guard 1).
-                self.config.degradation_sink.push(format!(
-                    "stage {stage} trajectory {trajectory} truncated by budget guard before \
-                     fitness at denoise step {step} ({calls} calls + {judges} judges > max \
-                     {max}); best-so-far kept",
-                    stage = self.stage_label,
-                    calls = state.llm_calls,
-                    judges = fitness_call_count,
-                    max = self.config.max_llm_calls,
-                ));
+                self.config.degradation_sink.push(
+                    format!(
+                        "stage {stage} trajectory {trajectory} truncated by budget guard before \
+                         fitness at denoise step {step} ({calls} calls + {judges} judges > max \
+                         {max}); best-so-far kept",
+                        stage = self.stage_label,
+                        calls = state.llm_calls,
+                        judges = fitness_call_count,
+                        max = self.config.max_llm_calls,
+                    ),
+                    "",
+                );
                 break;
             }
 
@@ -688,10 +718,13 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
                         step,
                         "bib_store.record_sources failed — bibliography fusion degraded (non-fatal); continuing"
                     );
-                    self.config.degradation_sink.push(format!(
-                        "bibliography write failed at stage {stage} step {step}: {e}",
-                        stage = self.stage_label,
-                    ));
+                    self.config.degradation_sink.push(
+                        format!(
+                            "bibliography write failed at stage {stage} step {step}",
+                            stage = self.stage_label,
+                        ),
+                        &e.to_string(),
+                    );
                 }
             }
 
@@ -721,14 +754,17 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
                 // nothing (the loop was ending anyway), so reporting it would
                 // be a false degradation.
                 if step + 1 < self.config.n_denoise_steps {
-                    self.config.degradation_sink.push(format!(
-                        "stage {stage} trajectory {trajectory} truncated by budget guard \
-                         after denoise step {step} ({calls} calls > max {max}); \
-                         best-so-far kept",
-                        stage = self.stage_label,
-                        calls = state.llm_calls,
-                        max = self.config.max_llm_calls,
-                    ));
+                    self.config.degradation_sink.push(
+                        format!(
+                            "stage {stage} trajectory {trajectory} truncated by budget guard \
+                             after denoise step {step} ({calls} calls > max {max}); \
+                             best-so-far kept",
+                            stage = self.stage_label,
+                            calls = state.llm_calls,
+                            max = self.config.max_llm_calls,
+                        ),
+                        "",
+                    );
                 }
                 break;
             }
@@ -2483,7 +2519,7 @@ mod tests {
             assert_eq!(merged, "d0++ d1++ d2 d3++ d4++");
             let lost = m.config.degradation_sink.drain();
             assert_eq!(lost.len(), 1, "{lost:?}");
-            assert!(lost[0].contains("trajectory 2") && lost[0].contains("boom"), "{lost:?}");
+            assert!(lost[0].contains("trajectory 2") && !lost[0].contains("boom"), "{lost:?}");
         }
 
         #[tokio::test]
@@ -2492,6 +2528,15 @@ mod tests {
             let merged = m.run(&make_inputs()).await.unwrap();
             assert_eq!(merged, "d0++ d1++ d2+ d3++ d4++");
             assert!(m.config.degradation_sink.drain()[0].contains("after 1 of 2"));
+        }
+
+        /// An outage in step two must not throw away what step one produced.
+        #[tokio::test]
+        async fn all_trajectories_failing_later_keeps_the_refined_drafts() {
+            let m = machine(|d| d.ends_with('+').then(boom));
+            let merged = m.run(&make_inputs()).await.expect("five refined drafts remain");
+            assert_eq!(merged, "d0+ d1+ d2+ d3+ d4+");
+            assert_eq!(m.config.degradation_sink.drain().len(), 5);
         }
 
         #[tokio::test]
@@ -2559,7 +2604,10 @@ mod tests {
                     _e: &Arc<dyn AgentExecutor>,
                     _c: &TtdConfig,
                 ) -> Result<FitnessEval, TtdError> {
-                    if draft == "d2++" { Err(boom()) } else { Ok(FitnessEval::new(vec![])) }
+                    if draft == "d2++" {
+                        return Err(boom());
+                    }
+                    Ok(FitnessEval::new(vec![("groundedness".into(), Some(4))]))
                 }
                 fn weights(&self) -> &'static [(&'static str, f32)] {
                     GRAPH_WEIGHTS
@@ -2575,6 +2623,105 @@ mod tests {
             let lost = m.config.degradation_sink.drain();
             assert_eq!(lost.len(), 1, "{lost:?}");
             assert!(lost[0].contains("trajectory 2 final re-score"), "{lost:?}");
+        }
+
+        /// Gap resolve asks again when the first reply is unusable. A refusal of
+        /// that second call must come up typed too, not as a heuristic draft.
+        #[tokio::test]
+        async fn refused_second_resolve_call_is_reported() {
+            use crate::ttd::artifact::{ArgumentationGraph, SynthesisArtifact};
+            use crate::ttd::stages::{graph::*, synthesis::*};
+            use crate::ttd::term_sheet::PromptProfile;
+
+            struct RefusesSecond(AtomicUsize);
+            #[async_trait]
+            impl AgentExecutor for RefusesSecond {
+                async fn execute(
+                    &self,
+                    _a: &base::identity::AgentId,
+                    _i: &str,
+                    _m: &str,
+                    _t: &str,
+                ) -> base::AlzinaResult<String> {
+                    match self.0.fetch_add(1, Ordering::SeqCst) {
+                        0 => Ok("no xml here".into()),
+                        _ => Err(AlzinaError::AccountRejected("HTTP 402".into())),
+                    }
+                }
+            }
+            let c = TtdConfig::default();
+            let f = FitnessEval::new(vec![]);
+            let gaps = [IdentifiedGap { description: "g".into(), query: "q".into() }];
+            let hits = [RetrievedContext { source_id: "s".into(), content: "c".into(), section: None }];
+            let profile = PromptProfile::V3LitReviewLong;
+
+            let ex: Arc<dyn AgentExecutor> = Arc::new(RefusesSecond(AtomicUsize::new(0)));
+            let graph = ArgumentationGraph::new("s", "r", "q", "m", "v");
+            let stage1 = GraphGapResolve { agent_id: "a".into(), model: "m".into(), profile }
+                .resolve(&graph, &f, &gaps, &hits, &ex, &c)
+                .await;
+            assert!(matches!(&stage1, Err(e) if e.is_account_rejected()), "{stage1:?}");
+
+            let ex: Arc<dyn AgentExecutor> = Arc::new(RefusesSecond(AtomicUsize::new(0)));
+            let synthesis = SynthesisArtifact::new("s", "r", "q", "m", "v");
+            let stage2 = SynthesisGapResolve { agent_id: "a".into(), model: "m".into(), profile }
+                .resolve(&synthesis, &f, &gaps, &hits, &ex, &c)
+                .await;
+            assert!(matches!(&stage2, Err(e) if e.is_account_rejected()), "{stage2:?}");
+        }
+
+        /// The judges turn an ordinary failure into "no score". A refused account
+        /// must come up typed instead, after one call, in every stage and dialect.
+        #[tokio::test]
+        async fn every_judge_reports_a_refused_account() {
+            use crate::ttd::artifact::{ArgumentationGraph, SynthesisArtifact};
+            use crate::ttd::stages::{graph::*, narrative::*, synthesis::*};
+            use crate::ttd::term_sheet::PromptProfile;
+
+            struct Refuses(Arc<AtomicUsize>);
+            #[async_trait]
+            impl AgentExecutor for Refuses {
+                async fn execute(
+                    &self,
+                    _a: &base::identity::AgentId,
+                    _i: &str,
+                    _m: &str,
+                    _t: &str,
+                ) -> base::AlzinaResult<String> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Err(AlzinaError::AccountRejected("HTTP 402".into()))
+                }
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let ex: Arc<dyn AgentExecutor> = Arc::new(Refuses(calls.clone()));
+            let c = TtdConfig::default();
+            let graph = ArgumentationGraph::new("s", "r", "q", "m", "v");
+            let synthesis = SynthesisArtifact::new("s", "r", "q", "m", "v");
+            let text = "draft".to_string();
+            for profile in [PromptProfile::V1Delphi, PromptProfile::V3LitReviewLong] {
+                let (agent_id, model) = ("a".to_string(), "m".to_string());
+                let graph_judge = GraphEvalFitness {
+                    agent_id, model, profile, panel_ids: Default::default(),
+                };
+                let mut synthesis_judge = SynthesisEvalFitness::new("a", "m");
+                synthesis_judge.profile = profile;
+                let mut narrative_judge = NarrativeEvalFitness::new("a", "m");
+                narrative_judge.profile = profile;
+                calls.store(0, Ordering::SeqCst);
+                let results = [
+                    graph_judge.evaluate(&graph, &ex, &c).await,
+                    synthesis_judge.evaluate(&synthesis, &ex, &c).await,
+                    narrative_judge.evaluate(&text, &ex, &c).await,
+                ];
+                for (i, result) in results.iter().enumerate() {
+                    assert!(
+                        matches!(result, Err(e) if e.is_account_rejected()),
+                        "{profile:?} stage {}: {result:?}",
+                        i + 1
+                    );
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), 3, "one call per judge");
+            }
         }
 
         /// Every real refinement step must hand the refusal up typed and after

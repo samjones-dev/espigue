@@ -714,6 +714,14 @@ pub async fn in_memory_lit_pool() -> AlzinaResult<SqlitePool> {
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::str::FromStr;
 
+    // Register sqlite-vec before the connection opens: it only attaches to
+    // connections opened later. Otherwise the first test in a process gets no
+    // `lit_vec0` and skips itself.
+    assert!(
+        crate::schema::register_sqlite_vec_extension(),
+        "sqlite-vec must load"
+    );
+
     let opts = SqliteConnectOptions::from_str("sqlite::memory:")
         .map_err(|e| {
             AlzinaError::Search(SearchDetail {

@@ -29,6 +29,7 @@
 //! `arxiv_id` path segment derives from upstream Atom data; caller-supplied
 //! full URLs are never accepted.
 
+use crate::s2_enrichment::{parse_retry_after, S2CallError};
 use crate::http_cap::{read_text_capped, API_BODY_MAX_BYTES, LARGE_BODY_MAX_BYTES};
 use base::error::{AlzinaError, AlzinaResult, SearchDetail};
 use quick_xml::events::Event;
@@ -57,6 +58,111 @@ pub struct ArxivFullText {
     pub body: String,
     /// `true` if the body came from an ar5iv HTML render.
     pub had_ar5iv: bool,
+}
+
+// ── Query builder ─────────────────────────────────────────────────────────
+
+/// Words that carry no topic. arXiv joins bare words with `OR`, so each one of
+/// these left in a query matches most of the archive.
+const STOP_WORDS: &[&str] = &[
+    "a", "about", "across", "after", "all", "among", "an", "and", "any", "are", "as", "at", "be",
+    "been", "before", "being", "between", "both", "but", "by", "can", "could", "did", "do", "does",
+    "during", "each", "for", "from", "had", "has", "have", "how", "if", "in", "into", "is", "it",
+    "its", "may", "might", "more", "most", "not", "of", "on", "or", "other", "our", "over",
+    "should", "so", "some", "such", "than", "that", "the", "their", "them", "then", "there",
+    "these", "they", "this", "those", "through", "to", "under", "using", "versus", "via", "vs",
+    "was", "we", "were", "what", "when", "where", "whether", "which", "while", "who", "why",
+    "will", "with", "within", "without", "would",
+];
+
+/// Above this many terms an `AND` query matches almost nothing.
+const MAX_AND_TERMS: usize = 5;
+
+/// One search in arXiv's query syntax.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArxivQuery {
+    /// Try this first: every term must match, when there are few enough.
+    pub strict: String,
+    /// Any term may match. `None` when `strict` already allows that.
+    pub broad: Option<String>,
+}
+
+/// Blank out punctuation, but keep what is part of a word or number: the
+/// hyphen and slash between letters, the point in "3.5", the end of "C++".
+fn clean(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let at = |i: Option<usize>| i.and_then(|i| chars.get(i)).copied().unwrap_or(' ');
+    let symbol = |c: char| c == '+' || c == '#';
+    let keep = |i: usize| {
+        let (before, after) = (at(i.checked_sub(1)), at(Some(i + 1)));
+        match chars[i] {
+            '"' => true,
+            c if c.is_alphanumeric() => true,
+            '-' | '/' => {
+                (before.is_alphanumeric() || symbol(before)) && after.is_alphanumeric()
+            }
+            '.' => before.is_ascii_digit() && after.is_ascii_digit(),
+            c if symbol(c) => {
+                (before.is_alphanumeric() || before == c) && !after.is_alphanumeric()
+            }
+            _ => false,
+        }
+    };
+    (0..chars.len()).map(|i| if keep(i) { chars[i] } else { ' ' }).collect()
+}
+
+impl ArxivQuery {
+    /// Build a query from free text: drop stop words, search quoted, hyphenated
+    /// and "A/B" words as phrases. `None` when nothing is left to search for.
+    pub fn from_text(text: &str) -> Option<Self> {
+        let text = clean(text);
+        let mut terms: Vec<String> = Vec::new();
+        let mut add = |words: Vec<&str>| {
+            let term = words.join(" ").to_lowercase();
+            if term.is_empty() {
+                return;
+            }
+            // A bare term may hold only letters and digits.
+            let term = if term.chars().all(char::is_alphanumeric) {
+                format!("all:{term}")
+            } else {
+                format!("all:\"{term}\"")
+            };
+            if !terms.contains(&term) {
+                terms.push(term);
+            }
+        };
+        let joined = |c: char| c == '-' || c == '/' || c.is_whitespace();
+        // Every second piece sits between quotes. An unclosed quote is not one.
+        let pieces: Vec<&str> = text.split('"').collect();
+        for (i, piece) in pieces.iter().enumerate() {
+            if i % 2 == 1 && i + 1 < pieces.len() {
+                add(piece.split(joined).filter(|w| !w.is_empty()).collect());
+                continue;
+            }
+            for token in piece.split_whitespace() {
+                // "A/B" is one term. "CRISPR/Cas9" is two.
+                let letters = token.split('/').all(|side| side.chars().count() == 1);
+                let sides: Vec<&str> =
+                    if letters { vec![token] } else { token.split('/').collect() };
+                for side in sides {
+                    let parts: Vec<&str> = side.split(joined).filter(|w| !w.is_empty()).collect();
+                    let topic = |w: &&str| {
+                        w.chars().count() > 1 && !STOP_WORDS.contains(&w.to_lowercase().as_str())
+                    };
+                    if parts.len() > 1 || parts.iter().all(topic) {
+                        add(parts);
+                    }
+                }
+            }
+        }
+        let any = terms.join(" OR ");
+        match terms.len() {
+            0 => None,
+            2..=MAX_AND_TERMS => Some(Self { strict: terms.join(" AND "), broad: Some(any) }),
+            _ => Some(Self { strict: any, broad: None }),
+        }
+    }
 }
 
 // ── Config + client ────────────────────────────────────────────────────────
@@ -153,10 +259,23 @@ impl ArxivClient {
     ///
     /// On HTTP non-2xx returns `Err(AlzinaError::Search { degraded: true, ... })`.
     pub async fn search(&self, query: &str) -> AlzinaResult<Vec<ArxivResult>> {
+        self.search_up_to(query, self.config.limit)
+            .await
+            .map_err(|e| search_err(e.message.clone(), e.message))
+    }
+
+    /// [`search`](Self::search) with a caller-chosen result limit, and an error
+    /// that says whether to retry and how long arXiv asks to be left alone.
+    pub async fn search_up_to(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ArxivResult>, S2CallError> {
         self.rate_limit_gate().await;
 
-        let limit_str = self.config.limit.to_string();
+        let limit_str = limit.to_string();
         let url = format!("{}/query", self.config.base_url.trim_end_matches('/'));
+        let no_exchange = |message| S2CallError { status: None, retry_after: None, message };
 
         let resp = self
             .client
@@ -164,36 +283,38 @@ impl ArxivClient {
             .query(&[("search_query", query), ("max_results", &limit_str)])
             .send()
             .await
-            .map_err(|e| {
-                tracing::warn!(error = %e, "arxiv Atom send failed");
-                search_err(
-                    format!("arxiv send failed: {e}"),
-                    format!("arxiv unreachable: {e}"),
-                )
-            })?;
+            .map_err(|e| no_exchange(format!("arxiv send failed: {e}")))?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
+        let status = resp.status();
+        if !status.is_success() {
+            let retry_after = parse_retry_after(resp.headers());
             let body_text = read_text_capped(resp, API_BODY_MAX_BYTES, "arxiv Atom")
                 .await
                 .unwrap_or_else(|_| "<unreadable>".into());
             tracing::warn!(status = %status, body = %body_text, "arxiv API non-2xx response");
-            let reason = match status.as_u16() {
-                429 => "arxiv rate-limited; retry later".to_string(),
-                404 => "arxiv search endpoint not found".to_string(),
-                _ => format!("arxiv returned {status}"),
-            };
-            return Err(search_err(format!("arxiv HTTP {status}: {body_text}"), reason));
+            return Err(S2CallError {
+                status: Some(status.as_u16()),
+                retry_after,
+                message: format!("arxiv HTTP {status}: {body_text}"),
+            });
         }
 
-        let xml = read_text_capped(resp, API_BODY_MAX_BYTES, "arxiv Atom").await.map_err(|e| {
-            search_err(
-                format!("arxiv Atom body read failed: {e}"),
-                format!("arxiv Atom response unreadable: {e}"),
-            )
-        })?;
+        let xml = read_text_capped(resp, API_BODY_MAX_BYTES, "arxiv Atom")
+            .await
+            .map_err(|e| no_exchange(format!("arxiv Atom body read failed: {e}")))?;
 
-        parse_atom_xml(&xml)
+        // arXiv sometimes says "Rate exceeded." with status 200. Taken for an
+        // empty feed, it would be remembered as "no papers" for the whole run.
+        if !xml.contains("<feed") {
+            let start: String = xml.chars().take(200).collect();
+            return Err(no_exchange(format!("arxiv sent no feed: {start}")));
+        }
+
+        parse_atom_xml(&xml).map_err(|e| S2CallError {
+            status: Some(status.as_u16()),
+            retry_after: None,
+            message: e.to_string(),
+        })
     }
 
     /// Fetch metadata for specific arxiv ids in one batched Atom call.
@@ -638,6 +759,20 @@ mod tests {
 
     // ── Test 5: HTTP 500 returns degraded error ────────────────────────────
 
+    /// The wait that arXiv asks for reaches the caller.
+    #[tokio::test]
+    async fn a_refusal_carries_the_wait_arxiv_asked_for() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "7"))
+            .mount(&server)
+            .await;
+        let client = ArxivClient::new(cfg_for(&server)).unwrap();
+        let err = client.search_up_to("bees", 5).await.unwrap_err();
+        assert_eq!(err.status, Some(429));
+        assert_eq!(err.retry_after, Some(std::time::Duration::from_secs(7)));
+    }
+
     #[tokio::test]
     async fn search_returns_degraded_on_http_error() {
         let server = MockServer::start().await;
@@ -696,5 +831,85 @@ mod tests {
         assert_eq!(strip_arxiv_id("http://arxiv.org/abs/2105.14103"), "2105.14103");
         assert_eq!(strip_arxiv_id("http://arxiv.org/abs/1706.03762v5"), "1706.03762");
         assert_eq!(strip_arxiv_id("2105.14103"), "2105.14103");
+    }
+
+    #[test]
+    fn query_drops_stop_words_and_keeps_phrases() {
+        let q = ArxivQuery::from_text("How does sleep affect the \"working memory\" of night-shift nurses?")
+            .unwrap();
+        assert_eq!(
+            q.strict,
+            "all:sleep AND all:affect AND all:\"working memory\" AND all:\"night shift\" AND all:nurses"
+        );
+        assert_eq!(q.broad.unwrap(), q.strict.replace(" AND ", " OR "));
+    }
+
+    /// A long query cannot match on every term, so it goes straight to `OR`:
+    /// one call, not two.
+    #[test]
+    fn long_query_has_no_strict_form() {
+        let q = ArxivQuery::from_text(
+            "What is known about how the loss of sleep in early childhood changes memory, \
+             attention and mood in the years that follow?",
+        )
+        .unwrap();
+        assert_eq!(q.broad, None);
+        for term in q.strict.split(" OR ") {
+            let word = term.strip_prefix("all:").unwrap();
+            assert!(!STOP_WORDS.contains(&word), "stop word {word:?} in {}", q.strict);
+        }
+        assert!(q.strict.starts_with("all:known OR all:loss OR all:sleep"), "{}", q.strict);
+    }
+
+    #[test]
+    fn query_edge_cases() {
+        assert_eq!(ArxivQuery::from_text("how is it?"), None);
+        let one = ArxivQuery::from_text("sleep Sleep").unwrap();
+        assert_eq!((one.strict.as_str(), one.broad), ("all:sleep", None));
+        // An unclosed quote does not swallow the rest of the query.
+        assert_eq!(ArxivQuery::from_text("sleep \"loss").unwrap().strict, "all:sleep AND all:loss");
+    }
+
+    /// A 200 reply that is not a feed is a passing fault, not "no papers". An
+    /// empty feed is an answer.
+    #[tokio::test]
+    async fn a_reply_without_a_feed_is_an_error_to_retry() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Rate exceeded."))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<feed></feed>"))
+            .mount(&server)
+            .await;
+        let client = ArxivClient::new(cfg_for(&server)).unwrap();
+        let err = client.search_up_to("bees", 5).await.unwrap_err();
+        assert!(err.message.contains("Rate exceeded."));
+        assert!(matches!(
+            err.into_retry_advice(),
+            crate::lit_gateway::RetryAdvice::Retry { .. }
+        ));
+        assert!(client.search_up_to("bees", 5).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn names_with_symbols_keep_them() {
+        let strict = |text| ArxivQuery::from_text(text).unwrap().strict;
+        assert_eq!(
+            strict("GPT-4 vs GPT-3.5 for code review"),
+            "all:\"gpt 4\" AND all:\"gpt 3.5\" AND all:code AND all:review"
+        );
+        assert_eq!(strict("C++ memory safety"), "all:\"c++\" AND all:memory AND all:safety");
+        assert_eq!(strict("C/C++ and C#"), "all:\"c++\" AND all:\"c#\"");
+        assert_eq!(strict("A/B testing"), "all:\"a b\" AND all:testing");
+        assert_eq!(
+            strict("CRISPR/Cas9 off-target effects"),
+            "all:crispr AND all:cas9 AND all:\"off target\" AND all:effects"
+        );
+        // Ordinary punctuation still goes.
+        assert_eq!(strict("sleep, memory. (Naps?) e.g. dreams -"), "all:sleep AND all:memory AND all:naps AND all:dreams");
+        assert_eq!(strict("\"chain-of-thought\" 3.5% gains"), "all:\"chain of thought\" AND all:\"3.5\" AND all:gains");
     }
 }

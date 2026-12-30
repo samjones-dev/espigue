@@ -33,3 +33,4 @@ anyhow = "1"
 wiremock = "0.6"
 tokio = { workspace = true, features = ["full", "test-util"] }
 tempfile = { workspace = true }
+serde_yaml = { workspace = true }

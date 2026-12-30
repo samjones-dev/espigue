@@ -3,28 +3,25 @@
 //! Phase 21 Plan 04 — Task 1.
 //!
 //! Fuses internal hybrid hits, arxiv hits, and Semantic Scholar hits into a
-//! single ranked list via Reciprocal Rank Fusion (RRF, k=60) and then passes
-//! the list through the existing `quality.rs` gate.
+//! single ranked list via Reciprocal Rank Fusion (RRF, k=60) and folds the
+//! lanes' losses into one reason.
 //!
 //! ## Design decisions
 //!
 //! - Inlines the `1/(k + rank)` math rather than exposing `hybrid.rs`'s private
 //!   `fuse_rrf_with_recency` function (Open Question 1, RESOLVED in
 //!   21-RESEARCH.md). `hybrid.rs` is NOT modified.
-//! - Dedup is by `(source_type, source_id)` key. Keys `"internal"`, `"arxiv"`,
-//!   `"s2"` never collide (21-RESEARCH.md Pattern 6 key constraint).
-//! - The quality gate uses `QualityThresholds::default()` (per-result floor
-//!   0.3, mean 0.48, concentration 0.6, unique sources 3). The 0.3 floor is
-//!   locked for the lit path; do NOT construct a custom threshold or raise to
-//!   0.57 before Phase 25 fidelity evidence. (21-CONTEXT.md locked decision.)
+//! - Dedup is by canonical paper id (`arxiv:…`, `s2:…`, `local:…`), so a paper
+//!   found by several lanes is one entry with a vote from each.
+//! - No relevance floor. A fused score says how many lanes found a paper and
+//!   how high, not how relevant it is. The reranker and the topicality check
+//!   read the text, so they judge relevance.
 //! - Loud-degrade: always return whatever hits exist plus an `Option<String>`
 //!   degradation reason. Never hard-fail the dispatch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use base::SearchResultHit;
-
-use crate::quality::{QualityThresholds, assess_quality, quality_degradation_reason};
+use base::{AlzinaResult, SearchResultHit, VectorFilters, VectorHit, VectorStore};
 
 /// Canonical Reciprocal Rank Fusion smoothing constant `k` for the three-lane
 /// lit-fusion path (synthesis §5.7). Call sites passing `rrf_k` to
@@ -35,11 +32,11 @@ pub const RRF_K_DEFAULT: f32 = 60.0;
 
 // ── Input hit types ───────────────────────────────────────────────────────────
 
-/// A ranked arxiv or ar5iv hit with its cosine similarity to the query.
+/// One paper as arXiv ranked it.
 ///
-/// `arxiv_id` is the bare arxiv identifier (no URL prefix, no version suffix),
-/// e.g. `"2105.14103"`. The `content` and `content_preview` fields hold the
-/// raw chunk text and truncated preview respectively.
+/// `arxiv_id` is the canonical paper id, e.g. `"arxiv:2105.14103"`. The
+/// `content` and `content_preview` fields hold the abstract and its truncated
+/// preview.
 #[derive(Debug, Clone)]
 pub struct ArxivHit {
     pub arxiv_id: String,
@@ -50,10 +47,10 @@ pub struct ArxivHit {
     pub relevance: f32,
 }
 
-/// A ranked Semantic Scholar hit with its cosine similarity to the query.
+/// One paper as Semantic Scholar ranked it.
 ///
-/// `paper_id` is the bare S2 identifier (no `"s2:"` prefix), e.g.
-/// `"204e3073870fae3d05bcbc2f6a8e263d9b72e776"`. The `content` and
+/// `paper_id` is the canonical paper id: `"arxiv:…"` when S2 knows the arXiv
+/// id, else `"s2:…"`. The `content` and
 /// `content_preview` fields hold the abstract text and truncated preview.
 #[derive(Debug, Clone)]
 pub struct S2Hit {
@@ -86,8 +83,6 @@ pub struct FusedHit {
 
 // ── Internal ──────────────────────────────────────────────────────────────────
 
-type SourceKey = (String, String);
-
 /// Reciprocal Rank Fusion kernel: the score contribution of a hit at 1-based
 /// `rank` under smoothing constant `rrf_k`. Single source for the `1/(k+rank)`
 /// math previously inlined once per lane in [`fuse_rrf_three_lane`].
@@ -100,14 +95,72 @@ fn rrf_delta(rrf_k: f32, rank: usize) -> f32 {
     1.0 / (rrf_k + rank as f32)
 }
 
-// Accumulates RRF scoring data for a unique (source_type, source_id) pair.
+// Accumulates RRF scoring data for one paper.
 struct AccRow {
     rrf_score: f32,
-    // Payload: whichever lane contributed first wins for display fields.
+    source_type: String,
+    // Payload: the first lane to know the title sets it. For the text, the
+    // passage that the local lane matched wins, then the fullest abstract.
     title: String,
     section: Option<String>,
     content: String,
     content_preview: String,
+}
+
+/// The largest `k` sqlite-vec accepts.
+const MAX_KNN: usize = 4096;
+
+/// The `top_k` papers nearest to `vector`, nearest first, each as its best
+/// chunk.
+///
+/// The store ranks chunks, and one paper stored in full can hold every one of
+/// the nearest. So this asks for more chunks until enough papers turn up.
+pub async fn nearest_papers(
+    store: &dyn VectorStore,
+    vector: &[f32],
+    top_k: usize,
+) -> AlzinaResult<Vec<VectorHit>> {
+    let mut k = top_k.saturating_mul(10).clamp(1, MAX_KNN);
+    loop {
+        let chunks = store.search(vector, k, &VectorFilters::default()).await?;
+        let mut seen = HashSet::new();
+        let papers: Vec<VectorHit> = chunks
+            .into_iter()
+            .filter(|h| seen.insert(h.metadata.source_id.clone()))
+            .take(top_k)
+            .collect();
+        if papers.len() >= top_k || k == MAX_KNN {
+            return Ok(papers);
+        }
+        k = (k * 4).min(MAX_KNN);
+    }
+}
+
+/// Merge one service's answers to several queries into one ranked lane.
+///
+/// A paper counts once, at its best rank, so each query's top paper comes
+/// before any query's second. Ties go to the paper that more queries found,
+/// then to the earlier query.
+pub fn merge_ranked<T>(answers: Vec<Vec<T>>, id: impl Fn(&T) -> String) -> Vec<T> {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    // (best rank, queries that found it, paper)
+    let mut merged: Vec<(usize, usize, T)> = Vec::new();
+    for answer in answers {
+        for (rank, paper) in answer.into_iter().enumerate() {
+            match index.get(&id(&paper)) {
+                Some(&i) => {
+                    merged[i].0 = merged[i].0.min(rank);
+                    merged[i].1 += 1;
+                }
+                None => {
+                    index.insert(id(&paper), merged.len());
+                    merged.push((rank, 1, paper));
+                }
+            }
+        }
+    }
+    merged.sort_by_key(|(rank, found_by, _)| (*rank, std::cmp::Reverse(*found_by)));
+    merged.into_iter().map(|(_, _, paper)| paper).collect()
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -117,73 +170,107 @@ struct AccRow {
 /// `rrf_k` is the rank-smoothing constant (use `60.0` per synthesis §5.7).
 ///
 /// The returned hits are sorted by RRF score descending and normalised so the
-/// top hit has `relevance = 1.0`. Dedup is by `(source_type, source_id)`.
+/// top hit has `relevance = 1.0`.
 ///
-/// ## Key constraint
+/// Every lane must carry canonical paper ids: they alone are the dedup key, so
+/// a paper found by two lanes is one entry with two votes. A lane gives a paper
+/// one vote, at its best rank, however many of its chunks the lane holds.
 ///
-/// `"internal"`, `"arxiv"`, and `"s2"` source keys never collide with each
-/// other, so a paper appearing in both the S2 lane and the internal hybrid
-/// lane (because it was previously indexed locally) would be treated as TWO
-/// separate entries. This is intentional — the fuser's job is to present the
-/// best-ranked hits; the UI layer can deduplicate by content if desired.
+/// An internal hit's `content` is the passage that matched the query, and it
+/// stands whatever the live lanes return: a longer abstract may not hold what
+/// was found. An internal hit with no stored passage has an empty `content`. A
+/// live abstract then stands in, or else the hit's own preview.
 pub fn fuse_rrf_three_lane(
     internal_hits: &[SearchResultHit],
     arxiv_hits: &[ArxivHit],
     s2_hits: &[S2Hit],
     rrf_k: f32,
 ) -> Vec<FusedHit> {
-    let mut order: Vec<SourceKey> = Vec::new();
-    let mut rows: HashMap<SourceKey, AccRow> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut rows: HashMap<String, AccRow> = HashMap::new();
 
-    // Lane 1: internal hybrid hits (source_type comes from the hit itself).
-    for (i, h) in internal_hits.iter().enumerate() {
-        let key = (h.source_type.clone(), h.source_id.clone());
-        let delta = rrf_delta(rrf_k, i + 1);
-        let entry = rows.entry(key.clone()).or_insert_with(|| {
-            order.push(key.clone());
+    let passages: HashSet<&str> = internal_hits
+        .iter()
+        .filter(|h| !h.content.is_empty())
+        .map(|h| h.source_id.as_str())
+        .collect();
+
+    let mut vote = |id: &str, rank: usize, hit: AccRow| {
+        let entry = rows.entry(id.to_string()).or_insert_with(|| {
+            order.push(id.to_string());
             AccRow {
                 rrf_score: 0.0,
+                source_type: hit.source_type.clone(),
+                title: String::new(),
+                section: hit.section.clone(),
+                content: String::new(),
+                content_preview: hit.content_preview.clone(),
+            }
+        });
+        entry.rrf_score += rrf_delta(rrf_k, rank);
+        if entry.title.is_empty() {
+            entry.title = hit.title;
+        }
+        let stands = passages.contains(id) && !entry.content.is_empty();
+        if !stands && hit.content.len() > entry.content.len() {
+            entry.content = hit.content;
+            entry.content_preview = hit.content_preview;
+            entry.section = hit.section;
+        }
+    };
+
+    // Lane 1: internal hybrid hits (source_type comes from the hit itself).
+    let mut seen = HashSet::new();
+    let papers = internal_hits.iter().filter(|h| seen.insert(h.source_id.as_str()));
+    for (i, h) in papers.enumerate() {
+        vote(
+            &h.source_id,
+            i + 1,
+            AccRow {
+                rrf_score: 0.0,
+                source_type: h.source_type.clone(),
                 title: String::new(),
                 section: None,
                 content: h.content.clone(),
                 content_preview: h.content_preview.clone(),
-            }
-        });
-        entry.rrf_score += delta;
+            },
+        );
     }
 
-    // Lane 2: arxiv hits — source_type = "arxiv", source_id = arxiv_id.
-    for (i, h) in arxiv_hits.iter().enumerate() {
-        let key = ("arxiv".to_string(), h.arxiv_id.clone());
-        let delta = rrf_delta(rrf_k, i + 1);
-        let entry = rows.entry(key.clone()).or_insert_with(|| {
-            order.push(key.clone());
+    // Lane 2: arxiv hits.
+    let mut seen = HashSet::new();
+    let papers = arxiv_hits.iter().filter(|h| seen.insert(h.arxiv_id.as_str()));
+    for (i, h) in papers.enumerate() {
+        vote(
+            &h.arxiv_id,
+            i + 1,
             AccRow {
                 rrf_score: 0.0,
+                source_type: "arxiv".to_string(),
                 title: h.title.clone(),
                 section: Some(h.section.clone()),
                 content: h.content.clone(),
                 content_preview: h.content_preview.clone(),
-            }
-        });
-        entry.rrf_score += delta;
+            },
+        );
     }
 
-    // Lane 3: S2 hits — source_type = "s2", source_id = paper_id.
-    for (i, h) in s2_hits.iter().enumerate() {
-        let key = ("s2".to_string(), h.paper_id.clone());
-        let delta = rrf_delta(rrf_k, i + 1);
-        let entry = rows.entry(key.clone()).or_insert_with(|| {
-            order.push(key.clone());
+    // Lane 3: S2 hits.
+    let mut seen = HashSet::new();
+    let papers = s2_hits.iter().filter(|h| seen.insert(h.paper_id.as_str()));
+    for (i, h) in papers.enumerate() {
+        vote(
+            &h.paper_id,
+            i + 1,
             AccRow {
                 rrf_score: 0.0,
+                source_type: "s2".to_string(),
                 title: h.title.clone(),
                 section: None,
                 content: h.content.clone(),
                 content_preview: h.content_preview.clone(),
-            }
-        });
-        entry.rrf_score += delta;
+            },
+        );
     }
 
     if rows.is_empty() {
@@ -191,7 +278,7 @@ pub fn fuse_rrf_three_lane(
     }
 
     // Build the scored list, preserving insertion order for stable tie-breaking.
-    let mut scored: Vec<(SourceKey, f32)> = order
+    let mut scored: Vec<(String, f32)> = order
         .iter()
         .map(|k| (k.clone(), rows[k].rrf_score))
         .collect();
@@ -213,11 +300,15 @@ pub fn fuse_rrf_three_lane(
                 0.0
             };
             FusedHit {
-                source_type: key.0,
-                source_id: key.1,
+                source_type: row.source_type,
+                source_id: key,
                 title: row.title,
                 section: row.section,
-                content: row.content,
+                content: if row.content.is_empty() {
+                    row.content_preview.clone()
+                } else {
+                    row.content
+                },
                 content_preview: row.content_preview,
                 relevance,
             }
@@ -225,99 +316,35 @@ pub fn fuse_rrf_three_lane(
         .collect()
 }
 
-/// Apply the quality gate to a fused hit list.
+/// Pass every fused hit on, with the reason any lane gave for a loss.
 ///
-/// Takes an optional `lane_degraded` reason string from upstream (e.g. an
-/// embedder failure on one of the lanes) and folds it with the gate's own
-/// reason via `"; "`.
+/// No hit is dropped here. A normalised RRF score is relative to the top
+/// paper's vote count, so a floor on it, or on its mean, measures how far the
+/// lanes agree and not whether a paper is on topic.
 ///
 /// ## Return
 ///
-/// `(hits, Option<String>)` — the hits are always returned (loud-degrade,
-/// never hard-fail). The `Option<String>` is `Some` when either a lane
-/// reported degradation or the quality gate tripped; `None` when all is well.
-///
-/// ## Intake floor
-///
-/// Uses `QualityThresholds::default()` — the 0.3 per-result floor is locked
-/// for the lit path. Do NOT construct custom thresholds.
+/// `(hits, Option<String>)`. The reason is `None` when no lane reported a loss.
+/// An empty list with no reported loss is an ordinary "no matches".
 pub fn gate_fused(
     fused: Vec<FusedHit>,
     lane_degraded: Option<String>,
 ) -> (Vec<FusedHit>, Option<String>) {
-    // ── F3: relevance floor — filter BEFORE quality assessment and panel ──────
-    //
-    // Normalised RRF scores (post fuse_rrf_three_lane): 0.3 floor is calibrated
-    // on the normalised scale. Use the single QualityThresholds::default() binding
-    // below — never construct a second ::default() call in this function.
-    //
-    // The healthy-no-match suppression (`original_len == 0 && lane_degraded.is_none()`)
-    // keys on PRE-filter emptiness: an input that was non-empty but got fully filtered
-    // is contamination blocked, not a healthy no-match.
-    let thresholds = QualityThresholds::default();
-    let original_len = fused.len();
-    let fused: Vec<FusedHit> = fused
-        .into_iter()
-        .filter(|h| h.relevance >= thresholds.min_per_result_relevance)
-        .collect();
-    let removed = original_len - fused.len();
-    if removed > 0 {
-        tracing::warn!(
-            target: "ttd_perf",
-            removed,
-            floor = thresholds.min_per_result_relevance,
-            "lit_fusion: {} hit(s) below relevance floor {:.2} removed — contamination blocked",
-            removed,
-            thresholds.min_per_result_relevance,
-        );
-    }
-
-    // Convert FusedHit → SearchResultHit for quality.rs (which takes &[SearchResultHit]).
-    let hits_for_gate: Vec<SearchResultHit> = fused
-        .iter()
-        .map(|h| SearchResultHit {
-            source_type: h.source_type.clone(),
-            source_id: h.source_id.clone(),
-            source_agent: None,
-            source_date: None,
-            domain: None,
-            content: h.content.clone(),
-            content_preview: h.content_preview.clone(),
-            relevance: h.relevance,
-        })
-        .collect();
-
-    // Quality gate — reuse the single thresholds binding (locked 0.3 floor). See 21-CONTEXT.md.
-    let quality = assess_quality(&hits_for_gate, &thresholds);
-
-    // Special case: empty results when no lane reported a problem AND the original
-    // input was empty are a healthy "no matches" — match hybrid.rs:634 semantics.
-    // A non-empty input that was fully filtered by the floor is contamination blocked,
-    // not a healthy no-match: quality_degradation_reason must run and produce a loud reason.
-    let quality_reason = if original_len == 0 && lane_degraded.is_none() {
-        None
-    } else {
-        quality_degradation_reason(&quality, &thresholds, fused.len())
-    };
-
-    // Fold lane-level degradation with the gate's reason (same `; ` separator
-    // as hybrid.rs:647-651).
-    let degradation_reason = match (lane_degraded, quality_reason) {
-        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-
-    (fused, degradation_reason)
+    let reason = lane_degraded.map(|reason| {
+        if fused.is_empty() {
+            format!("{reason}; no hits returned")
+        } else {
+            reason
+        }
+    });
+    (fused, reason)
 }
 
 // ── Cross-encoder rerank (Lever B) ──────────────────────────────────────────────
 
 /// Reorder fused hits by cross-encoder score and drop hits below `min_score`.
 ///
-/// The bi-encoder cosine floor in [`gate_fused`] cannot separate a query's
-/// methodological core from a topical false-friend (same surface vocabulary,
+/// Bi-encoder similarity cannot separate a query's methodological core from a topical false-friend (same surface vocabulary,
 /// genuinely cosine-near). A cross-encoder scores those false-friends low, so
 /// this stage:
 ///
@@ -331,9 +358,6 @@ pub fn gate_fused(
 /// original order) — never silently dropped, since absence means "no signal",
 /// not "off-topic". This keeps the stage loud-degrade: a partial rerank result
 /// cannot lose a source.
-///
-/// Runs **after** [`gate_fused`] so the locked 0.3 RRF floor is untouched — this
-/// is precision on the survivors, not a change to intake.
 ///
 /// ## Return
 ///
@@ -466,10 +490,8 @@ mod tests {
 
     // ── rrf_dedup ─────────────────────────────────────────────────────────
     //
-    // Three lanes with an overlapping id dedup by (source_type, source_id).
-    // arxiv ("arxiv", id) and s2 ("s2", id) and internal ("internal", id) never
-    // collide. The fused list must be sorted by RRF score descending and
-    // normalised top → 1.0.
+    // Three lanes dedup by canonical paper id. The fused list must be sorted by
+    // RRF score descending and normalised top → 1.0.
 
     #[test]
     fn rrf_dedup() {
@@ -514,184 +536,42 @@ mod tests {
             fused[0].relevance
         );
 
-        // Verify no source_type collision between arxiv and s2 even if ids match
-        let arxiv_hit = fuse_rrf_three_lane(
+        // A paper found by two lanes is one entry, whatever lane found it.
+        let both = fuse_rrf_three_lane(
             &[],
-            &[make_arxiv("same-id")],
-            &[S2Hit {
-                paper_id: "same-id".into(),
-                title: "S2 paper".into(),
-                content: "s2 content".into(),
-                content_preview: "s2 preview".into(),
-                relevance: 0.6,
-            }],
+            &[make_arxiv("arxiv:only-arxiv"), make_arxiv("arxiv:both")],
+            &[make_s2("arxiv:both")],
             60.0,
         );
-        // ("arxiv", "same-id") and ("s2", "same-id") are two distinct keys
-        assert_eq!(arxiv_hit.len(), 2, "arxiv and s2 same bare id must NOT dedup");
-        let types: Vec<&str> = arxiv_hit.iter().map(|h| h.source_type.as_str()).collect();
-        assert!(types.contains(&"arxiv"), "arxiv source_type must be present");
-        assert!(types.contains(&"s2"), "s2 source_type must be present");
+        let ids: Vec<&str> = both.iter().map(|h| h.source_id.as_str()).collect();
+        assert_eq!(ids, ["arxiv:both", "arxiv:only-arxiv"], "two votes beat one");
     }
 
-    // ── weak_retrieval_degrades ────────────────────────────────────────────
-    //
-    // A fused list that trips the gate (< 3 unique sources or mean < 0.48)
-    // returns the hits PLUS a populated degradation_reason (loud-degrade),
-    // not an empty result and not an error.
-
+    /// The passage that matched the query stands against a longer abstract. A
+    /// local hit with no stored passage gives way to the abstract, and keeps its
+    /// preview when there is none. The live title is kept each time.
     #[test]
-    fn weak_retrieval_degrades() {
-        // Build five hits all from the same source_id. After dedup there will
-        // be 5 distinct (source_type, source_id) keys because each has a
-        // different source_id — but all from the same source_type "arxiv".
-        // With 5 hits from 1 unique source_id ("same") the gate fires:
-        //   concentration = 5/5 = 1.0 > 0.6 → concentration gate trips.
-        //   unique_source_count = 1 < 3 → diversity gate trips.
-        //
-        // BUT: to get 5 hits with the SAME source_id that survive dedup,
-        // we need 5 distinct (source_type, source_id) keys. Since fuse_rrf
-        // dedups by (source_type, source_id), five arxiv hits with the same
-        // arxiv_id will collapse to one hit. We need to use different source_ids.
-        //
-        // Strategy: 5 arxiv hits with different ids, but pass them as S2 hits
-        // with the SAME paper_id — actually s2_id collisions dedup too.
-        //
-        // Simplest approach: use 5 distinct arxiv_ids all from one "arxiv" lane.
-        // After fusion: 5 unique (arxiv, id) pairs. quality.rs assess_quality
-        // groups by source_id (not source_type+source_id). So 5 distinct source_ids
-        // → concentration = 1/5 = 0.2 (passes). unique_source_count = 5 (passes).
-        //
-        // To trip the gate we need: either mean relevance < 0.48, or we provide
-        // 5 hits all from the SAME source_id (which requires same source_id
-        // for quality.rs's source_id-based concentration check).
-        //
-        // quality.rs assess_quality uses h.source_id (not the compound key) for
-        // concentration. So 5 FusedHit with source_id="same-paper" would give
-        // concentration=1.0 but that requires 5 distinct (source_type, source_id)
-        // — not possible with same source_type.
-        //
-        // Use a direct FusedHit list instead, bypassing fuse_rrf_three_lane, to
-        // test gate_fused in isolation. This matches the plan's TDD intent.
-        let fused_with_low_mean: Vec<FusedHit> = vec![
-            FusedHit {
-                source_type: "arxiv".into(),
-                source_id: "paper-a".into(),
-                title: "A".into(),
-                section: None,
-                content: "c".into(),
-                content_preview: "p".into(),
-                relevance: 0.31, // just above 0.3 floor
-            },
-            FusedHit {
-                source_type: "arxiv".into(),
-                source_id: "paper-b".into(),
-                title: "B".into(),
-                section: None,
-                content: "c".into(),
-                content_preview: "p".into(),
-                relevance: 0.31,
-            },
-            FusedHit {
-                source_type: "arxiv".into(),
-                source_id: "paper-c".into(),
-                title: "C".into(),
-                section: None,
-                content: "c".into(),
-                content_preview: "p".into(),
-                relevance: 0.31,
-            },
-            FusedHit {
-                source_type: "arxiv".into(),
-                source_id: "paper-d".into(),
-                title: "D".into(),
-                section: None,
-                content: "c".into(),
-                content_preview: "p".into(),
-                relevance: 0.31,
-            },
-            FusedHit {
-                source_type: "arxiv".into(),
-                source_id: "paper-e".into(),
-                title: "E".into(),
-                section: None,
-                content: "c".into(),
-                content_preview: "p".into(),
-                relevance: 0.31,
-            },
-        ];
-        // Mean relevance = 0.31 < 0.48 → mean gate trips.
-        let (returned_hits, reason) = gate_fused(fused_with_low_mean, None);
+    fn a_matched_passage_stands_and_a_preview_gives_way() {
+        let mut live = make_arxiv("arxiv:1");
+        live.content = "abstract ".repeat(50);
+        let passage = make_internal("arxiv", "arxiv:1");
+        let bare = SearchResultHit { content: String::new(), ..passage.clone() };
 
-        // Hits are returned — not empty (loud-degrade, not hard-fail)
-        assert!(
-            !returned_hits.is_empty(),
-            "weak retrieval must return hits, not empty (loud-degrade)"
-        );
-
-        // Degradation reason must be present
-        assert!(
-            reason.is_some(),
-            "weak retrieval must produce a degradation_reason; got None. \
-             Five hits with mean relevance 0.31 should trip the 0.48 mean gate."
-        );
-        let r = reason.unwrap();
-        assert!(
-            !r.is_empty(),
-            "degradation_reason must not be an empty string"
-        );
-        // Should mention mean relevance gate
-        assert!(
-            r.contains("mean relevance"),
-            "reason should mention mean relevance gate; got: {r}"
-        );
-    }
-
-    // ── intake_floor_is_default ───────────────────────────────────────────
-    //
-    // The gate uses QualityThresholds::default() (0.3 per-result floor).
-    // Assert the function does not construct a custom 0.57 threshold.
-
-    #[test]
-    fn intake_floor_is_default() {
-        // A single hit at exactly 0.3 relevance: passes the 0.3 per-result
-        // floor (inclusive >= per quality.rs fence-post tests). The mean gate
-        // (0.48) will trip for a single hit at 0.3, but the per-result floor
-        // itself must NOT trigger a per-result reason.
-        //
-        // We construct a FusedHit directly and call gate_fused to verify the
-        // gate runs with the default thresholds.
-        let hit = FusedHit {
-            source_type: "arxiv".into(),
-            source_id: "2105.0001".into(),
-            title: "Test paper".into(),
-            section: None,
-            content: "content".into(),
-            content_preview: "preview".into(),
-            relevance: 0.3,
-        };
-
-        let (_returned_hits, reason) = gate_fused(vec![hit], None);
-
-        // The quality gate ran — if it had constructed a custom 0.57 floor the
-        // 0.3 hit would have tripped the per-result gate and the reason would
-        // contain "min relevance". With the default 0.3 floor (inclusive), the
-        // per-result gate must NOT fire for this hit.
-        if let Some(r) = &reason {
-            assert!(
-                !r.contains("min relevance"),
-                "default 0.3 floor must not fire for relevance=0.3 hit; \
-                 got reason: {r} — possible custom threshold in use"
-            );
+        for (local, want) in [(&passage, &passage.content), (&bare, &live.content)] {
+            let local = std::slice::from_ref(local);
+            let fused = fuse_rrf_three_lane(local, std::slice::from_ref(&live), &[], 60.0);
+            assert_eq!(fused.len(), 1);
+            assert_eq!(fused[0].title, live.title);
+            assert_eq!(&fused[0].content, want);
         }
-        // The mean gate (0.48) WILL fire for a single hit at mean=0.3, which
-        // is expected — but this verifies the 0.3 floor is not raised to 0.57.
+        let alone = fuse_rrf_three_lane(std::slice::from_ref(&bare), &[], &[], 60.0);
+        assert_eq!(alone[0].content, bare.content_preview);
     }
 
     // ── empty_lanes_no_degradation ────────────────────────────────────────
     //
     // Empty results from all three lanes with no lane degradation should not
-    // fire the quality gate (matches hybrid.rs:634 semantics — "no matches"
+    // fire the gate (matches hybrid.rs:634 semantics — "no matches"
     // is not a degradation event).
 
     #[test]
@@ -705,74 +585,31 @@ mod tests {
         );
     }
 
-    // ── F3: relevance floor tests ─────────────────────────────────────────
-    //
-    // gate_fused must remove below-floor hits BEFORE quality assessment and
-    // before build_panel. The 0.3 floor comes from QualityThresholds::default().
+    // ── gate_fused ────────────────────────────────────────────────────────
 
+    /// The last paper of one lane survives a top paper that every lane found.
+    /// With 50 papers in a lane its score is 0.18 of the top one's.
     #[test]
-    fn gate_fused_removes_below_floor_hits() {
-        // One hit above the 0.3 floor (relevance 1.0), one below (relevance 0.1).
-        // After the filter only the above-floor hit must remain.
-        let above = FusedHit {
-            source_type: "arxiv".into(),
-            source_id: "good-paper".into(),
-            title: "Good".into(),
-            section: None,
-            content: "content".into(),
-            content_preview: "preview".into(),
-            relevance: 1.0,
-        };
-        let below = FusedHit {
-            source_type: "arxiv".into(),
-            source_id: "junk".into(),
-            title: "Junk".into(),
-            section: None,
-            content: "content".into(),
-            content_preview: "preview".into(),
-            relevance: 0.1,
-        };
-
-        let (hits, _reason) = gate_fused(vec![above, below], None);
-        assert_eq!(hits.len(), 1, "below-floor hit must be removed; got {} hits", hits.len());
-        assert_eq!(
-            hits[0].source_id, "good-paper",
-            "surviving hit must be the above-floor one"
+    fn a_paper_one_lane_ranked_last_survives() {
+        let mut internal: Vec<_> =
+            (0..50).map(|i| make_internal("arxiv", &format!("arxiv:{i}"))).collect();
+        internal[0] = make_internal("arxiv", "arxiv:top");
+        let fused = fuse_rrf_three_lane(
+            &internal,
+            &[make_arxiv("arxiv:top")],
+            &[make_s2("arxiv:top")],
+            60.0,
         );
+        assert!(fused[49].relevance < 0.3);
+        let (hits, reason) = gate_fused(fused, None);
+        assert_eq!(hits.len(), 50);
+        assert_eq!(reason, None, "low vote counts are not a fault");
     }
 
     #[test]
-    fn gate_fused_all_below_floor_yields_degradation_reason() {
-        // A non-empty input where ALL hits are below 0.3 floor must return
-        // an empty vec AND Some(degradation_reason) — the healthy-no-match
-        // suppression must NOT swallow a fully-filtered set.
-        let fused = vec![
-            FusedHit {
-                source_type: "s2".into(),
-                source_id: "bad-a".into(),
-                title: "Bad A".into(),
-                section: None,
-                content: "c".into(),
-                content_preview: "p".into(),
-                relevance: 0.1,
-            },
-            FusedHit {
-                source_type: "s2".into(),
-                source_id: "bad-b".into(),
-                title: "Bad B".into(),
-                section: None,
-                content: "c".into(),
-                content_preview: "p".into(),
-                relevance: 0.05,
-            },
-        ];
-
-        let (hits, reason) = gate_fused(fused, None);
-        assert!(hits.is_empty(), "all-below-floor input must yield empty hits");
-        assert!(
-            reason.is_some(),
-            "fully-filtered non-empty input must produce a degradation reason"
-        );
+    fn no_hits_after_a_lane_failed_says_both() {
+        let (_, reason) = gate_fused(vec![], Some("arXiv search failed: 429".into()));
+        assert_eq!(reason.unwrap(), "arXiv search failed: 429; no hits returned");
     }
 
     #[test]
@@ -790,7 +627,7 @@ mod tests {
     // ── lane_degraded_folded ──────────────────────────────────────────────
     //
     // When a lane_degraded reason is passed in, it is folded into the
-    // overall degradation_reason even when the quality gate passes.
+    // overall degradation_reason even when every hit is sound.
 
     // ── apply_rerank (Lever B) ────────────────────────────────────────────
 
@@ -851,11 +688,10 @@ mod tests {
 
     #[test]
     fn lane_degraded_folded() {
-        // Five high-quality hits from 5 distinct sources — quality gate passes.
+        // Five high-quality hits from 5 distinct sources.
         let internal: Vec<SearchResultHit> = (0..5)
             .map(|i| make_internal("daily", &format!("id-{i}")))
             .collect();
-        // Use high relevance so quality gate passes
         let hits_with_relevance: Vec<SearchResultHit> = internal
             .into_iter()
             .map(|mut h| {
@@ -869,12 +705,36 @@ mod tests {
 
         assert!(
             reason.is_some(),
-            "lane degradation reason must propagate even when quality gate passes"
+            "lane degradation reason must propagate alongside good hits"
         );
         let r = reason.unwrap();
         assert!(
             r.contains("arxiv fetch failed"),
             "lane reason must appear in folded reason: {r}"
         );
+    }
+
+    #[test]
+    fn merge_ranked_interleaves_queries_and_prefers_agreement() {
+        let answers = vec![vec!["a", "b", "c"], vec!["d", "c"], vec!["e", "b", "d"]];
+        // d is first for one query and also found by another, so it leads.
+        assert_eq!(merge_ranked(answers, |p| p.to_string()), ["d", "a", "e", "b", "c"]);
+    }
+
+    /// Splitting a paper's text into more chunks does not raise its score, and
+    /// does not push the papers after it down the ranks.
+    #[test]
+    fn a_lane_gives_each_paper_one_vote() {
+        let whole = [make_internal("arxiv", "arxiv:1"), make_internal("arxiv", "arxiv:2")];
+        let mut split = vec![make_internal("arxiv", "arxiv:1"); 5];
+        split.push(make_internal("arxiv", "arxiv:2"));
+
+        let score = |hits: &[SearchResultHit]| -> Vec<(String, f32)> {
+            fuse_rrf_three_lane(hits, &[], &[], 60.0)
+                .into_iter()
+                .map(|h| (h.source_id, h.relevance))
+                .collect()
+        };
+        assert_eq!(score(&split), score(&whole));
     }
 }

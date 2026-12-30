@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! export OPENROUTER_API_KEY=sk-or-...
-//! espigue "test-time compute scaling"        # → synthesis.yaml + graph.md
+//! espigue "test-time compute scaling"        # → review.md + synthesis.yaml + graph.md
 //! espigue ingest ./papers/                    # index local docs
 //! espigue --scope corpus-only "my question"   # cite only local docs
 //! ```
@@ -103,7 +103,7 @@ struct Cli {
     #[arg(long, value_delimiter = ',')]
     seed_papers: Vec<String>,
 
-    /// Output directory for synthesis.yaml + graph.md.
+    /// Output directory for review.md, synthesis.yaml and graph.md.
     #[arg(long, default_value = ".", global = true)]
     out: PathBuf,
 }
@@ -493,7 +493,9 @@ async fn run_resume_cmd(run_id: &str, cli: &Cli, ctx: &LitContext) -> anyhow::Re
 /// then finalise the run only once the files are safely on disk.
 async fn finish_review(cli: &Cli, ctx: &LitContext, result: &ReviewResult) -> anyhow::Result<u8> {
     println!("run_id:       {}", result.run_id);
-    println!("bibliography: {} sources", result.bib_count);
+    if let Some(n) = result.papers_collected {
+        println!("papers:       {n} collected");
+    }
 
     if result.synthesis_yaml.is_empty() {
         // Degraded to the point of no output: do NOT clobber a previous good
@@ -510,18 +512,20 @@ async fn finish_review(cli: &Cli, ctx: &LitContext, result: &ReviewResult) -> an
         anyhow::bail!("review produced no synthesis — no output files written ({reason})");
     }
 
-    let (yaml_path, graph_path) = write_outputs(&cli.out, result)?;
+    if let Some(line) = quoted_line(result) {
+        println!("{line}");
+    }
 
-    println!("synthesis:    {}", yaml_path.display());
-    println!("graph:        {}", graph_path.display());
+    let paths = write_outputs(&cli.out, result)?;
+
+    println!("review:       {}", paths.review.display());
+    println!("synthesis:    {}", paths.synthesis.display());
+    println!("graph:        {}", paths.graph.display());
     // Notices are self-prefixed by the pipeline ("⚠ Synthesis degraded: ..."
     // or "⚠ Synthesis note: ..."), so print them verbatim. A note-only run
     // (degraded == false, non-empty notice) is still clean — exit 0.
     if !result.notice.is_empty() {
         println!("\n{}", result.notice);
-    }
-    if !result.narrative.is_empty() {
-        println!("\n=== NARRATIVE ===\n{}", result.narrative);
     }
 
     // Outputs are safely on disk: mark the run complete and delete its
@@ -542,21 +546,39 @@ async fn finish_review(cli: &Cli, ctx: &LitContext, result: &ReviewResult) -> an
     Ok(exit_for(result))
 }
 
-/// Write `synthesis.yaml` + `graph.md` into `out`, returning their paths.
+/// How much of the review rests on checked quotes, for the run summary.
+fn quoted_line(result: &ReviewResult) -> Option<String> {
+    let (quoted, total) = result.quoted_citations;
+    (total > 0).then(|| format!("citations:    {quoted} of {total} have a checked quote"))
+}
+
+/// Where one review was written.
+struct Outputs {
+    review: PathBuf,
+    synthesis: PathBuf,
+    graph: PathBuf,
+}
+
+/// Write `synthesis.yaml`, `review.md` and `graph.md` into `out`, returning
+/// their paths.
 ///
 /// Refuses to write anything when `synthesis_yaml` is empty so a degraded run
-/// never overwrites a previous good pair.
-fn write_outputs(out: &Path, result: &ReviewResult) -> anyhow::Result<(PathBuf, PathBuf)> {
+/// never overwrites a previous good set.
+fn write_outputs(out: &Path, result: &ReviewResult) -> anyhow::Result<Outputs> {
     if result.synthesis_yaml.is_empty() {
         anyhow::bail!("refusing to write empty synthesis output to {}", out.display());
     }
     std::fs::create_dir_all(out)?;
-    let yaml_path = out.join("synthesis.yaml");
-    let graph_path = out.join("graph.md");
-    // yaml first: a crash between the two leaves the more valuable artifact in place.
-    write_atomic(&yaml_path, result.synthesis_yaml.as_bytes())?;
-    write_atomic(&graph_path, result.graph_markdown.as_bytes())?;
-    Ok((yaml_path, graph_path))
+    let paths = Outputs {
+        review: out.join("review.md"),
+        synthesis: out.join("synthesis.yaml"),
+        graph: out.join("graph.md"),
+    };
+    // yaml first: a crash part way leaves the most valuable artifact in place.
+    write_atomic(&paths.synthesis, result.synthesis_yaml.as_bytes())?;
+    write_atomic(&paths.review, result.review_markdown.as_bytes())?;
+    write_atomic(&paths.graph, result.graph_markdown.as_bytes())?;
+    Ok(paths)
 }
 
 /// Write `contents` to `path` via a `.tmp` file in the same directory plus
@@ -657,9 +679,11 @@ mod tests {
     fn result(synthesis_yaml: &str, degraded: bool) -> ReviewResult {
         ReviewResult {
             synthesis_yaml: synthesis_yaml.to_string(),
+            review_markdown: "# question".to_string(),
             graph_markdown: "# graph".to_string(),
             run_id: "test-run".to_string(),
-            bib_count: 0,
+            papers_collected: Some(0),
+            quoted_citations: (0, 0),
             narrative: String::new(),
             degraded,
             notice: if degraded {
@@ -699,6 +723,17 @@ mod tests {
     }
 
     #[test]
+    fn summary_counts_quoted_citations() {
+        let mut r = result("claims: []", false);
+        assert_eq!(quoted_line(&r), None);
+        r.quoted_citations = (74, 157);
+        assert_eq!(
+            quoted_line(&r).as_deref(),
+            Some("citations:    74 of 157 have a checked quote")
+        );
+    }
+
+    #[test]
     fn write_outputs_refuses_empty_and_preserves_previous_files() {
         let dir = tempfile::tempdir().unwrap();
         let yaml_path = dir.path().join("synthesis.yaml");
@@ -721,15 +756,14 @@ mod tests {
     }
 
     #[test]
-    fn write_outputs_writes_pair_on_nonempty() {
+    fn write_outputs_writes_all_three_on_nonempty() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("nested"); // also covers create_dir_all
-        let (yaml_path, graph_path) = write_outputs(&out, &result("claims: []", false)).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&yaml_path).unwrap(),
-            "claims: []"
-        );
-        assert_eq!(std::fs::read_to_string(&graph_path).unwrap(), "# graph");
+        let paths = write_outputs(&out, &result("claims: []", false)).unwrap();
+        assert_eq!(paths.review, out.join("review.md"));
+        assert_eq!(std::fs::read_to_string(&paths.review).unwrap(), "# question");
+        assert_eq!(std::fs::read_to_string(&paths.synthesis).unwrap(), "claims: []");
+        assert_eq!(std::fs::read_to_string(&paths.graph).unwrap(), "# graph");
     }
 
     fn run_record(run_id: &str, status: &str, updated_at: &str) -> RunRecord {

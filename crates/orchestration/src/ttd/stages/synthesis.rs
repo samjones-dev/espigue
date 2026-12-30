@@ -215,7 +215,7 @@ impl DraftGen<SynthesisArtifact> for SynthesisDraftGen {
         let output = executor
             .execute_with_sampling(&agent_id, &effective_prompt, &self.model, "synthesis_draft", sampling)
             .await
-            .map_err(|e| TtdError::SpawnFailed(e.to_string()))?;
+            .map_err(TtdError::Executor)?;
 
         // Parse the XML output into a SynthesisArtifact.
         parse_synthesis_reply(&output, &self.model, &self.prompt_version, self.profile)
@@ -1031,7 +1031,7 @@ impl Merger<SynthesisArtifact> for SynthesisMerger {
             }
             None => executor.execute(&agent_id, &prompt, &self.model, "synthesis_merger").await,
         }
-        .map_err(|e| TtdError::SpawnFailed(e.to_string()))?;
+        .map_err(TtdError::Executor)?;
 
         parse_synthesis_reply(&output, &self.model, &self.prompt_version, self.profile)
             .map(|reply| keep_and_report(reply, "merge", config))
@@ -1116,6 +1116,7 @@ impl EvalFitness<SynthesisArtifact> for SynthesisEvalFitness {
                             }
                             parsed.score
                         }
+                        Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                         Err(e) => {
                             tracing::debug!(
                                 dimension = dim.name,
@@ -1173,6 +1174,7 @@ impl EvalFitness<SynthesisArtifact> for SynthesisEvalFitness {
 
                     let score = match result {
                         Ok(output) => parse_fitness_score(&output),
+                        Err(e @ base::error::AlzinaError::AccountRejected(_)) => return Err(TtdError::Executor(e)),
                         Err(e) => {
                             tracing::debug!(
                                 dimension = *dim_name,
@@ -1274,7 +1276,7 @@ fn keep_and_report(
     config: &TtdConfig,
 ) -> SynthesisArtifact {
     if let Some(loss) = loss {
-        config.degradation_sink.push(format!("stage synthesis {what}: {loss}"));
+        config.degradation_sink.push(format!("stage synthesis {what}: {loss}"), "");
     }
     artifact
 }

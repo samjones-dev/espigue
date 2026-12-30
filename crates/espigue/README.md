@@ -58,6 +58,7 @@ export OPENROUTER_API_KEY=sk-or-...          # required
 export S2_API_KEY=...                        # optional — adds the Semantic Scholar lane
 
 espigue "test-time compute scaling for language models"
+#   → review.md        (the review, to read)
 #   → synthesis.yaml   (the structured review + bibliography)
 #   → graph.md         (the claim/argument graph)
 ```
@@ -89,11 +90,11 @@ review = yaml.safe_load(open("synthesis.yaml"))
 
 for claim in review["claims"]:
     print(claim["support_level"], claim["evidence_grade"], "—", claim["text"])
-    for q in claim["quotes"]:
+    for q in claim.get("quotes", []):            # a claim can have none
         if q["status"] == "verified":            # mechanically verified quote
             print("   ✓", q["source"], "—", q["text"][:80])
 
-print("open gaps:", [g["gap_type"] for g in review["gaps"]])
+print("open gaps:", [g.get("gap_type") for g in review.get("gaps", [])])
 ```
 
 Every field — claims, verified quotes, agreements/disagreements, gaps — is in that
@@ -176,20 +177,19 @@ not by sounding confident.)
 
 ## Why the output is trustworthy
 
-**Citations and quotes are mechanically verified — the guarantee does not depend
-on the model's honesty.** Every citation resolves to a real source the tool
-retrieved and read, and a deterministic conservation check ensures no source is
-fabricated, dropped, or duplicated between the grounded panel and the final
-review. Every quote is then checked by exact substring match against the cited
+**Quotes are mechanically verified — the check does not depend on the model's
+honesty.** It covers quotes, not citations: a claim can cite a paper and quote
+nothing from it, and the review marks each such paper. A cited id that matches no
+stored paper is reported in the run notice. Every quote is checked by exact substring match against the cited
 source's stored text: a quote that matches is marked `verified`; a near-miss is
 snapped to the actual sentence in the source; anything that cannot be grounded is
 flagged (`paraphrased` / `absent`) rather than passed off as real.
 
 This catches a failure mode we hit directly in evaluation: a small model writes a
 fluent sentence, labels it a quote, and attaches a real paper — but the words are
-simply not in the source. The verifier rejects those. The effect is a hard floor
-on citation-and-quote hallucination that holds regardless of how confident the
-generator sounds. (Quote verification runs in the `v2` / `v3` lit-review profiles,
+simply not in the source. The verifier rejects those. The effect is that no
+invented quote is passed off as real, however confident the generator sounds. It
+does not show that a quote supports its claim. (Quote verification runs in the `v2` / `v3` lit-review profiles,
 which are the defaults.)
 
 On top of that floor sits quality tuning. Reviews are scored by an LLM judge
@@ -201,26 +201,49 @@ is tuned against measurable quality, not just a prompt that sounds confident.
 
 ## The structured output
 
-`synthesis.yaml` is not just the review as text — it is the review as data. The
-prose (`graph.md`) is one rendering of it; everything behind that prose is present
-in machine-readable form:
+`synthesis.yaml` is not just the review as text — it is the review as data. `review.md`
+is the same review laid out to read. It opens with how far to trust it and a table
+of findings, and it prints every checked quote. `graph.md` is the argument graph
+the review grew from. The YAML holds everything behind the prose in machine-readable form:
 
-- **Claims**, each a structured record: the claim and its author-year citation,
+- **`question`**, exactly as you asked it.
+- **`run`** — the run `id`, whether it was `degraded`, the `losses` and
+  `notes` one by one, the `notice` that sums them up, the `espigue_version`, how many papers were
+  collected, and the `settings`.
+- **`models`** — `draft` writes the candidates and `merge` writes the final text.
+- **Claims**, each a structured record: an `id` (`C1`, `C2`), the claim and its author-year citation,
   the sources behind it, a `support_level` (converging / established / contested),
   an `evidence_grade`, the `method` the evidence came from, the `year`, and a
   `lineage` line tracing who first showed it and who corroborated.
 - **Verified quotes** per claim — the verbatim sentence, its source, the source
-  node it resolves to, and a `status` (`verified` / `snapped` / `paraphrased` /
-  `absent`) from the mechanical check above.
+  node it resolves to, and a `status` from the mechanical check above. `snapped:
+  true` means the tool swapped the model's wording for the closest real sentence.
+- **`citations`** per claim — one entry per cited paper, with the `status` `quoted`
+  (a checked quote of 10 words or more), `short-quote` or `cited-only`. The prose
+  marks a paper that is not `quoted` with †. It marks a sentence with ‡ when a
+  figure in it is in none of the checked quotes of its claims. A checked quote shows
+  that the passage exists. It does not show that the claim reads it well.
 - **The shape of the field** as first-class lists: `areas_of_agreement`,
   `areas_of_disagreement`, `uncertainties`, and `minority_reports` — not buried in
   prose.
 - **`narrative_statements`**, mapping each sentence of the review back to the
   claims it rests on — sentence-level traceability from prose to evidence.
+- **`references`** — one entry per cited paper: `id` (as used in a claim's
+  `sources`), the `label` used in the prose, `title`, `authors`, `year`, `url`, and
+  `full_text`, which is false when the run had only the abstract, and `quoted`.
 - **`gaps`** — the open research questions the synthesis surfaced, each typed
   `empirical` / `methodological` / `theoretical`.
 - A provenance header (`model`, `prompt_version`, `code_version`, `generated_at`)
-  so any review reproduces.
+  that records how the file was made. Models vary between calls, so a second run
+  gives a different review. `code_version` is the git commit of the folder you ran
+  in; use `run.espigue_version` to name the tool.
+
+`schema_version` is `2.1`. It adds `question`, `run`, `models`, `references` and
+claim ids to `2.0`. Every `2.0` field is still in its place with its type, but some
+text inside differs: `narrative` and `citation` now hold the marks † and ‡, letters
+such as "2026a", and a reference list in two parts. Change any code that parses
+those strings. A paper you ingested from a subfolder goes by its file name, so its
+id differs from the one in your store.
 
 Each review is therefore a small, queryable knowledge graph of a field: you can
 sort claims by evidence grade, pull only the contested ones, or follow any quote
@@ -264,7 +287,7 @@ converge on a verified synthesis rather than a single confident summary.
 | `--merger-model` | `anthropic/claude-opus-4.8` | Stage-2 merge model |
 | `--no-rerank` | off | Keep pure RRF order (skip the cross-encoder) |
 | `--top-k` | engine default | Sources retrieved per lane |
-| `--out` | `.` | Output directory for `synthesis.yaml` + `graph.md` |
+| `--out` | `.` | Output directory for `review.md`, `synthesis.yaml` and `graph.md` |
 | `--db` | `espigue.db` | Corpus database path |
 
 All models are OpenRouter slugs. Embeddings default to
