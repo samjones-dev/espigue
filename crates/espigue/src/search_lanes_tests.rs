@@ -228,3 +228,36 @@ async fn paper_found_by_every_lane_appears_once_and_first() {
 
     assert_eq!(ids(&hits), ["arxiv:2401.00001", "arxiv:2401.00009", "arxiv:1001.00001"]);
 }
+
+// ── #42 (part): repeat searches share one outside call ─────────────────────
+
+/// Stage 0 has already asked Semantic Scholar these questions. The fusion lane
+/// reuses the answers, and so does a second gap with the same query.
+#[tokio::test]
+async fn repeat_searches_cost_one_outside_call() {
+    let r = rig(20).await;
+    let papers: Vec<String> = (0..5).map(|i| format!("2401.0000{i}")).collect();
+    let papers: Vec<(&str, &str)> = papers.iter().map(|id| (id.as_str(), "bee dance")).collect();
+    mount_arxiv(&r.arxiv, feed(&papers)).await;
+    mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
+
+    search::explore_from_queries(
+        "how do bees dance",
+        &["bee dance".to_string()],
+        &search::ExploreConfig { max_depth: 0, ..Default::default() },
+        &r.ctx.s2_client,
+        &r.ctx.gateway,
+        &r.ctx.lit_pool,
+        &r.ctx.lit_store,
+        r.ctx.embedder.as_ref(),
+    )
+    .await;
+    for query in ["bee dance", "Bee dance"] {
+        let (hits, _, _) =
+            run_three_lane_fusion(&r.ctx, query, 10, RetrievalPolicy::Live).await;
+        assert!(ids(&hits).contains(&"s2:abc"));
+    }
+
+    assert_eq!(r.s2.received_requests().await.unwrap().len(), 1);
+    assert_eq!(r.arxiv.received_requests().await.unwrap().len(), 1);
+}

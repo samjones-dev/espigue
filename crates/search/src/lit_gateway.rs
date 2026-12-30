@@ -30,11 +30,11 @@
 //! the smart_explore port where batch ID lookups make it pay. This module is
 //! pacing + budgets + backoff + single-flight only.
 
-use std::collections::HashSet;
-use std::sync::Mutex as StdMutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use tokio::time::Instant;
 
 // ── clawd-parity constants ────────────────────────────────────────────────────
@@ -194,6 +194,36 @@ pub struct GatewaySnapshot {
     pub backoffs: usize,
 }
 
+// ── Search memo ──────────────────────────────────────────────────────────────
+
+/// Search answers already fetched this run, by normalised query.
+///
+/// Callers that ask the same thing share one outside call, even when they ask
+/// at the same moment. A failed search is not kept, so the next caller tries
+/// again.
+pub struct SearchMemo<T> {
+    cells: StdMutex<HashMap<String, Arc<OnceCell<Vec<T>>>>>,
+}
+
+impl<T> Default for SearchMemo<T> {
+    fn default() -> Self {
+        Self { cells: StdMutex::new(HashMap::new()) }
+    }
+}
+
+impl<T: Clone> SearchMemo<T> {
+    /// The stored answer for `query`, or the one `fetch` returns.
+    pub async fn get_or_fetch<E, F, Fut>(&self, query: &str, fetch: F) -> Result<Vec<T>, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<T>, E>>,
+    {
+        let key = query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let cell = Arc::clone(self.cells.lock().unwrap().entry(key).or_default());
+        cell.get_or_try_init(fetch).await.cloned()
+    }
+}
+
 // ── LitGateway ────────────────────────────────────────────────────────────────
 
 /// One instance per run, `Arc`-shared by every caller that touches an
@@ -208,6 +238,11 @@ pub struct LitGateway {
     /// Single-flight: keys currently being fetched. A second caller asking
     /// for the same key gets `false` from `begin_flight` and should skip.
     in_flight: StdMutex<HashSet<String>>,
+    /// arXiv searches answered this run.
+    pub arxiv_searches: SearchMemo<crate::arxiv::ArxivResult>,
+    /// Semantic Scholar searches answered this run, shared by Stage 0 and the
+    /// fusion lane.
+    pub s2_searches: SearchMemo<crate::s2_enrichment::S2PaperFull>,
 }
 
 impl LitGateway {
@@ -238,6 +273,8 @@ impl LitGateway {
             pdf: Lane::new(PDF_DELAY, pdf_budget),
             backoffs: StdMutex::new(0),
             in_flight: StdMutex::new(HashSet::new()),
+            arxiv_searches: SearchMemo::default(),
+            s2_searches: SearchMemo::default(),
         }
     }
 
@@ -575,5 +612,28 @@ mod tests {
             DEFAULT_PDF_BUDGET, 30,
             "pdf default matches ar5iv sizing — fetches fire only on promotion hits"
         );
+    }
+
+    /// Two callers with the same query, at once and later, cause one fetch. A
+    /// failure is not kept.
+    #[tokio::test]
+    async fn search_memo_shares_repeats_but_not_failures() {
+        let memo: SearchMemo<u32> = SearchMemo::default();
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+        let fetch = |reply: Result<Vec<u32>, String>| {
+            fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                tokio::task::yield_now().await;
+                reply
+            }
+        };
+
+        assert!(memo.get_or_fetch("bee dance", || fetch(Err("429".into()))).await.is_err());
+        let (a, b) = tokio::join!(
+            memo.get_or_fetch("bee dance", || fetch(Ok(vec![1]))),
+            memo.get_or_fetch(" Bee  Dance", || fetch(Ok(vec![2]))),
+        );
+        assert_eq!((a.unwrap(), b.unwrap()), (vec![1], vec![1]));
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

@@ -669,6 +669,7 @@ async fn run_three_lane_fusion(
                 // token per attempt (budget exhaustion degrades in-lane).
                 run_s2_lane_for_synthesize(
                     query,
+                    top_k,
                     s2_client,
                     Some(ctx.lit_pool.as_ref()),
                     Some(lit_store.as_ref()),
@@ -1110,7 +1111,8 @@ async fn run_arxiv_lane_for_synthesize(
     // on tail reliability.
     let search_start = std::time::Instant::now();
     let search_result = gateway
-        .with_backoff(Endpoint::ArxivSearch, || async {
+        .arxiv_searches
+        .get_or_fetch(query, || gateway.with_backoff(Endpoint::ArxivSearch, || async {
             match gateway.acquire(Endpoint::ArxivSearch).await {
                 Acquire::BudgetExhausted => Err(search::RetryAdvice::Fatal(
                     "arxiv per-run call budget exhausted — lane degraded to local".into(),
@@ -1124,7 +1126,7 @@ async fn run_arxiv_lane_for_synthesize(
                     }
                 }),
             }
-        })
+        }))
         .await;
     let arxiv_results = match search_result {
         Ok(r) => r,
@@ -1221,54 +1223,57 @@ fn live_lane_error_is_transient(msg: &str) -> bool {
 
 async fn run_s2_lane_for_synthesize(
     query: &str,
+    top_k: usize,
     s2_client: &search::S2Client,
     lit_pool: Option<&sqlx::SqlitePool>,
     lit_store: Option<&search::SqliteVecStore>,
     embedder: Option<&dyn base::EmbeddingService>,
     gateway: &Arc<search::LitGateway>,
 ) -> (Vec<search::S2Hit>, Option<String>) {
-    // Same single-shot fix as the arXiv lane (run 1 died here on an S2 429
-    // that was never retried): backoff through the gateway, one paced token
-    // + budget slot per attempt — retries stay under the 1 req/s line.
-    let enrich_result = gateway
-        .with_backoff(search::Endpoint::S2, || async {
-            match gateway.acquire(search::Endpoint::S2).await {
-                search::Acquire::BudgetExhausted => Err(search::RetryAdvice::Fatal(
-                    "S2 per-run call budget exhausted — lane degraded to local".into(),
-                )),
-                search::Acquire::Proceed => s2_client.enrich(query).await.map_err(|e| {
-                    let msg = e.to_string();
-                    if live_lane_error_is_transient(&msg) {
-                        search::RetryAdvice::Retry { error: msg, retry_after: None }
-                    } else {
-                        search::RetryAdvice::Fatal(msg)
-                    }
-                }),
-            }
-        })
-        .await;
-    let s2_results = match enrich_result {
-        Ok(r) => r,
-        Err(e) => {
-            let r = format!("S2 search failed: {e}");
-            tracing::warn!(error = %e, "synthesize: S2 enrich failed");
-            return (vec![], Some(r));
-        }
-    };
-
-    if s2_results.is_empty() {
+    // No key means no live traffic. Do not spend paced slots to learn that.
+    if !s2_client.is_enabled() {
         return (vec![], None);
     }
 
-    let canonical_id = |r: &search::S2Result| -> String {
-        match &r.arxiv_id {
+    // Backoff through the gateway, one paced token + budget slot per attempt.
+    // One call may return up to 100 papers for the same price, so ask for as
+    // many as Stage 0 does: the two share answers.
+    let limit = top_k.max(search::ExploreConfig::default().seed_search_limit);
+    let search_result = gateway
+        .s2_searches
+        .get_or_fetch(query, || {
+            gateway.with_backoff(search::Endpoint::S2, || async {
+                match gateway.acquire(search::Endpoint::S2).await {
+                    search::Acquire::BudgetExhausted => Err(search::RetryAdvice::Fatal(
+                        "S2 per-run call budget exhausted — lane degraded to local".into(),
+                    )),
+                    search::Acquire::Proceed => s2_client
+                        .search_papers(query, limit)
+                        .await
+                        .map_err(|e| e.into_retry_advice()),
+                }
+            })
+        })
+        .await;
+    let mut papers = match search_result {
+        Ok(r) => r,
+        Err(e) => {
+            let r = format!("S2 search failed: {e}");
+            tracing::warn!(error = %e, "synthesize: S2 search failed");
+            return (vec![], Some(r));
+        }
+    };
+    papers.truncate(top_k);
+
+    let canonical_id = |p: &search::S2PaperFull| -> String {
+        match &p.arxiv_id {
             Some(aid) => format!("arxiv:{aid}"),
-            None => format!("s2:{}", r.paper_id),
+            None => format!("s2:{}", p.s2_id),
         }
     };
     if let (Some(pool), Some(store), Some(embed)) = (lit_pool, lit_store, embedder) {
-        for r in &s2_results {
-            let paper_id = canonical_id(r);
+        for p in &papers {
+            let paper_id = canonical_id(p);
             let already = match search::paper_is_ingested(pool, &paper_id).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -1283,34 +1288,20 @@ async fn run_s2_lane_for_synthesize(
             if already {
                 continue;
             }
-            let persisted = if let Some(aid) = &r.arxiv_id {
+            let persisted = if let Some(aid) = &p.arxiv_id {
                 let meta = search::ArxivResult {
                     arxiv_id: aid.clone(),
-                    title: r.title.clone(),
-                    abstract_text: r.abstract_text.clone().unwrap_or_default(),
-                    authors: r.authors.clone(),
-                    published: r
+                    title: p.title.clone(),
+                    abstract_text: p.abstract_text.clone().unwrap_or_default(),
+                    authors: p.authors.clone(),
+                    published: p
                         .year
                         .map(|y| format!("{y}-01-01T00:00:00Z"))
                         .unwrap_or_default(),
                 };
                 search::persist_arxiv_abstract(pool, store, embed, &meta).await
             } else {
-                let full = search::S2PaperFull {
-                    s2_id: r.paper_id.clone(),
-                    arxiv_id: None,
-                    title: r.title.clone(),
-                    abstract_text: r.abstract_text.clone(),
-                    year: r.year,
-                    citation_count: r.citation_count.unwrap_or(0),
-                    influential_citation_count: 0,
-                    reference_count: 0,
-                    authors: r.authors.clone(),
-                    venue: None,
-                    doi: None,
-                    open_access_pdf_url: r.open_access_pdf_url.clone(),
-                };
-                search::persist_s2_abstract(pool, store, embed, &full).await
+                search::persist_s2_abstract(pool, store, embed, p).await
             };
             if let Err(e) = persisted {
                 tracing::warn!(
@@ -1322,28 +1313,17 @@ async fn run_s2_lane_for_synthesize(
         }
     }
 
-    let max_citations = s2_results
+    let hits = papers
         .iter()
-        .filter_map(|r| r.citation_count)
-        .max()
-        .unwrap_or(1)
-        .max(1);
-
-    let hits = s2_results
-        .iter()
-        .map(|r| {
-            let body = r.abstract_text.clone().unwrap_or_default();
-            let preview = base::truncate_for_preview(&body);
-            let relevance = r
-                .citation_count
-                .map(|c| (c as f32 / max_citations as f32).clamp(0.0, 1.0))
-                .unwrap_or(0.3);
+        .enumerate()
+        .map(|(i, p)| {
+            let body = p.abstract_text.clone().unwrap_or_default();
             search::S2Hit {
-                paper_id: canonical_id(r),
-                title: r.title.clone(),
+                paper_id: canonical_id(p),
+                title: p.title.clone(),
+                content_preview: base::truncate_for_preview(&body),
                 content: body,
-                content_preview: preview,
-                relevance,
+                relevance: 1.0 / (i + 1) as f32,
             }
         })
         .collect();

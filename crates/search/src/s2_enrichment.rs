@@ -373,7 +373,7 @@ struct WireS2FullPaper {
     authors: Vec<WireS2Author>,
     venue: Option<String>,
     #[serde(rename = "externalIds", default)]
-    external_ids: std::collections::HashMap<String, serde_json::Value>,
+    external_ids: Option<std::collections::HashMap<String, serde_json::Value>>,
     /// S2's `openAccessPdf` object — may be JSON null or absent.
     #[serde(rename = "openAccessPdf", default)]
     open_access_pdf: Option<WireS2OpenAccessPdf>,
@@ -382,11 +382,12 @@ struct WireS2FullPaper {
 impl WireS2FullPaper {
     fn into_full(self) -> Option<S2PaperFull> {
         let s2_id = self.paper_id?;
+        let external_ids = self.external_ids.unwrap_or_default();
 
         // Normalise arxiv version suffix: "2105.14103v2" → "2105.14103".
         // Only strip when the suffix after 'v' is purely numeric (avoids
         // mangling old-style ids that contain 'v' for other reasons).
-        let arxiv_id = self.external_ids.get("ArXiv").and_then(|v| v.as_str()).map(|raw| {
+        let arxiv_id = external_ids.get("ArXiv").and_then(|v| v.as_str()).map(|raw| {
             if let Some(pos) = raw.rfind('v') {
                 let suffix = &raw[pos + 1..];
                 if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
@@ -396,7 +397,7 @@ impl WireS2FullPaper {
             raw.to_string()
         });
 
-        let doi = self.external_ids.get("DOI").and_then(|v| v.as_str()).map(String::from);
+        let doi = external_ids.get("DOI").and_then(|v| v.as_str()).map(String::from);
         let authors: Vec<String> = self.authors.into_iter().filter_map(|a| a.name).collect();
 
         let open_access_pdf_url = self.open_access_pdf
@@ -1527,13 +1528,14 @@ mod tests {
         assert!(client.enrich("q").await.unwrap().is_empty());
     }
 
-    /// One paper with `"authors": null` must not lose the whole list.
+    /// One paper with `"authors"` or `"externalIds"` null must not lose the
+    /// whole list.
     #[tokio::test]
     async fn null_authors_do_not_lose_the_list() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "data": [{"citedPaper": {"paperId": "a", "title": "A", "authors": null}}]
+                "data": [{"citedPaper": {"paperId": "a", "title": "A", "authors": null, "externalIds": null}}]
             })))
             .mount(&server)
             .await;

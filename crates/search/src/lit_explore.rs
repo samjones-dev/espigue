@@ -181,21 +181,27 @@ async fn cached_search_papers(
     lit_pool: &SqlitePool,
     stats: &mut ExploreStats,
 ) -> Vec<S2PaperFull> {
-    // No per-query search cache (different from paper-level cache).
-    match gateway.acquire(Endpoint::S2).await {
-        Acquire::BudgetExhausted => {
-            stats.budget_exhausted = true;
-            stats.notes.push("S2 budget exhausted during seed search".to_string());
-            return vec![];
-        }
-        Acquire::Proceed => {
-            stats.s2_calls += 1;
-        }
-    }
-
+    // Kept for the run, so the fusion lane can reuse these answers for free.
+    let st = &mut *stats;
     let result = gateway
-        .with_backoff(Endpoint::S2, || async {
-            s2.search_papers(query, limit).await.map_err(|e: S2CallError| e.into_retry_advice())
+        .s2_searches
+        .get_or_fetch(query, || async move {
+            match gateway.acquire(Endpoint::S2).await {
+                Acquire::BudgetExhausted => {
+                    st.budget_exhausted = true;
+                    return Err("S2 budget exhausted".to_string());
+                }
+                Acquire::Proceed => {
+                    st.s2_calls += 1;
+                }
+            }
+            gateway
+                .with_backoff(Endpoint::S2, || async {
+                    s2.search_papers(query, limit)
+                        .await
+                        .map_err(|e: S2CallError| e.into_retry_advice())
+                })
+                .await
         })
         .await;
 
