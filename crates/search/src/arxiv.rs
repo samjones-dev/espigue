@@ -752,15 +752,12 @@ mod tests {
 
     // ── Test 4: rate-limit enforced between calls ──────────────────────────
 
-    /// Serve one page of `total` pieces, one every 400 ms, and send only the
-    /// first `sent` of them. Returns what the client made of it, and how long it
-    /// took. A search may take 1 second, and a download may be silent for 1
-    /// second and take 3 in all.
+    /// Fetch a page from [`slow_server`](crate::http_cap::slow_server). Returns
+    /// what the client made of it, and how long it took. A search may take 1
+    /// second, and a download may be silent for 1 second and take 3 in all.
     async fn download(total: usize, sent: usize) -> (AlzinaResult<ArxivFullText>, f32) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = ArxivClient::new(ArxivConfig {
-            ar5iv_base_url: format!("http://{}", listener.local_addr().unwrap()),
+            ar5iv_base_url: crate::http_cap::slow_server(total, sent).await,
             min_interval_ms: 0,
             timeout_secs: 1,
             fulltext_silence_secs: 1,
@@ -768,20 +765,8 @@ mod tests {
             ..ArxivConfig::default()
         })
         .unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let _ = socket.read(&mut [0u8; 4096]).await;
-            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", total * 5);
-            let _ = socket.write_all(head.as_bytes()).await;
-            for _ in 0..sent {
-                let _ = socket.write_all(b"piece").await;
-                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            }
-            std::future::pending::<()>().await;
-        });
         let started = std::time::Instant::now();
         let page = client.fetch_fulltext("2401.00001", "").await;
-        server.abort();
         (page, started.elapsed().as_secs_f32())
     }
 

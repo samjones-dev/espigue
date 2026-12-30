@@ -19,7 +19,7 @@
 //! - T-lq4-01 (SSRF): scheme allowlist enforced in `fetch_pdf_bytes` BEFORE any
 //!   network call. URL is S2 wire data — semi-trusted. Never interpolated into
 //!   paths or SQL (bound params throughout).
-//! - T-lq4-02 (DoS): 20 MB read cap, 30s fetch timeout, 30s subprocess timeout
+//! - T-lq4-02 (DoS): 20 MB read cap, 180s fetch timeout, 30s subprocess timeout
 //!   with `kill()`, per-run PdfFetch budget (30) + 1s spacing via LitGateway.
 //! - T-lq4-03 (malicious PDF): poppler parses untrusted bytes out-of-process;
 //!   a crash → non-zero exit → loud degrade to `'failed'`; daemon unaffected.
@@ -34,8 +34,12 @@ pub struct PdfFetchConfig {
     /// Path to the `pdftotext` binary (poppler). Default: `"pdftotext"`.
     /// Override with `ALZINA_PDFTOTEXT_PATH`.
     pub pdftotext_path: String,
-    /// Per-request HTTP fetch timeout in seconds. Default: 30.
+    /// How long a download may bring nothing, and how long the extraction may
+    /// take, in seconds. Default: 30.
     pub timeout_secs: u64,
+    /// How long a download may take in all, in seconds. Default: 180, as for an
+    /// arXiv full text.
+    pub download_timeout_secs: u64,
     /// Maximum PDF response body size in bytes. Default: 20 MB. Streams over
     /// this limit are rejected (T-lq4-02).
     pub max_bytes: usize,
@@ -46,6 +50,7 @@ impl Default for PdfFetchConfig {
         Self {
             pdftotext_path: "pdftotext".to_string(),
             timeout_secs: 30,
+            download_timeout_secs: 180,
             max_bytes: 20_000_000,
         }
     }
@@ -76,7 +81,8 @@ impl PdfFetchConfig {
 ///    runs BEFORE any network call so no SSRF for other URL schemes.
 /// 2. Response body read is capped at `cfg.max_bytes` (default 20 MB). Exceeding
 ///    the cap returns an error without consuming the remainder.
-/// 3. Per-request timeout from `cfg.timeout_secs` (default 30s).
+/// 3. Ends after `cfg.timeout_secs` without data (default 30s), or after
+///    `cfg.download_timeout_secs` in all (default 180s).
 /// 4. Non-2xx responses return an error.
 pub async fn fetch_pdf_bytes(url: &str, cfg: &PdfFetchConfig) -> AlzinaResult<Vec<u8>> {
     // T-lq4-01: scheme allowlist — reject before any network call.
@@ -89,7 +95,8 @@ pub async fn fetch_pdf_bytes(url: &str, cfg: &PdfFetchConfig) -> AlzinaResult<Ve
     }
 
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(cfg.timeout_secs))
+        .read_timeout(std::time::Duration::from_secs(cfg.timeout_secs))
+        .timeout(std::time::Duration::from_secs(cfg.download_timeout_secs))
         .build()
         .map_err(|e| search_err(
             format!("fetch_pdf_bytes: reqwest client build: {e}"),
@@ -126,7 +133,7 @@ pub async fn fetch_pdf_bytes(url: &str, cfg: &PdfFetchConfig) -> AlzinaResult<Ve
         }
     }
 
-    // Collect body. The per-request timeout (set on the client) bounds wall time.
+    // Collect body. The overall timeout (set on the client) bounds wall time.
     let bytes = resp.bytes().await.map_err(|e| search_err(
         format!("fetch_pdf_bytes: read error for {url}: {e}"),
         format!("PDF fetch read error: {e}"),
@@ -351,5 +358,24 @@ mod tests {
         assert_eq!(cfg.pdftotext_path, "pdftotext");
         assert_eq!(cfg.timeout_secs, 30);
         assert_eq!(cfg.max_bytes, 20_000_000);
+    }
+
+    /// A slow PDF arrives, a silent one ends early, and an endless one ends at
+    /// the overall limit.
+    #[tokio::test]
+    async fn a_pdf_download_ends_when_it_is_silent_or_far_too_long() {
+        let cfg = PdfFetchConfig {
+            timeout_secs: 1,
+            download_timeout_secs: 3,
+            ..PdfFetchConfig::default()
+        };
+        for (total, sent, secs) in [(5, 5, 1.5..2.9), (5, 1, 0.9..2.5), (100, 100, 2.5..6.0)] {
+            let url = crate::http_cap::slow_server(total, sent).await;
+            let started = std::time::Instant::now();
+            let pdf = fetch_pdf_bytes(&url, &cfg).await;
+            let took = started.elapsed().as_secs_f32();
+            assert_eq!(pdf.is_ok(), (total, sent) == (5, 5), "{total} {sent}: {pdf:?}");
+            assert!(secs.contains(&took), "{total} {sent}: ended after {took} s");
+        }
     }
 }
