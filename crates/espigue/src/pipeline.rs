@@ -191,7 +191,7 @@ pub struct ReviewResult {
     pub graph_markdown: String,
     /// Generated run identifier (UUID).
     pub run_id: String,
-    /// Papers this run took passages from. `None` when they could not be counted.
+    /// Papers found in all of this run's searches. `None` when they could not be counted.
     pub papers_collected: Option<usize>,
     /// Claim and paper pairs with a checked quote, out of all such pairs.
     pub quoted_citations: (usize, usize),
@@ -2359,14 +2359,18 @@ async fn run_engine_and_finish(
         }
     };
 
-    // Count the papers behind this run. The table has a row for each passage.
-    let papers_collected: Option<usize> = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(DISTINCT source_id) FROM synthesis_bibliography WHERE run_id = ?",
+    // Every paper the run found: those its first search chose, and those it took a
+    // passage from. The table has a row for each passage.
+    let papers_collected: Option<usize> = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT source_id FROM synthesis_bibliography WHERE run_id = ?",
     )
     .bind(&run_id)
-    .fetch_one(ctx.lit_pool.as_ref())
+    .fetch_all(ctx.lit_pool.as_ref())
     .await
-    .map(|n| n as usize)
+    .map(|ids| {
+        let chosen = panel.iter().map(|expert| expert.expert_id.as_str().to_string());
+        ids.into_iter().chain(chosen).collect::<std::collections::BTreeSet<_>>().len()
+    })
     .inspect_err(|e| {
         tracing::warn!(run_id = %run_id, error = %e, "synthesize: paper count query failed");
     })
@@ -2809,6 +2813,18 @@ mod tests {
             .await
             .unwrap();
         }
+        // The first search chose a fourth paper, and nothing was taken from it.
+        for sql in [
+            "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at) \
+             VALUES ('arxiv:p4', 'arxiv', 'T', 'u', '[]', 'now')",
+            "INSERT INTO lit_chunks (source_type, source_id, chunk_index, content_preview, \
+             indexed_at, content, paper_id, section) \
+             VALUES ('arxiv', 'p4', 0, 'x', 'now', 'Some text', 'arxiv:p4', 'Abstract')",
+        ] {
+            sqlx::query(sql).execute(ctx.lit_pool.as_ref()).await.unwrap();
+        }
+        let panel =
+            panel_from_source_ids(ctx.lit_pool.as_ref(), &["arxiv:p4".to_string()]).await.unwrap();
         // Four passages from three papers.
         for (i, id) in ["arxiv:p1", "arxiv:p1", "arxiv:p2", "arxiv:p3"].iter().enumerate() {
             sqlx::query(
@@ -2843,7 +2859,7 @@ mod tests {
             &ReviewOptions { model: "small".into(), ..ReviewOptions::default() },
             "run-1".to_string(),
             "q-1",
-            Vec::new(),
+            panel,
             resume,
             pre_notices,
             std::time::Instant::now(),
@@ -2994,7 +3010,7 @@ mod tests {
         let yaml: serde_yaml::Value = serde_yaml::from_str(&r.synthesis_yaml).unwrap();
         assert_eq!(yaml["run"]["losses"][0], "S2 failed");
         assert_eq!(yaml["run"]["losses"][1], "gate down");
-        // The third is the test's own: its panel is empty.
+        // The third is the test's own: its one chosen paper is an abstract.
         assert_eq!(yaml["run"]["losses"].as_sequence().unwrap().len(), 3);
         assert!(r.review_markdown.contains("This run reported 3 losses."), "{}", r.review_markdown);
     }
@@ -3041,11 +3057,12 @@ mod tests {
         assert_eq!(yaml["question"], "Does it help?");
         assert_eq!(yaml["run"]["degraded"], true);
         assert!(yaml["run"]["notice"].as_str().unwrap().contains("S2 search failed"));
-        assert_eq!(yaml["run"]["papers_collected"], 3);
+        // Three with a passage, and the one that only the first search chose.
+        assert_eq!(yaml["run"]["papers_collected"], 4);
         assert_eq!(yaml["references"][1]["label"], "Roy, 2024");
 
         assert!(r.review_markdown.starts_with("# Does it help?\n"), "{}", r.review_markdown);
-        for want in ["S2 search failed", "Papers: 3 collected, 2 cited.", "may not support its finding"] {
+        for want in ["S2 search failed", "Papers: 4 found in all searches, 2 of them cited.", "may not support its finding"] {
             assert!(r.review_markdown.contains(want), "no {want:?} in {}", r.review_markdown);
         }
     }

@@ -223,11 +223,16 @@ fn trust_section(
         [one] => format!(" Finding {one} has none."),
         [rest @ .., last] => format!(" Findings {} and {last} have none.", rest.join(", ")),
     };
-    let unknown = match references.iter().filter(|r| r.full_text.is_none()).count() {
+    // A cited id with no stored paper has no title and no text. The notes name it.
+    let held = |full: Option<bool>| {
+        references.iter().filter(|r| r.title.is_some() && r.full_text == full).count()
+    };
+    let (full, abstracts, unknown) = (held(Some(true)), held(Some(false)), held(None));
+    let cited = full + abstracts + unknown;
+    let unknown = match unknown {
         0 => String::new(),
         n => format!(" For {n} it is not known what the run had."),
     };
-    let abstracts = references.iter().filter(|r| r.full_text == Some(false)).count();
     let collected = match header.run.papers_collected {
         Some(n) => n.to_string(),
         None => "an unknown number".to_string(),
@@ -258,9 +263,8 @@ fn trust_section(
          at all, even if it has a figure."
             .to_string(),
         format!(
-            "- Papers: {collected} collected, {} cited. For {abstracts} of those cited, the run \
-             had only the abstract.{unknown}",
-            references.len(),
+            "- Papers: {collected} found in all searches, {cited} of them cited. Of those {cited}, \
+             the run had the full text of {full} and only the abstract of {abstracts}.{unknown}"
         ),
     ];
     format!("## How far to trust this review\n\n{}", lines.join("\n"))
@@ -368,7 +372,8 @@ mod tests {
             "Finding 2 has none.",
             "No mark in the text does not mean checked. A sentence with no citation",
             "Citations with a checked quote: 1 of 3.",
-            "Papers: 40 collected, 2 cited. For 1 of those",
+            "Papers: 40 found in all searches, 2 of them cited. Of those 2, the run had the full text \
+             of 1 and only the abstract of 1.",
         ] {
             assert!(top.contains(want), "missing {want:?} in {top}");
         }

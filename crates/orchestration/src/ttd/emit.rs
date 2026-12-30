@@ -230,7 +230,7 @@ pub struct RunInfo {
     pub losses: Vec<String>,
     /// Release of espigue that wrote the review.
     pub espigue_version: String,
-    /// Papers the run took passages from. The review cites only some of them.
+    /// Papers found in all of the run's searches. The review cites only some.
     /// Null when they could not be counted.
     pub papers_collected: Option<usize>,
     pub settings: RunSettings,
