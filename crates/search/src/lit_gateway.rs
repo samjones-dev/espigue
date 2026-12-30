@@ -241,7 +241,8 @@ pub struct GatewaySnapshot {
     pub backoffs: usize,
 }
 
-/// Searches a run wanted from one service, and how many got no answer.
+/// Searches a run wanted from one service, and how many got no answer. Also
+/// used for the papers it wanted to save.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SearchTally {
     pub asked: usize,
@@ -316,6 +317,7 @@ pub struct LitGateway {
     /// for the same key gets `false` from `begin_flight` and should skip.
     in_flight: StdMutex<HashSet<String>>,
     tallies: StdMutex<HashMap<Endpoint, SearchTally>>,
+    saves: StdMutex<SearchTally>,
     /// arXiv searches answered this run.
     pub arxiv_searches: SearchMemo<crate::arxiv::ArxivResult>,
     /// Semantic Scholar searches answered this run, shared by Stage 0 and the
@@ -352,6 +354,7 @@ impl LitGateway {
             backoffs: StdMutex::new(0),
             in_flight: StdMutex::new(HashSet::new()),
             tallies: StdMutex::new(HashMap::new()),
+            saves: StdMutex::default(),
             arxiv_searches: SearchMemo::default(),
             s2_searches: SearchMemo::default(),
         }
@@ -478,6 +481,18 @@ impl LitGateway {
     /// What [`record_search`](Self::record_search) has counted for `endpoint`.
     pub fn search_tally(&self, endpoint: Endpoint) -> SearchTally {
         self.tallies.lock().unwrap().get(&endpoint).copied().unwrap_or_default()
+    }
+
+    /// Note whether a paper that a search found was saved.
+    pub fn record_save(&self, saved: bool) {
+        let mut saves = self.saves.lock().unwrap();
+        saves.asked += 1;
+        saves.lost += usize::from(!saved);
+    }
+
+    /// What [`record_save`](Self::record_save) has counted.
+    pub fn save_tally(&self) -> SearchTally {
+        *self.saves.lock().unwrap()
     }
 
     /// Whether the run has made every call it may make to `endpoint`.

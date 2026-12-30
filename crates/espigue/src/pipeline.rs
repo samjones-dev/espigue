@@ -1246,9 +1246,9 @@ async fn save_fetched(
     let (mut n_saved, mut n_known, mut n_late) = (0usize, 0usize, 0usize);
     let mut saves = tokio::task::JoinSet::new();
     let mut count = |saved: Result<bool, tokio::task::JoinError>| {
-        if matches!(saved, Ok(true)) {
-            n_saved += 1;
-        }
+        let saved = matches!(saved, Ok(true));
+        n_saved += usize::from(saved);
+        ctx.gateway.record_save(saved);
     };
     for (_, paper) in papers {
         let id = paper.id();
@@ -1271,6 +1271,7 @@ async fn save_fetched(
         }
         if started.elapsed() > limit {
             n_late += 1;
+            ctx.gateway.record_save(false);
             continue;
         }
         let ctx = ctx.clone();
@@ -1341,13 +1342,14 @@ fn live_lane_notice(
     }
 }
 
-/// What the services left unanswered over the whole run, and whether that makes
-/// the review degraded.
+/// What the services left unanswered over the whole run, which papers could not
+/// be saved, and whether that makes the review degraded.
 ///
 /// It does when one service left more than half of its searches unanswered: the
 /// review was then built mostly without that service, and a reader should know
 /// before trusting what it says is missing from the literature. Fewer losses
-/// are a note, because other searches and the local corpus overlap them.
+/// are a note, because other searches and the local corpus overlap them. The
+/// same share holds for saves: a paper that is not saved cannot be found.
 fn lost_searches(gateway: &search::LitGateway) -> (bool, Option<String>) {
     let mut degraded = false;
     let mut parts = Vec::new();
@@ -1361,12 +1363,22 @@ fn lost_searches(gateway: &search::LitGateway) -> (bool, Option<String>) {
             degraded |= tally.lost * 2 > tally.asked;
         }
     }
-    let note = (!parts.is_empty()).then(|| {
-        format!(
+    let mut notes = Vec::new();
+    if !parts.is_empty() {
+        notes.push(format!(
             "{} got no answer (refused, failed, too slow or over the run's limit)",
             parts.join(" and ")
-        )
-    });
+        ));
+    }
+    let saves = gateway.save_tally();
+    if saves.lost > 0 {
+        notes.push(format!(
+            "{} of {} papers that the searches found could not be saved",
+            saves.lost, saves.asked
+        ));
+        degraded |= saves.lost * 2 > saves.asked;
+    }
+    let note = (!notes.is_empty()).then(|| notes.join("; "));
     (degraded, note)
 }
 
