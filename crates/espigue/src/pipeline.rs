@@ -572,6 +572,79 @@ impl orchestration::ttd::engine::PanelRefresher for LitPanelRefresher {
         }
         Ok(panel)
     }
+
+    async fn log_text_held(
+        &self,
+        run_id: &str,
+        step: &str,
+        papers: &[String],
+        quotes: &[(String, bool)],
+    ) {
+        log_text_held(&self.pool, run_id, step, papers, Some(quotes)).await;
+    }
+}
+
+/// Log how many of a step's papers the store holds in full, as an abstract only,
+/// or not at all, and with `quotes`, how many quotes of each kind verified.
+/// Each paper counts once. A quote is its source and whether it verified.
+async fn log_text_held(
+    pool: &sqlx::SqlitePool,
+    run_id: &str,
+    step: &str,
+    papers: &[String],
+    quotes: Option<&[(String, bool)]>,
+) {
+    let mut held = std::collections::HashMap::new();
+    let quoted = quotes.unwrap_or_default().iter().map(|(id, _)| id);
+    for id in papers.iter().chain(quoted).filter(|id| !id.trim().is_empty()) {
+        if held.contains_key(id) {
+            continue;
+        }
+        match search::text_held(pool, id).await {
+            Ok(kind) => held.insert(id.clone(), kind),
+            Err(e) => {
+                tracing::warn!(run_id = %run_id, step, error = %e, "text held: store read failed");
+                return;
+            }
+        };
+    }
+    let kinds: Vec<_> = held.values().copied().collect();
+    let quotes = quotes.map(|quotes| {
+        quotes
+            .iter()
+            .map(|(id, verified)| (held.get(id).copied().unwrap_or(search::TextHeld::None), *verified))
+            .collect::<Vec<_>>()
+    });
+    emit_text_held(run_id, step, &kinds, quotes.as_deref());
+}
+
+/// The one place that writes the "text held" line, so its fields stay the same.
+/// The quote fields are left out for a step that has no quotes to check.
+fn emit_text_held(
+    run_id: &str,
+    step: &str,
+    papers: &[search::TextHeld],
+    quotes: Option<&[(search::TextHeld, bool)]>,
+) {
+    use search::TextHeld::{AbstractOnly, FullText, None as NoText};
+    let n_papers = |kind| papers.iter().filter(|k| **k == kind).count();
+    let n_quotes = |kind, ok| quotes.map(|q| q.iter().filter(|x| **x == (kind, ok)).count());
+    tracing::info!(
+        target: "ttd_perf",
+        run_id = %run_id,
+        step,
+        papers = papers.len(),
+        abstract_only = n_papers(AbstractOnly),
+        full_text = n_papers(FullText),
+        no_text = n_papers(NoText),
+        abstract_only_quotes_verified = n_quotes(AbstractOnly, true),
+        abstract_only_quotes_rejected = n_quotes(AbstractOnly, false),
+        full_text_quotes_verified = n_quotes(FullText, true),
+        full_text_quotes_rejected = n_quotes(FullText, false),
+        no_text_quotes_verified = n_quotes(NoText, true),
+        no_text_quotes_rejected = n_quotes(NoText, false),
+        "ttd_perf: text held"
+    );
 }
 
 // ── Three-lane fusion ──────────────────────────────────────────────────────
@@ -1813,6 +1886,13 @@ async fn run_engine_and_finish(
         seed: seed_notice,
     } = pre_notices;
 
+    match search::text_held_in_store(ctx.lit_pool.as_ref()).await {
+        Ok(kinds) => emit_text_held(&run_id, "store", &kinds, None),
+        Err(e) => tracing::warn!(run_id = %run_id, error = %e, "text held: store read failed"),
+    }
+    let panel_ids: Vec<String> = panel.iter().map(|e| e.expert_id.as_str().to_string()).collect();
+    log_text_held(ctx.lit_pool.as_ref(), &run_id, "panel", &panel_ids, None).await;
+
     // Full-text coverage accounting (loud, F6).
     let mut n_fulltext = 0usize;
     for expert in &panel {
@@ -1866,9 +1946,11 @@ async fn run_engine_and_finish(
     // Two retrievers: stage-1 (graph) Live, stage-2 (synthesis) LocalOnly.
     let make_callback = |ctx_c: LitContext, top_k_c: usize, policy_c: RetrievalPolicy| {
         let n_left_out_total = Arc::clone(&n_left_out_total);
+        let run_id = run_id.clone();
         CallbackLitSearch::new(move |query: String, _top_k_inner: usize| {
             let ctx_inner = ctx_c.clone();
             let n_left_out_total = Arc::clone(&n_left_out_total);
+            let run_id = run_id.clone();
             async move {
                 let fused = tokio::time::timeout(
                     std::time::Duration::from_secs(180),
@@ -1886,6 +1968,8 @@ async fn run_engine_and_finish(
                         (Vec::new(), None, Vec::new())
                     }
                 };
+                let found: Vec<String> = hits.iter().map(|h| h.source_id.clone()).collect();
+                log_text_held(ctx_inner.lit_pool.as_ref(), &run_id, "gap", &found, None).await;
                 let (contexts, n_left_out) = gap_contexts(hits);
                 if n_left_out > 0 {
                     n_left_out_total.fetch_add(n_left_out, std::sync::atomic::Ordering::Relaxed);
@@ -1960,6 +2044,14 @@ async fn run_engine_and_finish(
     let (synthesis_yaml, graph_markdown, narrative, run_degraded, run_notice) = match engine_result {
         Ok(mut result) => {
             engine_degradations = std::mem::take(&mut result.degradations);
+            let claims = &result.synthesis.claims;
+            let cited: Vec<String> = claims.iter().flat_map(|c| c.sources.clone()).collect();
+            let quotes: Vec<(String, bool)> = claims
+                .iter()
+                .flat_map(|c| &c.quotes)
+                .map(|q| (q.source.clone(), q.status.as_deref() == Some("verified")))
+                .collect();
+            log_text_held(ctx.lit_pool.as_ref(), &run_id, "review", &cited, Some(&quotes)).await;
             let graph_markdown = result.graph.to_markdown();
             let narrative = result.synthesis.narrative.clone();
             let yaml = match profile {
@@ -2769,7 +2861,16 @@ mod tests {
         ) -> base::AlzinaResult<String> {
             Ok(match task {
                 "extract_single" => {
-                    "<graph><node id=\"C1\" type=\"claim\"><text>A claim</text></node></graph>"
+                    "<graph><node id=\"C1\" type=\"claim\"><text>A claim</text>\
+                     <quote>The finding is here.</quote></node></graph>"
+                }
+                "synthesis_draft" | "synthesis_merger" => {
+                    "<synthesis><claims><claim id=\"C1\"><text>A claim</text>\
+                     <agreement_level>consensus</agreement_level>\
+                     <sources><source id=\"arxiv:2501.00000\"/><source id=\"arxiv:2501.00001\"/></sources>\
+                     <quotes><quote source=\"arxiv:2501.00000\">The finding is here.</quote>\
+                     <quote source=\"arxiv:2501.00001\">Nobody wrote this.</quote></quotes>\
+                     </claim></claims></synthesis>"
                 }
                 "gap_identify" => {
                     "<gaps><gap><description>D</description><query>Q</query></gap></gaps>"
@@ -2785,7 +2886,8 @@ mod tests {
     }
 
     /// A whole run, with the model stubbed: the gap prompts carry the stored
-    /// text past the preview, and the notice reports each loss.
+    /// text past the preview, the notice reports each loss, and the log says at
+    /// each step how much of each paper the store holds.
     #[tokio::test]
     async fn a_run_sends_whole_passages_and_reports_what_it_lost() {
         let dir = tempfile::tempdir().unwrap();
@@ -2829,7 +2931,13 @@ mod tests {
         let panel = panel_from_source_ids(&ctx.lit_pool, &ids).await.unwrap();
         let opts = ReviewOptions { scope: Scope::CorpusOnly, ..ReviewOptions::default() };
 
-        let result = run_engine_and_finish(
+        let log = dir.path().join("run.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(std::fs::File::create(&log).unwrap()))
+            .finish();
+
+        let run = run_engine_and_finish(
             &ctx,
             "question",
             &opts,
@@ -2839,9 +2947,35 @@ mod tests {
             ResumeState::default(),
             PreNotices::default(),
             std::time::Instant::now(),
-        )
-        .await
-        .unwrap();
+        );
+        let result = tracing::instrument::WithSubscriber::with_subscriber(run, subscriber)
+            .await
+            .unwrap();
+
+        let log = std::fs::read_to_string(log).unwrap();
+        let held: std::collections::BTreeSet<&str> = log
+            .lines()
+            .filter(|l| l.contains("ttd_perf: text held"))
+            .map(|l| l.split_once("step=").unwrap().1)
+            .collect();
+        let kinds = "abstract_only=8 full_text=1 no_text=0";
+        let quotes = |abstract_only, full_text| {
+            format!(
+                "abstract_only_quotes_verified={} abstract_only_quotes_rejected={} \
+                 full_text_quotes_verified={full_text} full_text_quotes_rejected=0 \
+                 no_text_quotes_verified=0 no_text_quotes_rejected=0",
+                abstract_only,
+                1 - abstract_only,
+            )
+        };
+        let want = [
+            format!("\"gap\" papers=9 {kinds}"),
+            format!("\"graph\" papers=9 {kinds} {}", quotes(1, 1)),
+            "\"panel\" papers=2 abstract_only=1 full_text=1 no_text=0".to_string(),
+            format!("\"review\" papers=2 abstract_only=1 full_text=1 no_text=0 {}", quotes(0, 1)),
+            format!("\"store\" papers=9 {kinds}"),
+        ];
+        assert_eq!(held.into_iter().collect::<Vec<_>>(), want);
 
         let prompts = executor.0.lock().unwrap();
         assert!(!prompts.is_empty(), "the gap must reach a prompt");

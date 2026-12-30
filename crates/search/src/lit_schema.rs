@@ -596,24 +596,69 @@ pub async fn set_open_access_pdf_url(
     Ok(())
 }
 
-/// Return `true` iff the store holds a paper's text beyond its abstract.
+/// How much of a paper the store holds, judged by the stored text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextHeld {
+    /// Text beyond the abstract.
+    FullText,
+    /// The abstract and no more.
+    AbstractOnly,
+    /// Neither, or an unknown paper.
+    None,
+}
+
+/// Classifies each `papers p` row as 2 (full text), 1 (abstract only) or 0.
 ///
 /// `fulltext_status` alone is not enough: earlier versions also set `indexed`
-/// on papers that gained no text, or only an ar5iv error page.
+/// on papers that gained no text, or only an ar5iv error page. `?1` is the
+/// pattern of that page.
+const TEXT_HELD_SQL: &str = "SELECT CASE \
+       WHEN fulltext_status = 'indexed' \
+        AND EXISTS (SELECT 1 FROM lit_chunks c WHERE c.paper_id = p.paper_id \
+                    AND NOT (c.chunk_index = 0 AND coalesce(c.section, '') = 'Abstract')) \
+        AND NOT EXISTS (SELECT 1 FROM lit_chunks c WHERE c.paper_id = p.paper_id \
+                        AND c.content LIKE ?1) THEN 2 \
+       WHEN trim(coalesce(abstract, '')) != '' THEN 1 \
+       ELSE 0 END \
+     FROM papers p";
+
+async fn text_held_rows(pool: &SqlitePool, paper_id: Option<&str>) -> AlzinaResult<Vec<TextHeld>> {
+    let sql = match paper_id {
+        Some(_) => format!("{TEXT_HELD_SQL} WHERE p.paper_id = ?2"),
+        None => TEXT_HELD_SQL.to_string(),
+    };
+    let mut query =
+        sqlx::query_as::<_, (i64,)>(&sql).bind(format!("{}%", crate::lit_intake::AR5IV_FATAL_ERROR));
+    if let Some(id) = paper_id {
+        query = query.bind(id);
+    }
+    let rows = query
+        .fetch_all(pool)
+        .await
+        .map_err(|e| search_err(format!("text_held: {e}"), format!("stored text check: {e}")))?;
+    Ok(rows
+        .into_iter()
+        .map(|(kind,)| match kind {
+            2 => TextHeld::FullText,
+            1 => TextHeld::AbstractOnly,
+            _ => TextHeld::None,
+        })
+        .collect())
+}
+
+/// How much of one paper the store holds.
+pub async fn text_held(pool: &SqlitePool, paper_id: &str) -> AlzinaResult<TextHeld> {
+    Ok(text_held_rows(pool, Some(paper_id)).await?.pop().unwrap_or(TextHeld::None))
+}
+
+/// How much the store holds of each of its papers.
+pub async fn text_held_in_store(pool: &SqlitePool) -> AlzinaResult<Vec<TextHeld>> {
+    text_held_rows(pool, None).await
+}
+
+/// Return `true` iff the store holds a paper's text beyond its abstract.
 pub async fn has_fulltext(pool: &SqlitePool, paper_id: &str) -> AlzinaResult<bool> {
-    let row: Option<(i64,)> = sqlx::query_as(
-        "SELECT 1 FROM papers p WHERE paper_id = ?1 AND fulltext_status = 'indexed' \
-           AND EXISTS (SELECT 1 FROM lit_chunks c WHERE c.paper_id = ?1 \
-                       AND NOT (c.chunk_index = 0 AND coalesce(c.section, '') = 'Abstract')) \
-           AND NOT EXISTS (SELECT 1 FROM lit_chunks c WHERE c.paper_id = ?1 \
-                           AND c.content LIKE ?2)",
-    )
-    .bind(paper_id)
-    .bind(format!("{}%", crate::lit_intake::AR5IV_FATAL_ERROR))
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| search_err(format!("has_fulltext: {e}"), format!("full text check: {e}")))?;
-    Ok(row.is_some())
+    Ok(text_held(pool, paper_id).await? == TextHeld::FullText)
 }
 
 /// Return `true` iff `paper_id` is stored and needs no re-save (skip-if-ingested predicate).

@@ -83,6 +83,18 @@ use crate::ttd::{TtdMachine};
 #[async_trait::async_trait]
 pub trait PanelRefresher: Send + Sync {
     async fn refresh(&self, source_ids: &[String]) -> Result<Vec<ExpertResponse>, String>;
+
+    /// Log how much text the store holds for the papers of one step, with the
+    /// source of each quote and whether it verified. The engine has no store of
+    /// its own to ask. A measurement only, so the default does nothing.
+    async fn log_text_held(
+        &self,
+        _run_id: &str,
+        _step: &str,
+        _papers: &[String],
+        _quotes: &[(String, bool)],
+    ) {
+    }
 }
 
 /// Restored stage artifacts for resuming a checkpointed run
@@ -521,6 +533,19 @@ pub async fn run_engine_with_bib(
                     }
                 }
             }
+        }
+
+        if let Some(ref refresher) = config.panel_refresher {
+            let papers: Vec<String> = graph.nodes.iter().map(|n| n.expert_id.clone()).collect();
+            let quotes: Vec<(String, bool)> = graph
+                .nodes
+                .iter()
+                .filter(|n| n.quote.as_deref().is_some_and(|q| !q.trim().is_empty()))
+                .map(|n| {
+                    (n.expert_id.clone(), n.verification_status.as_deref() == Some("verified"))
+                })
+                .collect();
+            refresher.log_text_held(&config.run_id, "graph", &papers, &quotes).await;
         }
 
         // B2 checkpoint seam: save AFTER the re-verify block so a resumed run

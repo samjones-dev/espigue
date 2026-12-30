@@ -56,6 +56,7 @@ pub mod lit_schema;
 pub use lit_schema::{
     migrate as lit_migrate, paper_is_ingested, s2_cache_get, s2_cache_put, s2_cache_put_if_absent,
     count_unsearchable_abstracts, has_fulltext, set_fulltext_status, set_open_access_pdf_url, update_paper_credibility, upsert_paper,
+    text_held, text_held_in_store, TextHeld,
 };
 
 pub mod credibility;

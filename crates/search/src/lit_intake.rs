@@ -1680,6 +1680,15 @@ mod promote_pdf {
             store_old_layout(&pool, &store, body).await;
             let has = || crate::lit_schema::has_fulltext(&pool, "arxiv:2501.00077");
             assert_eq!(has().await.unwrap(), want, "{body:?}");
+            use crate::lit_schema::{text_held, TextHeld};
+            let kind = text_held(&pool, "arxiv:2501.00077").await.unwrap();
+            let want = if want { TextHeld::FullText } else { TextHeld::AbstractOnly };
+            assert_eq!(kind, want, "{body:?}");
+            sqlx::query("UPDATE papers SET abstract = NULL").execute(&pool).await.unwrap();
+            let kind = text_held(&pool, "arxiv:2501.00077").await.unwrap();
+            let want = if want == TextHeld::FullText { want } else { TextHeld::None };
+            assert_eq!(kind, want, "{body:?} and no abstract");
+            assert_eq!(text_held(&pool, "arxiv:unknown").await.unwrap(), TextHeld::None);
             crate::lit_schema::set_fulltext_status(&pool, "arxiv:2501.00077", "failed")
                 .await
                 .unwrap();
