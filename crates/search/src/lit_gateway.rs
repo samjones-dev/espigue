@@ -250,13 +250,17 @@ pub struct SearchTally {
 
 // ── Search memo ──────────────────────────────────────────────────────────────
 
-/// Search answers already fetched this run, by normalised query.
+/// One shared answer, filled by the first caller to get one.
+type SharedAnswer<T> = Arc<OnceCell<Vec<T>>>;
+
+/// Search answers already fetched this run, by normalised query and limit: an
+/// answer cut at 5 papers cannot serve a caller who wants 50.
 ///
 /// Callers that ask the same thing share one outside call, even when they ask
 /// at the same moment. A failed search is not kept, so the next caller tries
 /// again.
 pub struct SearchMemo<T> {
-    cells: StdMutex<HashMap<String, Arc<OnceCell<Vec<T>>>>>,
+    cells: StdMutex<HashMap<(usize, String), SharedAnswer<T>>>,
 }
 
 impl<T> Default for SearchMemo<T> {
@@ -266,14 +270,19 @@ impl<T> Default for SearchMemo<T> {
 }
 
 impl<T: Clone> SearchMemo<T> {
-    /// The stored answer for `query`, or the one `fetch` returns.
-    pub async fn get_or_fetch<E, F, Fut>(&self, query: &str, fetch: F) -> Result<Vec<T>, E>
+    /// The stored answer of up to `limit` papers, or the one `fetch` returns.
+    pub async fn get_or_fetch<E, F, Fut>(
+        &self,
+        query: &str,
+        limit: usize,
+        fetch: F,
+    ) -> Result<Vec<T>, E>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Vec<T>, E>>,
     {
         let key = query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-        let cell = Arc::clone(self.cells.lock().unwrap().entry(key).or_default());
+        let cell = Arc::clone(self.cells.lock().unwrap().entry((limit, key)).or_default());
         cell.get_or_try_init(fetch).await.cloned()
     }
 }
@@ -749,13 +758,16 @@ mod tests {
             }
         };
 
-        assert!(memo.get_or_fetch("bee dance", || fetch(Err("429".into()))).await.is_err());
+        assert!(memo.get_or_fetch("bee dance", 5, || fetch(Err("429".into()))).await.is_err());
         let (a, b) = tokio::join!(
-            memo.get_or_fetch("bee dance", || fetch(Ok(vec![1]))),
-            memo.get_or_fetch(" Bee  Dance", || fetch(Ok(vec![2]))),
+            memo.get_or_fetch("bee dance", 5, || fetch(Ok(vec![1]))),
+            memo.get_or_fetch(" Bee  Dance", 5, || fetch(Ok(vec![2]))),
         );
         assert_eq!((a.unwrap(), b.unwrap()), (vec![1], vec![1]));
         assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // A bigger limit is another question.
+        let more = memo.get_or_fetch("bee dance", 50, || fetch(Ok(vec![1, 2]))).await;
+        assert_eq!(more.unwrap(), vec![1, 2]);
     }
 
     /// Two refusals and a success spend one budget slot, and each attempt still

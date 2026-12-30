@@ -269,6 +269,13 @@ impl ArxivClient {
             .await
             .map_err(|e| no_exchange(format!("arxiv Atom body read failed: {e}")))?;
 
+        // arXiv sometimes says "Rate exceeded." with status 200. Taken for an
+        // empty feed, it would be remembered as "no papers" for the whole run.
+        if !xml.contains("<feed") {
+            let start: String = xml.chars().take(200).collect();
+            return Err(no_exchange(format!("arxiv sent no feed: {start}")));
+        }
+
         parse_atom_xml(&xml).map_err(|e| S2CallError {
             status: Some(status.as_u16()),
             retry_after: None,
@@ -827,5 +834,29 @@ mod tests {
         assert_eq!((one.strict.as_str(), one.broad), ("all:sleep", None));
         // An unclosed quote does not swallow the rest of the query.
         assert_eq!(ArxivQuery::from_text("sleep \"loss").unwrap().strict, "all:sleep AND all:loss");
+    }
+
+    /// A 200 reply that is not a feed is a passing fault, not "no papers". An
+    /// empty feed is an answer.
+    #[tokio::test]
+    async fn a_reply_without_a_feed_is_an_error_to_retry() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Rate exceeded."))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<feed></feed>"))
+            .mount(&server)
+            .await;
+        let client = ArxivClient::new(cfg_for(&server)).unwrap();
+        let err = client.search_up_to("bees", 5).await.unwrap_err();
+        assert!(err.message.contains("Rate exceeded."));
+        assert!(matches!(
+            err.into_retry_advice(),
+            crate::lit_gateway::RetryAdvice::Retry { .. }
+        ));
+        assert!(client.search_up_to("bees", 5).await.unwrap().is_empty());
     }
 }

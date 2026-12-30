@@ -186,7 +186,7 @@ async fn cached_search_papers(
     let st = &mut *stats;
     let result = gateway
         .s2_searches
-        .get_or_fetch(query, || async move {
+        .get_or_fetch(query, limit, || async move {
             match gateway.acquire(Endpoint::S2).await {
                 Acquire::BudgetExhausted => {
                     st.budget_exhausted = true;

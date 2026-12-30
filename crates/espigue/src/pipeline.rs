@@ -1410,7 +1410,7 @@ async fn run_arxiv_lane_for_synthesize(
     let ask = |expression: String| async move {
         gateway
             .arxiv_searches
-            .get_or_fetch(&expression, || {
+            .get_or_fetch(&expression, limit, || {
                 gateway.call(Endpoint::ArxivSearch, || async {
                     client
                         .search_up_to(&expression, limit)
@@ -1508,7 +1508,7 @@ async fn run_s2_lane_for_synthesize(
     let mut errors: Vec<String> = Vec::new();
     let mut answers = Vec::new();
     for query in queries {
-        let answer = gateway.s2_searches.get_or_fetch(query, || {
+        let answer = gateway.s2_searches.get_or_fetch(query, limit, || {
             gateway.call(search::Endpoint::S2, || async {
                 s2_client.search_papers(query, limit).await.map_err(|e| e.into_retry_advice())
             })
