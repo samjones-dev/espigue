@@ -193,6 +193,10 @@ claims:
   node_refs:
   - arxiv:2601.23211_C5
   citation: (Rauba et al., 2026)
+# CORRECTION, 30 December 2026: this claim is wrong. The figure comes from
+# arxiv:2604.11477, not arxiv:2605.03310, and covers only the last 94 trading
+# days. The whole study (402 trading days) had a Sharpe ratio of 0.96 and a
+# return below its benchmark. Left as the tool wrote it.
 - text: A financial trading deployment achieved Sharpe ratio 2.06 over 20 months through economic penalties that enforced alignment in the absence of direct human oversight, indicating real-world consequence structures can substitute for active monitoring.
   agreement_level: null
   sources:
