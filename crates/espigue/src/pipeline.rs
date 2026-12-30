@@ -1674,6 +1674,14 @@ pub async fn run_review(
         );
     }
 
+    let pre_notices = PreNotices {
+        fusion: fusion_notice,
+        topicality: topicality_notice,
+        seed: seed_notice,
+        resumed: None,
+    };
+    store_notices(&checkpoint_store, &run_id, &pre_notices).await;
+
     run_engine_and_finish(
         ctx,
         &trimmed,
@@ -1682,11 +1690,7 @@ pub async fn run_review(
         &question_id,
         panel,
         ResumeState::default(),
-        PreNotices {
-            fusion: fusion_notice,
-            topicality: topicality_notice,
-            seed: seed_notice,
-        },
+        pre_notices,
         handler_start,
     )
     .await
@@ -1699,7 +1703,7 @@ pub async fn run_review(
 /// fails) — a flat list cannot reproduce the exact strings. Fresh runs fill
 /// these from the retrieval path; [`resume_review`] passes
 /// `PreNotices::default()` (the retrieval path is skipped on resume).
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct PreNotices {
     /// Three-lane fusion degradation (partial sources).
     fusion: Option<String>,
@@ -1707,6 +1711,42 @@ struct PreNotices {
     topicality: Option<String>,
     /// Seed-paper resolution failures.
     seed: Option<String>,
+    /// What a resumed run must say about its restart.
+    resumed: Option<String>,
+}
+
+/// Where the notices from before the engine are kept for a resume: beside the
+/// stage checkpoints, under a name of their own.
+const NOTICES_STAGE: &str = "notices";
+
+/// Keep the notices of the first start. A failure is logged and does not stop the
+/// run: a later resume then says that they were not kept.
+async fn store_notices(store: &SqliteCheckpointStore, run_id: &str, notices: &PreNotices) {
+    let saved = match serde_json::to_string(notices) {
+        Ok(json) => {
+            let version = orchestration::ttd::artifact::code_version();
+            let saved = store.save_stage(run_id, NOTICES_STAGE, &json, &version).await;
+            saved.map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = saved {
+        tracing::warn!(run_id = %run_id, error = %e, "synthesize: start notices not saved");
+    }
+}
+
+/// The notices of the first start, read back for a resume.
+///
+/// A run from before notices were stored has none. The files then say so,
+/// because "no notice" would read as "no loss".
+async fn stored_notices(store: &SqliteCheckpointStore, run_id: &str) -> PreNotices {
+    let stored = load_stage_lenient(store, run_id, NOTICES_STAGE).await;
+    stored.and_then(|cp| serde_json::from_str(&cp.payload).ok()).unwrap_or_else(|| PreNotices {
+        resumed: Some(
+            "this run was resumed, and any losses from its first search were not kept".to_string(),
+        ),
+        ..PreNotices::default()
+    })
 }
 
 /// Cap on engine degradation reasons shown verbatim in the notice; the rest
@@ -1837,6 +1877,7 @@ async fn run_engine_and_finish(
         fusion: fusion_notice,
         topicality: topicality_notice,
         seed: seed_notice,
+        resumed: resumed_notice,
     } = pre_notices;
 
     // Full-text coverage accounting (loud, F6).
@@ -2041,6 +2082,7 @@ async fn run_engine_and_finish(
     };
     let (degraded, notice) = fold_note(degraded, notice, topicality_notice);
     let (degraded, notice) = fold_note(degraded, notice, seed_notice);
+    let (degraded, notice) = fold_note(degraded, notice, resumed_notice);
     let (degraded, notice) = fold_note(degraded, notice, leftover_ids_note(&leftover_ids));
 
     let (synthesis_yaml, review_markdown) = match &published {
@@ -2276,7 +2318,10 @@ pub async fn resume_review(run_id: &str, ctx: &LitContext) -> anyhow::Result<Rev
         "resume: run restored — re-entering engine with completed stages skipped"
     );
 
-    let mut result = run_engine_and_finish(
+    let mut pre_notices = stored_notices(&store, run_id).await;
+    pre_notices.resumed = fold_reason(pre_notices.resumed, version_note);
+
+    run_engine_and_finish(
         ctx,
         &record.question,
         &opts,
@@ -2284,19 +2329,10 @@ pub async fn resume_review(run_id: &str, ctx: &LitContext) -> anyhow::Result<Rev
         &record.question_id,
         panel,
         resume,
-        PreNotices::default(),
+        pre_notices,
         handler_start,
     )
-    .await?;
-
-    if let Some(note) = version_note {
-        result.notice = if result.notice.is_empty() {
-            note
-        } else {
-            format!("{}; {note}", result.notice)
-        };
-    }
-    Ok(result)
+    .await
 }
 
 /// Finalise a successful run: mark `synthesis_runs.status = "complete"` and
@@ -2432,6 +2468,25 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// Losses from before the engine survive a restart, and a run that never
+    /// stored them says so.
+    #[tokio::test]
+    async fn a_resumed_run_still_reports_its_first_losses() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        search::lit_migrate(&pool, 8).await.unwrap();
+        let store = SqliteCheckpointStore::new(pool);
+        let first = PreNotices { fusion: Some("S2 search failed".into()), ..PreNotices::default() };
+        store_notices(&store, "new", &first).await;
+
+        let r = publish(stored_notices(&store, "new").await, ONE_CLAIM).await;
+        assert!(r.degraded && r.review_markdown.contains("S2 search failed"), "{}", r.notice);
+
+        let r = publish(stored_notices(&store, "old").await, ONE_CLAIM).await;
+        for file in [&r.review_markdown, &r.synthesis_yaml] {
+            assert!(file.contains("losses from its first search were not kept"), "{file}");
+        }
     }
 
     const ONE_CLAIM: &str = "- text: It helps.
