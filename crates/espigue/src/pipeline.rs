@@ -193,8 +193,8 @@ pub struct ReviewResult {
     pub graph_markdown: String,
     /// Generated run identifier (UUID).
     pub run_id: String,
-    /// Deduped rows written to `synthesis_bibliography` for this run.
-    pub bib_count: usize,
+    /// Papers this run took passages from. `None` when they could not be counted.
+    pub papers_collected: Option<usize>,
     /// Claim and paper pairs with a checked quote, out of all such pairs.
     pub quoted_citations: (usize, usize),
     /// Final narrative text (empty on degraded paths that never synthesised).
@@ -1499,7 +1499,7 @@ pub async fn run_review(
                 review_markdown: String::new(),
                 graph_markdown: String::new(),
                 run_id,
-                bib_count: 0,
+                papers_collected: Some(0),
                 quoted_citations: (0, 0),
                 narrative: String::new(),
                 degraded: true,
@@ -1579,7 +1579,7 @@ pub async fn run_review(
                 review_markdown: String::new(),
                 graph_markdown: String::new(),
                 run_id,
-                bib_count: 0,
+                papers_collected: Some(0),
                 quoted_citations: (0, 0),
                 narrative: String::new(),
                 degraded: true,
@@ -1614,7 +1614,7 @@ pub async fn run_review(
                 review_markdown: String::new(),
                 graph_markdown: String::new(),
                 run_id,
-                bib_count: 0,
+                papers_collected: Some(0),
                 quoted_citations: (0, 0),
                 narrative: String::new(),
                 degraded: true,
@@ -1641,7 +1641,7 @@ pub async fn run_review(
             review_markdown: String::new(),
             graph_markdown: String::new(),
             run_id,
-            bib_count: 0,
+            papers_collected: Some(0),
             quoted_citations: (0, 0),
             narrative: String::new(),
             degraded: true,
@@ -1743,7 +1743,7 @@ fn review_header(
     opts: &ReviewOptions,
     run_id: &str,
     top_k: usize,
-    papers_collected: usize,
+    papers_collected: Option<usize>,
     degraded: bool,
     notice: &str,
 ) -> ReviewHeader {
@@ -2010,24 +2010,18 @@ async fn run_engine_and_finish(
         }
     };
 
-    // Count bibliography rows for this run_id.
-    let bib_count: usize = match sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM synthesis_bibliography WHERE run_id = ?",
+    // Count the papers behind this run. The table has a row for each passage.
+    let papers_collected: Option<usize> = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(DISTINCT source_id) FROM synthesis_bibliography WHERE run_id = ?",
     )
     .bind(&run_id)
     .fetch_one(ctx.lit_pool.as_ref())
     .await
-    {
-        Ok(n) => n as usize,
-        Err(e) => {
-            tracing::warn!(
-                run_id = %run_id,
-                error = %e,
-                "synthesize: bibliography count query failed — reporting 0 (DB fault)"
-            );
-            0
-        }
-    };
+    .map(|n| n as usize)
+    .inspect_err(|e| {
+        tracing::warn!(run_id = %run_id, error = %e, "synthesize: paper count query failed");
+    })
+    .ok();
 
     // Compose the final notice.
     let (degraded, notice) = if run_degraded {
@@ -2052,7 +2046,7 @@ async fn run_engine_and_finish(
     let (synthesis_yaml, review_markdown) = match &published {
         None => (engine_yaml, String::new()),
         Some((synthesis, references)) => {
-            let header = review_header(question, opts, &run_id, top_k, bib_count, degraded, &notice);
+            let header = review_header(question, opts, &run_id, top_k, papers_collected, degraded, &notice);
             let yaml = match profile {
                 PromptProfile::V1Delphi => engine_yaml,
                 _ => emit_review(synthesis, &header, references).unwrap_or_else(|e| {
@@ -2072,7 +2066,7 @@ async fn run_engine_and_finish(
 
     tracing::info!(
         run_id = %run_id,
-        bib_count = bib_count,
+        papers_collected = ?papers_collected,
         degraded = degraded,
         duration_ms = handler_start.elapsed().as_millis() as u64,
         "synthesize: completed"
@@ -2094,7 +2088,7 @@ async fn run_engine_and_finish(
         review_markdown,
         graph_markdown,
         run_id,
-        bib_count,
+        papers_collected,
         quoted_citations,
         narrative,
         degraded,
@@ -2383,6 +2377,90 @@ mod tests {
         }
     }
 
+    /// A question answered from three papers, with every stage already done, so
+    /// that a run goes straight to publishing and calls no model.
+    async fn publish(pre_notices: PreNotices, synthesis: &str) -> ReviewResult {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let mut cfg = crate::context::ContextConfig::new(&db, "unused".into());
+        cfg.rerank_model = None;
+        let ctx = LitContext::open(cfg).await.unwrap();
+        for (id, name) in [("arxiv:p1", "Ann Lee"), ("arxiv:p2", "Bo Roy"), ("arxiv:p3", "Cy Fox")] {
+            sqlx::query(
+                "INSERT INTO papers (paper_id, source, title, url, year, authors, fetched_at) \
+                 VALUES (?, 'arxiv', 'A title', 'https://example.org/' || ?, 2024, ?, 'now')",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(format!("[\"{name}\"]"))
+            .execute(ctx.lit_pool.as_ref())
+            .await
+            .unwrap();
+        }
+        // Four passages from three papers.
+        for (i, id) in ["arxiv:p1", "arxiv:p1", "arxiv:p2", "arxiv:p3"].iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO synthesis_bibliography (run_id, source_id, expert_id, \
+                 quote_normalised, stage, denoise_step, added_at) \
+                 VALUES ('run-1', ?, ?, ?, 'graph', 0, 'now')",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(format!("passage {i}"))
+            .execute(ctx.lit_pool.as_ref())
+            .await
+            .unwrap();
+        }
+        let mut done = SynthesisArtifact::new("s", "r", "q", "small", "v3");
+        done.claims = serde_yaml::from_str(synthesis).unwrap();
+        let resume = ResumeState {
+            graph: Some(ArgumentationGraph::new("s", "r", "q", "small", "v3")),
+            synthesis: Some(done),
+            narrative: Some("## Introduction\n\nIt helps [C1].".to_string()),
+            ..ResumeState::default()
+        };
+        run_engine_and_finish(
+            &ctx,
+            "Does it help?",
+            &ReviewOptions { model: "small".into(), ..ReviewOptions::default() },
+            "run-1".to_string(),
+            "q-1",
+            Vec::new(),
+            resume,
+            pre_notices,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap()
+    }
+
+    const ONE_CLAIM: &str = "- text: It helps.
+  sources: ['arxiv:p1', 'arxiv:p2']
+  quotes:
+  - {source: 'arxiv:p1', text: It helps a great deal in every one of the tests, status: verified}
+";
+
+    /// What a run hands to the command line, from the real publishing code.
+    #[tokio::test]
+    async fn a_run_publishes_its_state_and_its_counts() {
+        let lost = PreNotices { fusion: Some("S2 search failed".into()), ..PreNotices::default() };
+        let r = publish(lost, ONE_CLAIM).await;
+        assert!(r.degraded);
+        assert_eq!(r.quoted_citations, (1, 2));
+
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&r.synthesis_yaml).unwrap();
+        assert_eq!(yaml["question"], "Does it help?");
+        assert_eq!(yaml["run"]["degraded"], true);
+        assert!(yaml["run"]["notice"].as_str().unwrap().contains("S2 search failed"));
+        assert_eq!(yaml["run"]["papers_collected"], 3);
+        assert_eq!(yaml["references"][1]["label"], "Roy, 2024");
+
+        assert!(r.review_markdown.starts_with("# Does it help?\n"), "{}", r.review_markdown);
+        for want in ["S2 search failed", "Papers: 3 collected, 2 cited.", "does not show that"] {
+            assert!(r.review_markdown.contains(want), "no {want:?} in {}", r.review_markdown);
+        }
+    }
+
     #[tokio::test]
     async fn paper_meta_says_which_papers_were_read_in_full() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -2417,14 +2495,14 @@ mod tests {
             merger_model: Some("large".into()),
             ..ReviewOptions::default()
         };
-        let h = review_header("Why?", &opts, "run-1", 7, 40, true, "a lane failed");
+        let h = review_header("Why?", &opts, "run-1", 7, Some(40), true, "a lane failed");
         assert_eq!((h.question.as_str(), h.run.id.as_str()), ("Why?", "run-1"));
         assert_eq!((h.models.draft.as_str(), h.models.merge.as_str()), ("small", "large"));
         assert_eq!((h.run.degraded, h.run.notice.as_str()), (true, "a lane failed"));
-        assert_eq!((h.run.settings.top_k, h.run.papers_collected), (7, 40));
+        assert_eq!((h.run.settings.top_k, h.run.papers_collected), (7, Some(40)));
 
         let one_model = ReviewOptions { merger_model: None, ..opts };
-        let h = review_header("Why?", &one_model, "run-1", 7, 40, false, "");
+        let h = review_header("Why?", &one_model, "run-1", 7, Some(40), false, "");
         assert_eq!(h.models.merge, "small");
     }
 

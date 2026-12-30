@@ -493,7 +493,9 @@ async fn run_resume_cmd(run_id: &str, cli: &Cli, ctx: &LitContext) -> anyhow::Re
 /// then finalise the run only once the files are safely on disk.
 async fn finish_review(cli: &Cli, ctx: &LitContext, result: &ReviewResult) -> anyhow::Result<u8> {
     println!("run_id:       {}", result.run_id);
-    println!("bibliography: {} sources", result.bib_count);
+    if let Some(n) = result.papers_collected {
+        println!("papers:       {n} collected");
+    }
 
     if result.synthesis_yaml.is_empty() {
         // Degraded to the point of no output: do NOT clobber a previous good
@@ -680,7 +682,7 @@ mod tests {
             review_markdown: "# question".to_string(),
             graph_markdown: "# graph".to_string(),
             run_id: "test-run".to_string(),
-            bib_count: 0,
+            papers_collected: Some(0),
             quoted_citations: (0, 0),
             narrative: String::new(),
             degraded,

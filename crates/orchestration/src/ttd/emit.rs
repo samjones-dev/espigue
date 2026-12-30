@@ -228,8 +228,9 @@ pub struct RunInfo {
     pub notice: String,
     /// Release of espigue that wrote the review.
     pub espigue_version: String,
-    /// Papers the run collected. The review cites only some of them.
-    pub papers_collected: usize,
+    /// Papers the run took passages from. The review cites only some of them.
+    /// Null when they could not be counted.
+    pub papers_collected: Option<usize>,
     pub settings: RunSettings,
 }
 
@@ -771,7 +772,7 @@ mod tests {
                 degraded: true,
                 notice: "one source failed".into(),
                 espigue_version: "0.0.0".into(),
-                papers_collected: 40,
+                papers_collected: Some(40),
                 settings: RunSettings {
                     profile: "v3/lit-review-long".into(),
                     scope: "corpus+web".into(),

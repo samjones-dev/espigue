@@ -216,6 +216,10 @@ fn trust_section(
         [rest @ .., last] => format!(" Findings {} and {last} have none.", rest.join(", ")),
     };
     let abstracts = references.iter().filter(|r| r.full_text == Some(false)).count();
+    let collected = match header.run.papers_collected {
+        Some(n) => n.to_string(),
+        None => "an unknown number".to_string(),
+    };
     let lines = [
         format!(
             "- Findings with a checked quote: {} of {total}. The passage was found word for word \
@@ -231,9 +235,8 @@ fn trust_section(
          finding reads it correctly, or that it backs every number in the finding."
             .to_string(),
         format!(
-            "- Papers: {} collected, {} cited. For {abstracts} of those cited, the run had only \
+            "- Papers: {collected} collected, {} cited. For {abstracts} of those cited, the run had only \
              the abstract.",
-            header.run.papers_collected,
             references.len(),
         ),
     ];
@@ -295,7 +298,7 @@ mod tests {
                 degraded: true,
                 notice: "⚠ Synthesis degraded: one source failed".into(),
                 espigue_version: "0.0.0".into(),
-                papers_collected: 40,
+                papers_collected: Some(40),
                 settings: RunSettings {
                     profile: "v3/lit-review-long".into(),
                     scope: "corpus+web".into(),
