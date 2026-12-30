@@ -6,9 +6,10 @@
 
 use score::review::Review;
 
-const MEASURES: [&str; 6] = [
+const MEASURES: [&str; 7] = [
     "claims",
     "claim-paper pairs",
+    "cited papers",
     "verified quotes",
     "off-topic quotes",
     "claims with on-topic quote %",
@@ -17,12 +18,12 @@ const MEASURES: [&str; 6] = [
 
 /// Each sample with its counts, in the order above. Shares are cut to whole
 /// numbers.
-const SAMPLES: &[(&str, [u32; 6])] = &[
-    ("communication-coordination", [20, 48, 21, 10, 40, 41]),
-    ("failure-robustness", [11, 25, 9, 4, 45, 36]),
-    ("negotiation-conflict", [15, 33, 13, 1, 80, 39]),
-    ("roles-specialization", [21, 27, 17, 1, 76, 62]),
-    ("shared-memory-state", [12, 24, 16, 1, 91, 62]),
+const SAMPLES: &[(&str, [u32; 7])] = &[
+    ("communication-coordination", [20, 48, 23, 21, 10, 40, 41]),
+    ("failure-robustness", [11, 25, 15, 9, 4, 45, 36]),
+    ("negotiation-conflict", [15, 33, 19, 13, 1, 80, 39]),
+    ("roles-specialization", [21, 27, 18, 17, 1, 76, 62]),
+    ("shared-memory-state", [12, 24, 18, 16, 1, 91, 62]),
 ];
 
 #[test]
@@ -34,7 +35,7 @@ fn the_public_samples_have_the_recorded_counts() {
         .count();
     assert_eq!(files, SAMPLES.len(), "every sample needs a row in SAMPLES");
 
-    let counted: Vec<(&str, [u32; 6])> = SAMPLES
+    let counted: Vec<(&str, [u32; 7])> = SAMPLES
         .iter()
         .map(|(name, _)| {
             let yaml = std::fs::read_to_string(format!("{folder}/{name}.synthesis.yaml")).unwrap();

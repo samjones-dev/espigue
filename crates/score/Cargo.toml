@@ -10,6 +10,8 @@ chrono = { workspace = true }
 regex = "1"
 serde = { workspace = true }
 serde_yaml = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
 rand = { workspace = true }

@@ -42,6 +42,7 @@ fn a_known_review_gets_the_known_counts() {
     for (name, want) in [
         ("claims", 3.0),
         ("claim-paper pairs", 4.0),
+        ("cited papers", 3.0),
         ("verified quotes", 3.0),
         // The thanks to reviewers, and the quote from a paper not cited.
         ("off-topic quotes", 2.0),
@@ -352,4 +353,55 @@ fn the_revision_is_measured_within_one_run() {
 
     // Two checks and no gate line: the log cannot say which came first.
     assert!(!scored(&[check(6), check(3)].concat()).contains("kept in revision"));
+}
+
+/// Paper one is held in full. Paper two has only an abstract. Paper three is
+/// labelled as indexed, but what is stored is its abstract and an error page.
+#[test]
+fn papers_and_pairs_are_split_by_the_text_that_is_stored() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = folder(root.path(), "aaaa0001", "q one");
+    assert!(!cli(&[&dir]).1.contains("abstract only"), "no database, no split");
+
+    let write = |name: &str, run: &str| {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(format!("{dir}/{name}"))
+            .create_if_missing(true);
+        let body = "x".repeat(3000);
+        let sql = format!(
+            "CREATE TABLE synthesis_runs (run_id TEXT);
+             CREATE TABLE papers (paper_id TEXT, fulltext_status TEXT);
+             CREATE TABLE lit_chunks (source_id TEXT, section TEXT, content TEXT, content_preview TEXT);
+             INSERT INTO synthesis_runs VALUES ('{run}');
+             INSERT INTO papers VALUES ('paper:one', 'none'), ('paper:three', 'indexed');
+             INSERT INTO lit_chunks VALUES
+               ('paper:one', 'Abstract', 'a', 'a'), ('paper:one', 'Method', '{body}', 'x'), ('paper:one', NULL, '{body}', 'x'),
+               ('paper:two', 'Abstract', '{body}{body}', 'x'),
+               ('paper:three', 'Abstract', 'a', 'a'), ('paper:three', 'Front', 'No content available', 'x');"
+        );
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+            sqlx::raw_sql(&sql).execute(&pool).await.unwrap();
+            pool.close().await;
+        });
+    };
+    write("run.db", "aaaa0001-22");
+    let (_, text) = cli(&[&dir]);
+    for line in [
+        "| cited papers | 3 |",
+        "| cited papers, abstract only | 2 |",
+        "| cited papers, full text | 1 |",
+        // Paper three has a verified quote, though an off-topic one.
+        "| abstract-only pairs, verified quote | 1 |",
+        "| abstract-only pairs, no verified quote | 1 |",
+        "| full-text pairs, verified quote | 1 |",
+        "| full-text pairs, no verified quote | 1 |",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+
+    std::fs::remove_file(format!("{dir}/run.db")).unwrap();
+    write("run.db", "bbbb0002-22");
+    let (_, text) = cli(&[&dir]);
+    assert!(text.contains("does not hold this run") && !text.contains("abstract only"), "{text}");
 }

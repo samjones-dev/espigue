@@ -1862,7 +1862,9 @@ dependencies = [
  "regex",
  "serde",
  "serde_yaml",
+ "sqlx",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
