@@ -409,6 +409,21 @@ mod tests {
         }
     }
 
+    /// Output recorded from Claude Code 2.1.358: one normal reply, and one call
+    /// without a login. Ids, paths, times and account details are removed.
+    #[tokio::test]
+    async fn recorded_cli_output_is_read_correctly() {
+        let (_dir, exec) = fake(&format!(
+            "cat >/dev/null; cat <<'EOF'\n{}EOF",
+            include_str!("testdata/claude_code_ok.jsonl")
+        ));
+        assert_eq!(run(&exec, "hi").await.unwrap(), "ready");
+
+        let (err, calls) = fails_with(include_str!("testdata/claude_code_nologin.jsonl")).await;
+        assert!(matches!(&err, AlzinaError::AccountRejected(m) if m.contains("Not logged in")), "{err:?}");
+        assert_eq!(calls, 1);
+    }
+
     /// A short server throttle is not the plan's limit, although its message
     /// names it. It retries, and then costs one call, not the run.
     #[tokio::test]
