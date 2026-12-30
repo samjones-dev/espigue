@@ -365,12 +365,11 @@ async fn silent_service_is_named_in_the_notice() {
     let (hits, notice, _) =
         run_fusion_with_live_queries(&r.ctx, "bees?", &queries, 10, RetrievalPolicy::Live).await;
     assert_eq!(hits.len(), 5);
-    let notice = notice.unwrap_or_default();
+    assert_eq!(notice.len(), 1, "{notice:?}");
     assert!(
-        notice.contains("Semantic Scholar found nothing for any of 2 queries"),
+        notice[0].starts_with("Semantic Scholar found nothing for any of 2 queries"),
         "{notice:?}"
     );
-    assert!(!notice.contains("arXiv"), "{notice:?}");
 }
 
 // ── #39: the local lane counts papers, not chunks ──────────────────────────
@@ -415,7 +414,7 @@ async fn long_paper_does_not_crowd_out_short_ones() {
     let got = ids(&hits);
     assert_eq!(got.len(), 10, "{got:?}");
     assert_eq!(got[0], "arxiv:long");
-    assert_eq!(notice, None);
+    assert!(notice.is_empty(), "{notice:?}");
 }
 
 // ── #40: relevance judges see titles ───────────────────────────────────────
@@ -588,8 +587,7 @@ async fn a_hanging_service_costs_the_limit_and_nothing_else() {
     let mut got = ids(&hits);
     got.sort();
     assert_eq!(got, ["arxiv:1001.00001", "s2:abc"]);
-    let notice = notice.unwrap();
-    assert!(notice.contains("arXiv search failed for 4 of 4 queries: no answer"), "{notice}");
+    assert_eq!(notice, ["the arXiv search failed, so papers it would have found may be missing"]);
     assert_eq!(r.ctx.gateway.snapshot().await.arxiv_calls, 1, "no slot spent after the limit");
 }
 
@@ -707,10 +705,9 @@ async fn lost_searches_are_counted_for_each_service() {
 #[test]
 fn a_lane_speaks_up_only_when_it_lost_more_than_half() {
     let errors = |n| vec!["429".to_string(); n];
-    assert_eq!(live_lane_notice("arXiv", 8, 20, &errors(4)), None);
-    let notice = live_lane_notice("arXiv", 8, 20, &errors(5)).unwrap();
-    assert_eq!(notice, "arXiv search failed for 5 of 8 queries: 429");
-    assert_eq!(live_lane_notice("arXiv", 1, 0, &errors(0)), None);
+    assert_eq!(live_lane_loss(8, 20, &errors(4)), None);
+    assert_eq!(live_lane_loss(8, 20, &errors(5)), Some(LaneLoss::Failed("429".into())));
+    assert_eq!(live_lane_loss(1, 0, &errors(0)), None);
 }
 
 // ── Branches that no other test noticed ────────────────────────────────────

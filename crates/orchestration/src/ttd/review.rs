@@ -33,20 +33,7 @@ pub fn render_review(
             header.run.id,
         ),
     ];
-    if !header.run.notice.is_empty() {
-        let total = match header.run.losses.len() {
-            0 => String::new(),
-            1 => "
->
-> This run reported 1 loss.".to_string(),
-            n => format!(
-                "
->
-> This run reported {n} losses. `run.losses` in `synthesis.yaml` lists them all."
-            ),
-        };
-        sections.push(format!("> {}{total}", one_line(&header.run.notice)));
-    }
+    sections.extend(losses_and_notes(&header.run.losses, &header.run.notes));
     sections.push(trust_section(synthesis, header, references));
     sections.push(findings_table(synthesis));
     sections.extend(open_questions(synthesis, references));
@@ -203,6 +190,33 @@ fn finding_in_full(n: usize, claim: &Claim, references: &[Reference]) -> String 
     parts.join("\n\n")
 }
 
+/// How many losses the first screen spells out.
+const LOSSES_SHOWN: usize = 3;
+
+/// What the run lost, and what else a reader should know, as one quoted block.
+fn losses_and_notes(losses: &[String], notes: &[String]) -> Option<String> {
+    let mut lines = Vec::new();
+    if !losses.is_empty() {
+        let shown = losses[..losses.len().min(LOSSES_SHOWN)].join("; ");
+        let more = match losses.len().saturating_sub(LOSSES_SHOWN) {
+            0 => String::new(),
+            n => format!("; and {n} more, listed under `run.losses` in `synthesis.yaml`"),
+        };
+        lines.push(format!("> ⚠ **Lost in this run ({}):** {}{more}.", losses.len(), one_line(&shown)));
+    }
+    if let Some((first, rest)) = notes.split_first() {
+        let mut text = one_line(first);
+        for note in rest {
+            let note = one_line(note);
+            let mut chars = note.chars();
+            let start: String = chars.next().into_iter().flat_map(char::to_uppercase).collect();
+            text += &format!(". {start}{}", chars.as_str());
+        }
+        lines.push(format!("> **Also note:** {text}."));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n>\n"))
+}
+
 /// What the reader can and cannot rely on, in counts.
 fn trust_section(
     synthesis: &SynthesisArtifact,
@@ -223,11 +237,16 @@ fn trust_section(
         [one] => format!(" Finding {one} has none."),
         [rest @ .., last] => format!(" Findings {} and {last} have none.", rest.join(", ")),
     };
-    let unknown = match references.iter().filter(|r| r.full_text.is_none()).count() {
+    // A cited id with no stored paper has no title and no text. The notes name it.
+    let held = |full: Option<bool>| {
+        references.iter().filter(|r| r.title.is_some() && r.full_text == full).count()
+    };
+    let (full, abstracts, unknown) = (held(Some(true)), held(Some(false)), held(None));
+    let cited = full + abstracts + unknown;
+    let unknown = match unknown {
         0 => String::new(),
         n => format!(" For {n} it is not known what the run had."),
     };
-    let abstracts = references.iter().filter(|r| r.full_text == Some(false)).count();
     let collected = match header.run.papers_collected {
         Some(n) => n.to_string(),
         None => "an unknown number".to_string(),
@@ -254,13 +273,12 @@ fn trust_section(
             "- {UNQUOTED_FIGURE_MARK} in the text: the sentence has a figure that is in none of \
              the checked quotes for its findings. Look it up before you use it."
         ),
-        "- No mark in the text: a quote exists. It does not mean that the quote backs the \
-         sentence."
+        "- No mark in the text does not mean checked. A sentence with no citation was not checked \
+         at all, even if it has a figure."
             .to_string(),
         format!(
-            "- Papers: {collected} collected, {} cited. For {abstracts} of those cited, the run \
-             had only the abstract.{unknown}",
-            references.len(),
+            "- Papers: {collected} found in all searches, {cited} of them cited. Of those {cited}, \
+             the run had the full text of {full} and only the abstract of {abstracts}.{unknown}"
         ),
     ];
     format!("## How far to trust this review\n\n{}", lines.join("\n"))
@@ -327,7 +345,10 @@ mod tests {
                 id: "run-1".into(),
                 degraded: true,
                 notice: "⚠ Synthesis degraded: one source failed".into(),
-                losses: vec!["one source failed".into(), "one draft failed".into()],
+                losses: ["one source failed", "draft 1 failed", "draft 2 failed", "draft 3 failed"]
+                    .map(String::from)
+                    .into(),
+                notes: vec!["one thing".into(), "another thing".into()],
                 espigue_version: "0.0.0".into(),
                 papers_collected: Some(40),
                 settings: RunSettings {
@@ -360,14 +381,16 @@ mod tests {
         let (top, prose) = review.split_once("## Introduction").unwrap();
         for want in [
             "Drafts: small. Final text: large. Run: `run-1`.",
-            "> ⚠ Synthesis degraded: one source failed
->
-> This run reported 2 losses.",
+            "> ⚠ **Lost in this run (4):** one source failed; draft 1 failed; draft 2 failed; and 1 \
+             more, listed under `run.losses` in `synthesis.yaml`.\n>\n\
+             > **Also note:** one thing. Another thing.",
             "## How far to trust this review\n\n- A checked quote may not support its finding.",
             "Findings with a checked quote: 1 of 2.",
             "Finding 2 has none.",
+            "No mark in the text does not mean checked. A sentence with no citation",
             "Citations with a checked quote: 1 of 3.",
-            "Papers: 40 collected, 2 cited. For 1 of those",
+            "Papers: 40 found in all searches, 2 of them cited. Of those 2, the run had the full text \
+             of 1 and only the abstract of 1.",
         ] {
             assert!(top.contains(want), "missing {want:?} in {top}");
         }

@@ -124,14 +124,6 @@ fn topicality_enabled() -> bool {
         .unwrap_or(true)
 }
 
-/// Fold two optional degradation reasons with `"; "`.
-fn fold_reason(a: Option<String>, b: Option<String>) -> Option<String> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-        (a, b) => a.or(b),
-    }
-}
-
 // ── Public surface ──────────────────────────────────────────────────────────
 
 /// Retrieval scope for a review run.
@@ -195,7 +187,7 @@ pub struct ReviewResult {
     pub graph_markdown: String,
     /// Generated run identifier (UUID).
     pub run_id: String,
-    /// Papers this run took passages from. `None` when they could not be counted.
+    /// Papers found in all of this run's searches. `None` when they could not be counted.
     pub papers_collected: Option<usize>,
     /// Claim and paper pairs with a checked quote, out of all such pairs.
     pub quoted_citations: (usize, usize),
@@ -755,7 +747,7 @@ async fn run_three_lane_fusion(
     query: &str,
     top_k: usize,
     policy: RetrievalPolicy,
-) -> (Vec<FusedHit>, Option<String>, Vec<tokio::task::JoinHandle<()>>) {
+) -> (Vec<FusedHit>, Vec<String>, Vec<tokio::task::JoinHandle<()>>) {
     run_fusion_with_live_queries(ctx, query, &[query.to_string()], top_k, policy).await
 }
 
@@ -770,7 +762,7 @@ async fn run_fusion_with_live_queries(
     live_queries: &[String],
     top_k: usize,
     policy: RetrievalPolicy,
-) -> (Vec<FusedHit>, Option<String>, Vec<tokio::task::JoinHandle<()>>) {
+) -> (Vec<FusedHit>, Vec<String>, Vec<tokio::task::JoinHandle<()>>) {
     let lit_store = &ctx.lit_store;
     let s2_client = &ctx.s2_client;
     let embedder = &ctx.embedder;
@@ -786,7 +778,8 @@ async fn run_fusion_with_live_queries(
         Err(e) => {
             let reason = format!("query embedding failed: {e}");
             tracing::warn!(query = %query, error = %e, "synthesize: query embed failed");
-            return (vec![], Some(reason), vec![]);
+            let loss = lost("the first search could not start", &reason, "so it found no papers");
+            return (vec![], vec![loss], vec![]);
         }
     };
     tracing::info!(
@@ -890,18 +883,8 @@ async fn run_fusion_with_live_queries(
         "ttd_perf: fusion internal hybrid lane"
     );
 
-    // Fold lane degradation reasons.
-    let lane_degraded: Option<String> = [arxiv_degraded, s2_degraded, internal_degraded]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("; ")
-        .into();
-    let lane_degraded = if lane_degraded.as_deref() == Some("") {
-        None
-    } else {
-        lane_degraded
-    };
+    // One entry for each loss, in our own words.
+    let mut losses = lane_losses(arxiv_degraded, s2_degraded, internal_degraded);
 
     // Three-lane RRF fusion.
     let fused = search::fuse_rrf_three_lane(
@@ -910,7 +893,8 @@ async fn run_fusion_with_live_queries(
         &s2_hits,
         search::RRF_K_DEFAULT,
     );
-    let (mut fused, mut degradation_reason) = search::gate_fused(fused, lane_degraded);
+    let (mut fused, gate_reason) = search::gate_fused(fused, None);
+    losses.extend(gate_reason);
 
     // ── Lever B: cross-encoder rerank (reorder + drop floor) ──────────────────
     let mut reranked = false;
@@ -925,7 +909,7 @@ async fn run_fusion_with_live_queries(
                             search::apply_rerank(fused, &scores, reranker.min_score);
                         fused = reordered;
                         reranked = true;
-                        degradation_reason = fold_reason(degradation_reason, rerank_reason);
+                        losses.extend(rerank_reason);
                         tracing::info!(
                             target: "ttd_perf",
                             n_after = fused.len(),
@@ -939,10 +923,11 @@ async fn run_fusion_with_live_queries(
                             error = %e,
                             "rerank failed — ordering by similarity (loud-degrade)"
                         );
-                        degradation_reason = fold_reason(
-                            degradation_reason,
-                            Some(format!("cross-encoder reranker unavailable: {e}")),
-                        );
+                        losses.push(lost(
+                            "the reranker failed",
+                            &e.to_string(),
+                            "so the search alone set the order of the first papers",
+                        ));
                     }
                 }
             }
@@ -964,20 +949,20 @@ async fn run_fusion_with_live_queries(
     tracing::info!(
         target: "ttd_perf",
         n_fused = fused.len(),
-        degraded = degradation_reason.is_some(),
+        degraded = !losses.is_empty(),
         duration_ms = fusion_start.elapsed().as_millis() as u64,
         "ttd_perf: three-lane fusion complete"
     );
 
     // A3 contract: LocalOnly means no search, no gateway acquire, no ingest.
     if policy == RetrievalPolicy::LocalOnly {
-        return (fused, degradation_reason, vec![]);
+        return (fused, losses, vec![]);
     }
 
     // ── Background full-text promotion (top-k hits) ───────────────────────────
     let promotion_handles = spawn_fulltext_promotion(ctx, &fused);
 
-    (fused, degradation_reason, promotion_handles)
+    (fused, losses, promotion_handles)
 }
 
 /// Spawn background full-text promotion for each hit: ar5iv HTML for `arxiv:*`,
@@ -1410,29 +1395,26 @@ fn any_of(parts: &[&str]) -> String {
     }
 }
 
+/// What a live lane lost.
+#[derive(Debug, PartialEq)]
+enum LaneLoss {
+    /// Searches failed. Holds the first error as it came.
+    Failed(String),
+    /// Every one of this many queries was answered, and none matched a paper.
+    NoMatch(usize),
+}
+
 /// What a live lane says about its losses, or `None` when they are few.
 ///
 /// One query with no match is an ordinary answer. Several queries that all
 /// match nothing mean the service or the queries are at fault. When half or
 /// more were answered, the count at the end of the run is enough: see
 /// [`lost_searches`].
-fn live_lane_notice(
-    service: &str,
-    n_queries: usize,
-    n_papers: usize,
-    errors: &[String],
-) -> Option<String> {
+fn live_lane_loss(n_queries: usize, n_papers: usize, errors: &[String]) -> Option<LaneLoss> {
     match errors {
-        [] if n_papers == 0 && n_queries > 1 => {
-            Some(format!("{service} found nothing for any of {n_queries} queries"))
-        }
-        lost if lost.len() * 2 <= n_queries => None,
-        [] => None,
-        [first, ..] if n_queries == 1 => Some(format!("{service} search failed: {first}")),
-        [first, ..] => Some(format!(
-            "{service} search failed for {} of {n_queries} queries: {first}",
-            errors.len()
-        )),
+        [] if n_papers == 0 && n_queries > 1 => Some(LaneLoss::NoMatch(n_queries)),
+        [first, ..] if errors.len() * 2 > n_queries => Some(LaneLoss::Failed(first.clone())),
+        _ => None,
     }
 }
 
@@ -1473,7 +1455,7 @@ async fn run_arxiv_lane_for_synthesize(
     deadline: tokio::time::Instant,
     client: &search::ArxivClient,
     gateway: &Arc<search::LitGateway>,
-) -> (Vec<search::ArxivHit>, Vec<Fetched>, Option<String>) {
+) -> (Vec<search::ArxivHit>, Vec<Fetched>, Option<LaneLoss>) {
     use search::Endpoint;
 
     // Live probes 2026-07-02/03: this call was single-shot — one transport
@@ -1541,7 +1523,7 @@ async fn run_arxiv_lane_for_synthesize(
     for i in 0..queries.len() {
         gateway.record_search(Endpoint::ArxivSearch, i >= errors.len());
     }
-    let notice = live_lane_notice("arXiv", queries.len(), arxiv_results.len(), &errors);
+    let notice = live_lane_loss(queries.len(), arxiv_results.len(), &errors);
     tracing::info!(
         target: "ttd_perf",
         n_results = arxiv_results.len(),
@@ -1573,7 +1555,7 @@ async fn run_s2_lane_for_synthesize(
     deadline: tokio::time::Instant,
     s2_client: &search::S2Client,
     gateway: &Arc<search::LitGateway>,
-) -> (Vec<search::S2Hit>, Vec<Fetched>, Option<String>) {
+) -> (Vec<search::S2Hit>, Vec<Fetched>, Option<LaneLoss>) {
     // No key means no live traffic. Do not spend paced slots to learn that.
     if !s2_client.is_enabled() {
         return (vec![], vec![], None);
@@ -1600,7 +1582,7 @@ async fn run_s2_lane_for_synthesize(
         }
     }
     let papers = search::merge_ranked(answers, |p| p.s2_id.clone());
-    let notice = live_lane_notice("Semantic Scholar", queries.len(), papers.len(), &errors);
+    let notice = live_lane_loss(queries.len(), papers.len(), &errors);
 
     let hits = papers
         .iter()
@@ -1669,31 +1651,51 @@ async fn fetch_paper_meta(
     map
 }
 
-/// Names to publish for papers added from disk: `(stored id, public id)`.
+/// What to publish in place of each private name of a file added from disk:
+/// `(private text, public text)`, longest first, so that no name is replaced
+/// inside a longer one.
 ///
 /// A stored id holds the path below the folder that was added, such as
-/// `local:Client/2026/plan.pdf`. Folder names are private, so only the file name
-/// goes out. Files that share a name are numbered. Longest ids come first, so
-/// that no id is replaced inside a longer one.
-async fn public_local_ids(pool: &sqlx::SqlitePool) -> anyhow::Result<Vec<(String, String)>> {
-    let stored: Vec<String> =
-        sqlx::query_scalar("SELECT paper_id FROM papers WHERE source = 'local' ORDER BY paper_id")
+/// `local:Client/2026/plan.pdf`, and the link is the whole path. Only the file
+/// name goes out. Files that share a name are numbered. A model may also write
+/// the path without `local:`, or cite (`named`) an id that is not in the store.
+async fn public_local_ids(
+    pool: &sqlx::SqlitePool,
+    named: Vec<String>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let stored: Vec<(String, String)> =
+        sqlx::query_as("SELECT paper_id, url FROM papers WHERE source = 'local' ORDER BY paper_id")
             .fetch_all(pool)
             .await?;
+    let known: std::collections::BTreeSet<String> = stored.iter().map(|(id, _)| id.clone()).collect();
+    let unknown = named.into_iter().filter(|id| id.starts_with("local:") && !known.contains(id));
+    let mut files = stored.clone();
+    files.extend(unknown.map(|id| (id, String::new())));
+
+    let in_folder = |text: &str| text.contains(['/', '\\']);
     let mut used: std::collections::BTreeSet<String> =
-        stored.iter().filter(|id| !id.contains(['/', '\\'])).cloned().collect();
-    let mut ids = Vec::new();
-    for id in stored.into_iter().filter(|id| id.contains(['/', '\\'])) {
-        let name = id.rsplit(['/', '\\']).next().unwrap_or_default();
-        let public = (1..)
-            .map(|n| if n == 1 { format!("local:{name}") } else { format!("local:{name} ({n})") })
-            .find(|candidate| !used.contains(candidate))
-            .expect("numbers do not run out");
-        used.insert(public.clone());
-        ids.push((id, public));
+        files.iter().filter(|(id, _)| !in_folder(id)).map(|(id, _)| id.clone()).collect();
+    let mut names: std::collections::BTreeMap<String, String> = Default::default();
+    for (id, url) in files {
+        let mut public = id.clone();
+        if in_folder(&id) && !names.contains_key(&id) {
+            let name = id.rsplit(['/', '\\']).next().unwrap_or_default();
+            public = (1..)
+                .map(|n| if n == 1 { format!("local:{name}") } else { format!("local:{name} ({n})") })
+                .find(|candidate| !used.contains(candidate))
+                .expect("numbers do not run out");
+            used.insert(public.clone());
+            let bare = public.trim_start_matches("local:").to_string();
+            names.insert(id.trim_start_matches("local:").to_string(), bare);
+            names.insert(id, public.clone());
+        }
+        if in_folder(&url) {
+            names.insert(url, public.trim_start_matches("local:").to_string());
+        }
     }
-    ids.sort_by_key(|(id, _)| std::cmp::Reverse(id.len()));
-    Ok(ids)
+    let mut names: Vec<(String, String)> = names.into_iter().collect();
+    names.sort_by_key(|(private, _)| std::cmp::Reverse(private.len()));
+    Ok(names)
 }
 
 fn replace_ids(text: &str, ids: &[(String, String)]) -> String {
@@ -1782,10 +1784,9 @@ pub async fn run_review(
             None
         } else {
             Some(format!(
-                "{} of {} seed paper(s) unresolved: {}",
+                "{} of the {} seed papers could not be found, and the log says which",
                 failures.len(),
                 opts.seed_papers.len(),
-                failures.join("; ")
             ))
         };
 
@@ -1824,13 +1825,13 @@ pub async fn run_review(
             await_promotions(handles, &run_id).await;
         }
 
-        (seed_hits, None, None, seed_note)
+        (seed_hits, Vec::new(), None, seed_note)
     } else {
         // Stage 0: citation-graph exploration (S2-driven). Skipped under
         // corpus-only (no web), and a cheap no-op when S2 is disabled (enrich
         // returns empty). Its short queries also drive the first live search.
         let mut live_queries = vec![trimmed.clone()];
-        let mut query_notice = None;
+        let mut losses = Vec::new();
         if opts.scope == Scope::CorpusPlusWeb {
             let stage0_start = std::time::Instant::now();
             let explore_cfg = search::ExploreConfig::from_env();
@@ -1839,8 +1840,8 @@ pub async fn run_review(
                 Err(e) => return Ok(refused_before_review(run_id, &e)),
             };
             if live_queries == [trimmed.clone()] {
-                query_notice = Some(
-                    "the question was not split into short queries — live search used it whole"
+                losses.push(
+                    "the question was not split into short queries, so live search used it whole"
                         .to_string(),
                 );
             }
@@ -1876,9 +1877,10 @@ pub async fn run_review(
         }
 
         // Call site 1: initial-panel fusion (policy set by scope).
-        let (fused_hits, fusion_notice, promotion_handles) =
+        let (fused_hits, fusion_losses, promotion_handles) =
             run_fusion_with_live_queries(ctx, &trimmed, &live_queries, top_k, live_policy).await;
-        let fusion_notice = fold_reason(query_notice, fusion_notice);
+        losses.extend(fusion_losses);
+        let fusion_notice = losses;
         tracing::info!(
             target: "ttd_perf",
             run_id = %run_id,
@@ -1889,7 +1891,7 @@ pub async fn run_review(
 
         if fused_hits.is_empty() {
             let notice =
-                fusion_notice.unwrap_or_else(|| "no sources returned by three-lane fusion".into());
+                if fusion_notice.is_empty() { "the first search found no papers".into() } else { fusion_notice.join("; ") };
             let notice_msg = format!(
                 "⚠ Synthesis degraded: {notice}. No panel built — returning empty synthesis."
             );
@@ -1925,7 +1927,9 @@ pub async fn run_review(
         // The gate speaks when it drops papers. When it speaks and dropped none, it
         // failed, and off-topic papers may have come through: that is a loss.
         if fused_hits.len() == n_found {
-            gate_failure = topicality_notice;
+            gate_failure = topicality_notice.map(|raw| {
+                lost("the check for off-topic papers did not work", &raw, "with all sources kept")
+            });
             (fused_hits, fusion_notice, None, None)
         } else {
             (fused_hits, fusion_notice, topicality_notice, None)
@@ -2012,6 +2016,7 @@ pub async fn run_review(
         topicality: topicality_notice,
         seed: seed_notice,
         resumed: None,
+        version: None,
     };
     store_notices(&checkpoint_store, &run_id, &pre_notices).await;
 
@@ -2038,8 +2043,8 @@ pub async fn run_review(
 /// `PreNotices::default()` (the retrieval path is skipped on resume).
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct PreNotices {
-    /// Three-lane fusion degradation (partial sources).
-    fusion: Option<String>,
+    /// What the first search lost, one entry each.
+    fusion: Vec<String>,
     /// The topicality gate failed, so nothing was screened out.
     gate_failure: Option<String>,
     /// Topicality-gate outcome worth surfacing.
@@ -2048,6 +2053,8 @@ struct PreNotices {
     seed: Option<String>,
     /// What a resumed run must say about its restart.
     resumed: Option<String>,
+    /// The checkpoints came from another version of the code.
+    version: Option<String>,
 }
 
 /// Where the notices from before the engine are kept for a resume: beside the
@@ -2129,6 +2136,7 @@ fn review_header(
             degraded,
             notice: notice.to_string(),
             losses: Vec::new(),
+            notes: Vec::new(),
             espigue_version: env!("CARGO_PKG_VERSION").to_string(),
             papers_collected,
             settings: RunSettings {
@@ -2146,11 +2154,63 @@ fn review_header(
     }
 }
 
-/// Longest reason that goes into the notice and the files, in characters.
+/// One loss in our own words: what failed, the HTTP status if there was one, and
+/// what that means for the review.
+///
+/// `raw` is the error as it came. It can hold a provider's reply, an account
+/// name or a path, so only the log gets it.
+fn lost(what: &str, raw: &str, so: &str) -> String {
+    tracing::warn!(loss = what, raw, "synthesize: the review lost something");
+    format!("{what}{}, {so}", http_status(raw))
+}
+
+/// " (HTTP 429)" when an error names a status, else nothing.
+fn http_status(raw: &str) -> String {
+    raw.split("HTTP ")
+        .skip(1)
+        .filter_map(|after| after.get(..3))
+        .find(|code| code.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(String::new(), |code| format!(" (HTTP {code})"))
+}
+
+/// What the three searches lost, one entry each.
+fn lane_losses(
+    arxiv: Option<LaneLoss>,
+    s2: Option<LaneLoss>,
+    local: Option<String>,
+) -> Vec<String> {
+    let so = "so papers it would have found may be missing";
+    let mut losses = Vec::new();
+    for (service, loss) in [("arXiv", arxiv), ("Semantic Scholar", s2)] {
+        losses.extend(loss.map(|loss| match loss {
+            LaneLoss::Failed(raw) => lost(&format!("the {service} search failed"), &raw, so),
+            LaneLoss::NoMatch(n) => format!(
+                "{service} found nothing for any of {n} queries, so papers on the question may \
+                 be missing"
+            ),
+        }));
+    }
+    losses.extend(local.map(|raw| lost("the search of the local store failed", &raw, so)));
+    losses
+}
+
+/// A loss from inside the engine. Its messages are "our words: the error", so
+/// the part before the colon is ours, and the rest stays in the log.
+fn engine_loss(raw: &str) -> String {
+    let ours = raw.split(':').next().unwrap_or_default().trim();
+    if ours.len() == raw.len() {
+        return raw.to_string();
+    }
+    tracing::warn!(raw, "synthesize: the review lost something");
+    format!("{ours}{}", http_status(raw))
+}
+
+/// Longest cause in the notice of a failed run, in characters.
 const MAX_REASON_CHARS: usize = 200;
 
-/// The start of a reason, on one line: up to a JSON or HTML body, or to
-/// [`MAX_REASON_CHARS`].
+/// The start of an error, on one line: up to a JSON or HTML body, or to
+/// [`MAX_REASON_CHARS`]. Only for the notice of a failed run, which goes to the
+/// person who started it. Nothing from it is published.
 fn short_reason(reason: &str) -> String {
     let line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
     let body = line.find(['{', '<']).unwrap_or(line.len());
@@ -2161,7 +2221,7 @@ fn short_reason(reason: &str) -> String {
 
 /// Every loss of a run once, in the order the notice gives them.
 fn all_losses(
-    fusion: &Option<String>,
+    fusion: &[String],
     engine: &[String],
     coverage: &Option<String>,
 ) -> Vec<String> {
@@ -2223,7 +2283,11 @@ fn gap_contexts(hits: Vec<FusedHit>) -> (Vec<orchestration::ttd::stages::Retriev
 /// A panel with no full text at all is a degradation and has its own notice.
 fn partial_coverage_note(n_fulltext: usize, n_experts: usize) -> Option<String> {
     (n_fulltext > 0 && n_fulltext < n_experts).then(|| {
-        format!("{n_fulltext} of {n_experts} papers read in full, the rest from their abstracts")
+        format!(
+            "the first search chose {n_experts} papers, and the run had the full text of {n_fulltext} \
+             and only the abstract of {}",
+            n_experts - n_fulltext
+        )
     })
 }
 
@@ -2247,7 +2311,14 @@ fn unsearchable_abstracts_note(n: usize) -> Option<String> {
 /// Note for internal ids left in running prose, or `None` when there are none.
 fn leftover_ids_note(ids: &[String]) -> Option<String> {
     (!ids.is_empty()).then(|| {
-        format!("the prose still holds internal labels with no meaning to a reader: {}", ids.join(", "))
+        match ids {
+            [one] => format!("the label {one} in the text is internal and means nothing to a reader"),
+            [rest @ .., last] => format!(
+                "the labels {} and {last} in the text are internal and mean nothing to a reader",
+                rest.join(", ")
+            ),
+            [] => String::new(),
+        }
     })
 }
 
@@ -2313,6 +2384,7 @@ async fn run_engine_and_finish(
         topicality: topicality_notice,
         seed: seed_notice,
         resumed: resumed_notice,
+        version: version_note,
     } = pre_notices;
 
     match search::text_held_in_store(ctx.lit_pool.as_ref()).await {
@@ -2394,7 +2466,7 @@ async fn run_engine_and_finish(
                             "synthesize: per-gap retrieval timed out after 180s — \
                              degrading to empty retrieval for this gap"
                         );
-                        (Vec::new(), None, Vec::new())
+                        (Vec::new(), Vec::new(), Vec::new())
                     }
                 };
                 let found: Vec<String> = hits.iter().map(|h| h.source_id.clone()).collect();
@@ -2487,7 +2559,11 @@ async fn run_engine_and_finish(
                 .map(|q| (q.source.clone(), q.status.as_deref() == Some("verified")))
                 .collect();
             log_text_held(ctx.lit_pool.as_ref(), &run_id, "review", &cited, Some(&quotes)).await;
-            let public_ids = public_local_ids(ctx.lit_pool.as_ref()).await?;
+            let claims = &result.synthesis.claims;
+            let named = claims.iter().flat_map(|c| {
+                c.sources.iter().chain(c.quotes.iter().map(|q| &q.source)).cloned()
+            });
+            let public_ids = public_local_ids(ctx.lit_pool.as_ref(), named.collect()).await?;
             let graph_markdown = replace_ids(&result.graph.to_markdown(), &public_ids);
             let narrative = result.synthesis.narrative.clone();
             let mut cited: Vec<String> = Vec::new();
@@ -2533,32 +2609,26 @@ async fn run_engine_and_finish(
         }
     };
 
-    // Count the papers behind this run. The table has a row for each passage.
-    let papers_collected: Option<usize> = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(DISTINCT source_id) FROM synthesis_bibliography WHERE run_id = ?",
+    // Every paper the run found: those its first search chose, and those it took a
+    // passage from. The table has a row for each passage.
+    let papers_collected: Option<usize> = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT source_id FROM synthesis_bibliography WHERE run_id = ?",
     )
     .bind(&run_id)
-    .fetch_one(ctx.lit_pool.as_ref())
+    .fetch_all(ctx.lit_pool.as_ref())
     .await
-    .map(|n| n as usize)
+    .map(|ids| {
+        let chosen = panel.iter().map(|expert| expert.expert_id.as_str().to_string());
+        ids.into_iter().chain(chosen).collect::<std::collections::BTreeSet<_>>().len()
+    })
     .inspect_err(|e| {
         tracing::warn!(run_id = %run_id, error = %e, "synthesize: paper count query failed");
     })
     .ok();
 
     // The gate runs before the engine, so its failure comes first.
-    engine_degradations.splice(0..0, gate_failure);
-
-    // An error can carry a provider's whole reply. The log keeps it. The notice
-    // and the files get the start.
-    for reason in fusion_notice.iter().chain(&engine_degradations) {
-        if short_reason(reason) != *reason {
-            tracing::warn!(run_id = %run_id, reason = %reason, "synthesize: loss shortened in the files");
-        }
-    }
-    let fusion_notice = fusion_notice.map(|reason| short_reason(&reason));
     let engine_degradations: Vec<String> =
-        engine_degradations.iter().map(|reason| short_reason(reason)).collect();
+        gate_failure.into_iter().chain(engine_degradations.iter().map(|raw| engine_loss(raw))).collect();
 
     // Every loss, for the YAML. The notice names only the first few.
     let losses = all_losses(&fusion_notice, &engine_degradations, &coverage_notice);
@@ -2566,8 +2636,8 @@ async fn run_engine_and_finish(
     // Compose the final notice.
     let (degraded, notice) = if run_degraded {
         (true, run_notice.clone())
-    } else if let Some(ref fusion_n) = fusion_notice {
-        (true, format!("⚠ Synthesis degraded (partial sources): {fusion_n}"))
+    } else if !fusion_notice.is_empty() {
+        (true, format!("⚠ Synthesis degraded (partial sources): {}", fusion_notice.join("; ")))
     } else {
         (false, String::new())
     };
@@ -2586,14 +2656,24 @@ async fn run_engine_and_finish(
     };
     let left_out_note =
         passages_left_out_note(n_left_out_total.load(std::sync::atomic::Ordering::Relaxed));
-    let (degraded, notice) = fold_note(degraded, notice, coverage_note);
-    let (degraded, notice) = fold_note(degraded, notice, left_out_note);
-    let (degraded, notice) = fold_note(degraded, notice, abstracts_note);
-    let (degraded, notice) = fold_note(degraded, notice, topicality_notice);
-    let (degraded, notice) = fold_note(degraded, notice, seed_notice);
-    let (degraded, notice) = fold_note(degraded, notice, resumed_notice);
-    let (degraded, notice) = fold_note(degraded, notice, leftover_ids_note(&leftover_ids));
-    let (degraded, notice) = fold_note(degraded, notice, unknown_papers_note(&unknown_papers));
+    let notes: Vec<String> = [
+        coverage_note,
+        left_out_note,
+        abstracts_note,
+        topicality_notice,
+        seed_notice,
+        resumed_notice,
+        leftover_ids_note(&leftover_ids),
+        unknown_papers_note(&unknown_papers),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let (degraded, notice) = notes
+        .iter()
+        .fold((degraded, notice), |(d, n), note| fold_note(d, n, Some(note.clone())));
+    // For whoever debugs the run: the YAML has it, the first screen does not.
+    let (degraded, notice) = fold_note(degraded, notice, version_note);
 
     // A failed run publishes nothing, and its losses are saved for the resume,
     // which reports them. So it gives the cause once, and ends with the command.
@@ -2604,6 +2684,7 @@ async fn run_engine_and_finish(
         Some((synthesis, references)) => {
             let mut header = review_header(question, opts, &run_id, top_k, papers_collected, degraded, &notice);
             header.run.losses = losses;
+            header.run.notes = notes;
             let yaml = match profile {
                 PromptProfile::V1Delphi => engine_yaml,
                 _ => emit_review(synthesis, &header, references).unwrap_or_else(|e| {
@@ -2845,7 +2926,7 @@ pub async fn resume_review(run_id: &str, ctx: &LitContext) -> anyhow::Result<Rev
     );
 
     let mut pre_notices = stored_notices(&store, run_id).await;
-    pre_notices.resumed = fold_reason(pre_notices.resumed, version_note);
+    pre_notices.version = version_note;
 
     run_engine_and_finish(
         ctx,
@@ -2994,6 +3075,18 @@ mod tests {
             .await
             .unwrap();
         }
+        // The first search chose a fourth paper, and nothing was taken from it.
+        for sql in [
+            "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at) \
+             VALUES ('arxiv:p4', 'arxiv', 'T', 'u', '[]', 'now')",
+            "INSERT INTO lit_chunks (source_type, source_id, chunk_index, content_preview, \
+             indexed_at, content, paper_id, section) \
+             VALUES ('arxiv', 'p4', 0, 'x', 'now', 'Some text', 'arxiv:p4', 'Abstract')",
+        ] {
+            sqlx::query(sql).execute(ctx.lit_pool.as_ref()).await.unwrap();
+        }
+        let panel =
+            panel_from_source_ids(ctx.lit_pool.as_ref(), &["arxiv:p4".to_string()]).await.unwrap();
         // Four passages from three papers.
         for (i, id) in ["arxiv:p1", "arxiv:p1", "arxiv:p2", "arxiv:p3"].iter().enumerate() {
             sqlx::query(
@@ -3028,7 +3121,7 @@ mod tests {
             &ReviewOptions { model: "small".into(), ..ReviewOptions::default() },
             "run-1".to_string(),
             "q-1",
-            Vec::new(),
+            panel,
             resume,
             pre_notices,
             std::time::Instant::now(),
@@ -3044,7 +3137,7 @@ mod tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         search::lit_migrate(&pool, 8).await.unwrap();
         let store = SqliteCheckpointStore::new(pool);
-        let first = PreNotices { fusion: Some("S2 search failed".into()), ..PreNotices::default() };
+        let first = PreNotices { fusion: vec!["S2 search failed".into()], ..PreNotices::default() };
         store_notices(&store, "new", &first).await;
 
         let r = publish(stored_notices(&store, "new").await, ONE_CLAIM).await;
@@ -3063,7 +3156,8 @@ mod tests {
         let typo = ONE_CLAIM.replace("'arxiv:p2'", "'arxiv:p'");
         let r = publish(PreNotices::default(), &typo).await;
         assert!(r.notice.contains("match no paper in the store") && r.notice.ends_with(": arxiv:p"));
-        assert!(r.review_markdown.contains(&r.notice), "{}", r.review_markdown);
+        assert!(r.review_markdown.contains("match no paper in the store"), "{}", r.review_markdown);
+        assert!(r.review_markdown.contains("1 of them cited. Of those 1,"), "{}", r.review_markdown);
     }
 
     /// A file added from disk is published by its name, never by its folders.
@@ -3071,15 +3165,19 @@ mod tests {
     async fn local_paths_stay_out_of_the_files() {
         let claims = ONE_CLAIM
             .replace("'arxiv:p1'", "'local:Secret/a.pdf'")
-            .replace("'arxiv:p2'", "'local:Other/a.pdf'");
+            .replace("'arxiv:p2'", "'local:Other/a.pdf', 'local:Secret/typo.pdf'")
+            + "  method: Read Secret/a.pdf and /Users/me/Other/a.pdf
+  counterarguments: [Not in Secret/a.pdf]
+";
         let r = publish(PreNotices::default(), &claims).await;
         for file in [&r.review_markdown, &r.synthesis_yaml, &r.graph_markdown] {
             assert!(!file.contains("Secret") && !file.contains("/Users"), "{file}");
         }
         assert!(r.graph_markdown.contains("local:a.pdf"), "{}", r.graph_markdown);
-        assert!(!r.notice.contains("match no paper"), "{}", r.notice);
-        assert_eq!(r.quoted_citations, (1, 2));
-        assert!(r.review_markdown.contains("(a.pdf (2); a.pdf†)"), "{}", r.review_markdown);
+        assert!(r.notice.contains("local:typo.pdf") && !r.notice.contains("Secret"), "{}", r.notice);
+        assert_eq!(r.quoted_citations, (1, 3));
+        assert!(r.synthesis_yaml.contains("Read a.pdf (2) and a.pdf"), "{}", r.synthesis_yaml);
+        assert!(r.review_markdown.contains("(a.pdf (2); a.pdf†; typo.pdf†)"), "{}", r.review_markdown);
     }
 
     /// The whole way: the gate fails, the run dies, and the resumed review still
@@ -3152,7 +3250,7 @@ mod tests {
         }
         let r = resume_review(&died.run_id, &ctx).await.unwrap();
         assert!(r.degraded, "{}", r.notice);
-        assert!(r.notice.starts_with("⚠ Synthesis degraded: topicality gate unavailable"), "{}", r.notice);
+        assert!(r.notice.starts_with("⚠ Synthesis degraded: the check for off-topic papers did not work (HTTP 503)"), "{}", r.notice);
         for file in [&r.review_markdown, &r.synthesis_yaml] {
             assert!(file.contains("all sources kept"), "{file}");
         }
@@ -3162,12 +3260,12 @@ mod tests {
     #[tokio::test]
     async fn every_loss_reaches_the_files() {
         let engine: Vec<String> = [1, 2, 3, 4, 5, 6, 6].map(|n| format!("draft {n} failed")).into();
-        let losses = all_losses(&Some("S2 failed".into()), &engine, &Some("abstracts only".into()));
+        let losses = all_losses(&["S2 failed".into()], &engine, &Some("abstracts only".into()));
         assert_eq!(losses.len(), 8);
         assert_eq!((losses[0].as_str(), losses[6].as_str()), ("S2 failed", "draft 6 failed"));
 
         let lost = PreNotices {
-            fusion: Some("S2 failed".into()),
+            fusion: vec!["S2 failed".into()],
             gate_failure: Some("gate down".into()),
             ..PreNotices::default()
         };
@@ -3175,26 +3273,44 @@ mod tests {
         let yaml: serde_yaml::Value = serde_yaml::from_str(&r.synthesis_yaml).unwrap();
         assert_eq!(yaml["run"]["losses"][0], "S2 failed");
         assert_eq!(yaml["run"]["losses"][1], "gate down");
-        // The third is the test's own: its panel is empty.
+        // The third is the test's own: its one chosen paper is an abstract.
         assert_eq!(yaml["run"]["losses"].as_sequence().unwrap().len(), 3);
-        assert!(r.review_markdown.contains("This run reported 3 losses."), "{}", r.review_markdown);
+        assert!(r.review_markdown.contains("**Lost in this run (3):** S2 failed; gate down; "), "{}", r.review_markdown);
     }
 
+    /// A note for whoever debugs the run stays off the first screen.
     #[tokio::test]
-    async fn a_provider_reply_stays_out_of_the_files() {
-        assert_eq!(short_reason("the gate failed"), "the gate failed");
-        assert_eq!(short_reason(&"é".repeat(500)).chars().count(), MAX_REASON_CHARS + 2);
-        let lost = PreNotices {
-            fusion: Some("S2 HTTP 429 Too Many Requests: {\"message\": \"apply for a key\"}".into()),
-            gate_failure: Some("gate: HTTP 502\n<html>bad gateway</html>".into()),
-            ..PreNotices::default()
-        };
+    async fn the_code_version_note_is_only_in_the_yaml() {
+        let lost = PreNotices { version: Some("written at v1".into()), ..PreNotices::default() };
         let r = publish(lost, ONE_CLAIM).await;
-        for file in [&r.review_markdown, &r.synthesis_yaml] {
-            assert!(file.contains("S2 HTTP 429 Too Many Requests …"), "{file}");
-            assert!(file.contains("gate: HTTP 502 …"), "{file}");
-            assert!(!file.contains("apply for a key") && !file.contains("bad gateway"), "{file}");
-        }
+        assert!(r.synthesis_yaml.contains("written at v1"), "{}", r.synthesis_yaml);
+        assert!(!r.review_markdown.contains("written at v1"), "{}", r.review_markdown);
+    }
+
+    /// Each failed search is its own loss, and nothing a provider wrote gets out.
+    #[test]
+    fn losses_are_told_one_by_one_in_our_own_words() {
+        let losses = lane_losses(
+            Some(LaneLoss::Failed("arxiv search failed: HTTP 503 <html>down</html>".into())),
+            Some(LaneLoss::Failed(
+                "S2 search failed: HTTP 429 {\"message\": \"key abc of jo@x.org\"}".into(),
+            )),
+            Some("lit kNN lane failed: disk full at /Users/jo/x.db".into()),
+        );
+        let so = "so papers it would have found may be missing";
+        assert_eq!(
+            losses,
+            [
+                format!("the arXiv search failed (HTTP 503), {so}"),
+                format!("the Semantic Scholar search failed (HTTP 429), {so}"),
+                format!("the search of the local store failed, {so}"),
+            ]
+        );
+        assert_eq!(
+            engine_loss("bibliography write failed at stage graph step 0: HTTP 402 for jo@x.org"),
+            "bibliography write failed at stage graph step 0 (HTTP 402)"
+        );
+        assert_eq!(engine_loss("draft 2 cut (605s > 600s); best kept"), "draft 2 cut (605s > 600s); best kept");
     }
 
     const ONE_CLAIM: &str = "- text: It helps.
@@ -3206,7 +3322,7 @@ mod tests {
     /// What a run hands to the command line, from the real publishing code.
     #[tokio::test]
     async fn a_run_publishes_its_state_and_its_counts() {
-        let lost = PreNotices { fusion: Some("S2 search failed".into()), ..PreNotices::default() };
+        let lost = PreNotices { fusion: vec!["S2 search failed".into()], ..PreNotices::default() };
         let r = publish(lost, ONE_CLAIM).await;
         assert!(r.degraded);
         assert_eq!(r.quoted_citations, (1, 2));
@@ -3215,11 +3331,12 @@ mod tests {
         assert_eq!(yaml["question"], "Does it help?");
         assert_eq!(yaml["run"]["degraded"], true);
         assert!(yaml["run"]["notice"].as_str().unwrap().contains("S2 search failed"));
-        assert_eq!(yaml["run"]["papers_collected"], 3);
+        // Three with a passage, and the one that only the first search chose.
+        assert_eq!(yaml["run"]["papers_collected"], 4);
         assert_eq!(yaml["references"][1]["label"], "Roy, 2024");
 
         assert!(r.review_markdown.starts_with("# Does it help?\n"), "{}", r.review_markdown);
-        for want in ["S2 search failed", "Papers: 3 collected, 2 cited.", "may not support its finding"] {
+        for want in ["S2 search failed", "Papers: 4 found in all searches, 2 of them cited.", "may not support its finding"] {
             assert!(r.review_markdown.contains(want), "no {want:?} in {}", r.review_markdown);
         }
     }
@@ -3330,17 +3447,6 @@ mod tests {
         assert_eq!(seeds, opts.seed_papers);
         let ids: Vec<String> = serde_json::from_str(&rec.panel_source_ids).unwrap();
         assert_eq!(ids, panel_ids);
-    }
-
-    #[test]
-    fn fold_reason_joins_with_separator() {
-        assert_eq!(
-            fold_reason(Some("a".into()), Some("b".into())),
-            Some("a; b".into())
-        );
-        assert_eq!(fold_reason(Some("a".into()), None), Some("a".into()));
-        assert_eq!(fold_reason(None, Some("b".into())), Some("b".into()));
-        assert_eq!(fold_reason(None, None), None);
     }
 
     // ── Resume (B4) ────────────────────────────────────────────────────────
@@ -3635,7 +3741,7 @@ mod tests {
 
         let (hits, notice, _) =
             run_three_lane_fusion(&ctx, "query", 10, RetrievalPolicy::LocalOnly).await;
-        assert_eq!(notice, None);
+        assert!(notice.is_empty());
         assert_eq!(hits[0].content_preview.len(), 200, "the reranker's input is unchanged");
         let (contexts, _) = gap_contexts(hits);
 
@@ -3780,7 +3886,7 @@ mod tests {
             assert!(prompt.contains("The finding is here."), "a preview reached the prompt");
         }
         for note in [
-            "1 of 2 papers read in full",
+            "the first search chose 2 papers, and the run had the full text of 1",
             "found by gap searches did not fit in a prompt",
             "9 paper(s) in this store cannot be found by their abstract",
         ] {
@@ -3818,7 +3924,7 @@ mod tests {
     #[test]
     fn partial_coverage_is_reported_as_a_ratio() {
         let note = partial_coverage_note(5, 8).unwrap();
-        assert!(note.starts_with("5 of 8 papers read in full"), "{note}");
+        assert!(note.starts_with("the first search chose 8 papers, and the run had the full text of 5"), "{note}");
         assert_eq!(partial_coverage_note(8, 8), None);
         assert_eq!(partial_coverage_note(0, 8), None);
     }
@@ -4074,10 +4180,11 @@ mod tests {
         let resumed = resume_review(&first.run_id, &ctx).await.unwrap();
         let yaml: serde_yaml::Value = serde_yaml::from_str(&resumed.synthesis_yaml).unwrap();
         let losses: Vec<String> = serde_yaml::from_value(yaml["run"]["losses"].clone()).unwrap();
-        for loss in ["topicality_gate is down", "gap_identify is down"] {
+        for loss in ["the check for off-topic papers did not work", "stopped refining after 0 of 2"] {
             assert_eq!(losses.iter().filter(|l| l.contains(loss)).count(), 1, "{loss}: {losses:?}");
             assert_eq!(resumed.notice.matches(loss).count(), 1, "{loss}: {}", resumed.notice);
         }
+        assert!(!resumed.notice.contains("is down"), "the raw error got out: {}", resumed.notice);
         assert!(resumed.degraded);
         assert_eq!(resumed.quoted_citations, (1, 1), "{}", resumed.synthesis_yaml);
     }

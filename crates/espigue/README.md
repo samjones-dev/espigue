@@ -207,8 +207,8 @@ of findings, and it prints every checked quote. `graph.md` is the argument graph
 the review grew from. The YAML holds everything behind the prose in machine-readable form:
 
 - **`question`**, exactly as you asked it.
-- **`run`** — the run `id`, whether it was `degraded`, the `notice` that says what
-  went wrong or was left out, the `espigue_version`, how many papers were
+- **`run`** — the run `id`, whether it was `degraded`, the `losses` and
+  `notes` one by one, the `notice` that sums them up, the `espigue_version`, how many papers were
   collected, and the `settings`.
 - **`models`** — `draft` writes the candidates and `merge` writes the final text.
 - **Claims**, each a structured record: an `id` (`C1`, `C2`), the claim and its author-year citation,
