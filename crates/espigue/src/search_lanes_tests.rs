@@ -629,6 +629,37 @@ async fn a_paper_below_the_cut_is_saved_and_can_win() {
     assert_eq!(saved, abstracts.chain(bare).collect::<Vec<_>>());
 }
 
+/// Two papers that arXiv also returns. One matched locally on a stored passage,
+/// which stays. For the other the store holds a preview, and the abstract stands
+/// in for it.
+#[tokio::test]
+async fn a_stored_passage_stays_and_a_bare_preview_gives_way() {
+    let r = rig(5).await;
+    store_chunks(&r.ctx, "arxiv:2401.00001", "bee one", 1).await;
+    store_chunks(&r.ctx, "arxiv:2401.00002", "bee two", 1).await;
+    sqlx::query("UPDATE lit_chunks SET content = 'bee one' WHERE source_id = 'arxiv:2401.00001'")
+        .execute(r.ctx.lit_pool.as_ref())
+        .await
+        .unwrap();
+    // Papers the store knows, so that nothing is saved over the chunks.
+    for i in 1..3 {
+        sqlx::query(
+            "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at) \
+             VALUES (?, 'arxiv', '', '', '[]', '')",
+        )
+        .bind(format!("arxiv:2401.0000{i}"))
+        .execute(r.ctx.lit_pool.as_ref())
+        .await
+        .unwrap();
+    }
+    mount_arxiv(&r.arxiv, feed(&[("2401.00001", "one"), ("2401.00002", "two")])).await;
+
+    let (got, _, _) = run_three_lane_fusion(&r.ctx, "bee", 10, RetrievalPolicy::Live).await;
+    for (id, text) in [("arxiv:2401.00001", "bee one"), ("arxiv:2401.00002", "Abstract of two")] {
+        assert_eq!(got.iter().find(|h| h.source_id == id).unwrap().content, text, "{id}");
+    }
+}
+
 // ── Order without a reranker ───────────────────────────────────────────────
 
 /// Both services put an off-topic paper first, so it has the most votes. With

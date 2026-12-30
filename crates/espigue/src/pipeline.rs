@@ -877,7 +877,8 @@ async fn run_fusion_with_live_queries(
                         source_agent: h.metadata.source_agent.clone(),
                         source_date: h.metadata.source_date.clone(),
                         domain: h.metadata.domain.clone(),
-                        content: h.content.unwrap_or_else(|| h.metadata.content_preview.clone()),
+                        // Empty when the store holds only a preview.
+                        content: h.content.unwrap_or_default(),
                         content_preview: h.metadata.content_preview,
                         relevance: h.similarity,
                     })

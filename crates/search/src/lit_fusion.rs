@@ -99,8 +99,8 @@ fn rrf_delta(rrf_k: f32, rank: usize) -> f32 {
 struct AccRow {
     rrf_score: f32,
     source_type: String,
-    // Payload: the first lane to know the title sets it; the fullest text wins,
-    // so a local 200-character preview never hides a live lane's abstract.
+    // Payload: the first lane to know the title sets it. For the text, the
+    // passage that the local lane matched wins, then the fullest abstract.
     title: String,
     section: Option<String>,
     content: String,
@@ -175,6 +175,11 @@ pub fn merge_ranked<T>(answers: Vec<Vec<T>>, id: impl Fn(&T) -> String) -> Vec<T
 /// Every lane must carry canonical paper ids: they alone are the dedup key, so
 /// a paper found by two lanes is one entry with two votes. A lane gives a paper
 /// one vote, at its best rank, however many of its chunks the lane holds.
+///
+/// An internal hit's `content` is the passage that matched the query, and it
+/// stands whatever the live lanes return: a longer abstract may not hold what
+/// was found. An internal hit with no stored passage has an empty `content`. A
+/// live abstract then stands in, or else the hit's own preview.
 pub fn fuse_rrf_three_lane(
     internal_hits: &[SearchResultHit],
     arxiv_hits: &[ArxivHit],
@@ -183,6 +188,12 @@ pub fn fuse_rrf_three_lane(
 ) -> Vec<FusedHit> {
     let mut order: Vec<String> = Vec::new();
     let mut rows: HashMap<String, AccRow> = HashMap::new();
+
+    let passages: HashSet<&str> = internal_hits
+        .iter()
+        .filter(|h| !h.content.is_empty())
+        .map(|h| h.source_id.as_str())
+        .collect();
 
     let mut vote = |id: &str, rank: usize, hit: AccRow| {
         let entry = rows.entry(id.to_string()).or_insert_with(|| {
@@ -193,14 +204,15 @@ pub fn fuse_rrf_three_lane(
                 title: String::new(),
                 section: hit.section.clone(),
                 content: String::new(),
-                content_preview: String::new(),
+                content_preview: hit.content_preview.clone(),
             }
         });
         entry.rrf_score += rrf_delta(rrf_k, rank);
         if entry.title.is_empty() {
             entry.title = hit.title;
         }
-        if hit.content.len() > entry.content.len() {
+        let stands = passages.contains(id) && !entry.content.is_empty();
+        if !stands && hit.content.len() > entry.content.len() {
             entry.content = hit.content;
             entry.content_preview = hit.content_preview;
             entry.section = hit.section;
@@ -292,7 +304,11 @@ pub fn fuse_rrf_three_lane(
                 source_id: key,
                 title: row.title,
                 section: row.section,
-                content: row.content,
+                content: if row.content.is_empty() {
+                    row.content_preview.clone()
+                } else {
+                    row.content
+                },
                 content_preview: row.content_preview,
                 relevance,
             }
@@ -531,20 +547,25 @@ mod tests {
         assert_eq!(ids, ["arxiv:both", "arxiv:only-arxiv"], "two votes beat one");
     }
 
-    /// A paper the local lane also finds keeps its live title and abstract.
+    /// The passage that matched the query stands against a longer abstract. A
+    /// local hit with no stored passage gives way to the abstract, and keeps its
+    /// preview when there is none. The live title is kept each time.
     #[test]
-    fn local_preview_does_not_hide_the_live_abstract() {
+    fn a_matched_passage_stands_and_a_preview_gives_way() {
         let mut live = make_arxiv("arxiv:1");
         live.content = "abstract ".repeat(50);
-        let fused = fuse_rrf_three_lane(
-            &[make_internal("arxiv", "arxiv:1")],
-            std::slice::from_ref(&live),
-            &[],
-            60.0,
-        );
-        assert_eq!(fused.len(), 1);
-        assert_eq!(fused[0].title, live.title);
-        assert_eq!(fused[0].content, live.content);
+        let passage = make_internal("arxiv", "arxiv:1");
+        let bare = SearchResultHit { content: String::new(), ..passage.clone() };
+
+        for (local, want) in [(&passage, &passage.content), (&bare, &live.content)] {
+            let local = std::slice::from_ref(local);
+            let fused = fuse_rrf_three_lane(local, std::slice::from_ref(&live), &[], 60.0);
+            assert_eq!(fused.len(), 1);
+            assert_eq!(fused[0].title, live.title);
+            assert_eq!(&fused[0].content, want);
+        }
+        let alone = fuse_rrf_three_lane(std::slice::from_ref(&bare), &[], &[], 60.0);
+        assert_eq!(alone[0].content, bare.content_preview);
     }
 
     // ── empty_lanes_no_degradation ────────────────────────────────────────
