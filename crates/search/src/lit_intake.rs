@@ -1857,6 +1857,35 @@ mod promote_pdf {
         }
     }
 
+    /// Full text that arrives for an old error-page paper replaces the page.
+    #[tokio::test]
+    async fn promotion_mends_the_old_layout() {
+        let (pool, store) = make_pool_and_store().await;
+        let error = "Conversion to HTML had a Fatal error and exited abruptly.";
+        store_old_layout(&pool, &store, &[error]).await;
+        let page = r#"<section id="S1" class="ltx_section"><div class="ltx_para">Body one.</div></section>"#;
+        let client = crate::arxiv::ArxivClient::new(crate::arxiv::ArxivConfig {
+            ar5iv_base_url: serve_once("200 OK", page),
+            ..Default::default()
+        })
+        .unwrap();
+        let meta = crate::arxiv::ArxivResult {
+            arxiv_id: "2501.00077".into(),
+            title: "T".into(),
+            abstract_text: "The abstract says so.".into(),
+            authors: vec![],
+            published: "2025-01-01T00:00:00Z".into(),
+        };
+        super::promote_arxiv_fulltext(
+            &pool, &store, &StubEmbedder, &client, &meta, &Default::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text_of(&pool, "arxiv:2501.00077").await, ["Body one."]);
+        assert!(crate::lit_schema::has_fulltext(&pool, "arxiv:2501.00077").await.unwrap());
+    }
+
     #[tokio::test]
     async fn ar5iv_error_page_is_a_failed_fetch() {
         let page = r#"<div class="ltx_para">{internallinenumbers*}</div>

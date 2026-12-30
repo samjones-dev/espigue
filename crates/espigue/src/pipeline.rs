@@ -2754,6 +2754,109 @@ mod tests {
         assert_eq!(contexts[0].content, text);
     }
 
+    /// Finds a gap in every draft and records the prompts that resolve them.
+    #[derive(Default)]
+    struct GapExecutor(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl orchestration::executor::AgentExecutor for GapExecutor {
+        async fn execute(
+            &self,
+            _: &base::identity::AgentId,
+            instruction: &str,
+            _: &str,
+            task: &str,
+        ) -> base::AlzinaResult<String> {
+            Ok(match task {
+                "extract_single" => {
+                    "<graph><node id=\"C1\" type=\"claim\"><text>A claim</text></node></graph>"
+                }
+                "gap_identify" => {
+                    "<gaps><gap><description>D</description><query>Q</query></gap></gaps>"
+                }
+                "gap_resolve" | "gap_resolve_patch" => {
+                    self.0.lock().unwrap().push(instruction.to_string());
+                    "<graph/>"
+                }
+                _ => "<fitness_evaluation><score>4</score><rationale>r</rationale></fitness_evaluation>",
+            }
+            .to_string())
+        }
+    }
+
+    /// A whole run, with the model stubbed: the gap prompts carry the stored
+    /// text past the preview, and the notice reports each loss.
+    #[tokio::test]
+    async fn a_run_sends_whole_passages_and_reports_what_it_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lit.db");
+        let mut ctx = LitContext::open(crate::context::ContextConfig {
+            embedding_dim: 4,
+            rerank_model: None,
+            ..crate::context::ContextConfig::new(&db, "unused".into())
+        })
+        .await
+        .unwrap();
+        ctx.embedder = Arc::new(FlatEmbedder);
+        let executor = Arc::new(GapExecutor::default());
+        ctx.executor = executor.clone();
+        // Nine papers of 7,840 characters: more than one gap prompt may hold.
+        let text = format!("{}The finding is here.", "Some words come first. ".repeat(340));
+        for i in 0..9 {
+            let id = format!("arxiv:2501.{i:05}");
+            sqlx::query(
+                "INSERT INTO papers (paper_id, source, title, abstract, url, authors, fetched_at, \
+                     fulltext_status) VALUES (?, 'arxiv', 'T', 'Lost.', '', '[]', '', ?)",
+            )
+            .bind(&id)
+            .bind(if i == 0 { "indexed" } else { "none" })
+            .execute(ctx.lit_pool.as_ref())
+            .await
+            .unwrap();
+            let chunk = search::LitChunk {
+                section: "1 Results".into(),
+                section_id: String::new(),
+                content: text.clone(),
+                chunk_index: 1,
+            };
+            search::persist_chunks_for_paper(
+                &ctx.lit_pool, &ctx.lit_store, &FlatEmbedder, &id, "arxiv", "T", None, &[chunk],
+            )
+            .await
+            .unwrap();
+        }
+        let ids = ["arxiv:2501.00000".to_string(), "arxiv:2501.00001".to_string()];
+        let panel = panel_from_source_ids(&ctx.lit_pool, &ids).await.unwrap();
+        let opts = ReviewOptions { scope: Scope::CorpusOnly, ..ReviewOptions::default() };
+
+        let result = run_engine_and_finish(
+            &ctx,
+            "question",
+            &opts,
+            "run-1".into(),
+            "q-1",
+            panel,
+            ResumeState::default(),
+            PreNotices::default(),
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+
+        let prompts = executor.0.lock().unwrap();
+        assert!(!prompts.is_empty(), "the gap must reach a prompt");
+        for prompt in prompts.iter() {
+            assert!(prompt.contains("The finding is here."), "a preview reached the prompt");
+        }
+        for note in [
+            "1 of 2 papers read in full",
+            "found by gap searches did not fit in a prompt",
+            "9 paper(s) in this store cannot be found by their abstract",
+        ] {
+            assert!(result.notice.contains(note), "{note:?} is missing: {}", result.notice);
+        }
+    }
+
     /// Whole chunks, best first, up to the limit; the rest are counted. The
     /// limit counts characters, not bytes, and never cuts a text.
     #[test]
