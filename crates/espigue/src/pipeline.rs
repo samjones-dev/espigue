@@ -2623,7 +2623,7 @@ mod tests {
         assert_eq!(yaml["references"][1]["label"], "Roy, 2024");
 
         assert!(r.review_markdown.starts_with("# Does it help?\n"), "{}", r.review_markdown);
-        for want in ["S2 search failed", "Papers: 3 collected, 2 cited.", "does not show that"] {
+        for want in ["S2 search failed", "Papers: 3 collected, 2 cited.", "may not support its finding"] {
             assert!(r.review_markdown.contains(want), "no {want:?} in {}", r.review_markdown);
         }
     }

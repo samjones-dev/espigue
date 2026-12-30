@@ -6,7 +6,8 @@
 
 use crate::ttd::artifact::{Claim, SynthesisArtifact};
 use crate::ttd::citations::{
-    CITED_ONLY_MARK, InternalId, count_quoted, is_passage, is_quoted, parse_internal_id,
+    CITED_ONLY_MARK, InternalId, MIN_QUOTE_WORDS, UNQUOTED_FIGURE_MARK, count_quoted,
+    is_passage, is_quoted, parse_internal_id,
 };
 use crate::ttd::emit::{Reference, ReviewHeader};
 use crate::ttd::engine::split_sentences;
@@ -224,21 +225,32 @@ fn trust_section(
     };
     let lines = [
         format!(
-            "- Findings with a checked quote: {} of {total}. The passage was found word for word \
-             in a paper the finding cites.{without}",
+            "- A checked quote may not support its finding. The check shows only that a passage of \
+             {MIN_QUOTE_WORDS} words or more is in the paper, word for word. It does not show that \
+             the finding is right, or that the passage is about the same thing. Read the two side \
+             by side under [Findings and their quotes](#findings-and-their-quotes)."
+        ),
+        format!(
+            "- Findings with a checked quote: {} of {total}.{without}",
             total - unquoted.len(),
         ),
         format!(
             "- Citations with a checked quote: {quoted_pairs} of {pairs}. Many findings cite \
-             several papers and quote one. In the text, {CITED_ONLY_MARK} marks a paper cited with \
-             no checked quote for that point."
+             several papers and quote one."
         ),
-        "- What a checked quote shows: the passage is in the paper. It does not show that the \
-         finding reads it correctly, or that it backs every number in the finding."
+        format!(
+            "- {CITED_ONLY_MARK} in the text: this paper has no checked quote for that finding."
+        ),
+        format!(
+            "- {UNQUOTED_FIGURE_MARK} in the text: the sentence has a figure that is in none of \
+             the checked quotes for its findings. Look it up before you use it."
+        ),
+        "- No mark in the text: a quote exists. It does not mean that the quote backs the \
+         sentence."
             .to_string(),
         format!(
-            "- Papers: {collected} collected, {} cited. For {abstracts} of those cited, the run had only \
-             the abstract.",
+            "- Papers: {collected} collected, {} cited. For {abstracts} of those cited, the run \
+             had only the abstract.",
             references.len(),
         ),
     ];
@@ -334,6 +346,7 @@ mod tests {
         for want in [
             "Drafts: small. Final text: large. Run: `run-1`.",
             "> ⚠ Synthesis degraded: one source failed",
+            "## How far to trust this review\n\n- A checked quote may not support its finding.",
             "Findings with a checked quote: 1 of 2.",
             "Finding 2 has none.",
             "Citations with a checked quote: 1 of 3.",
