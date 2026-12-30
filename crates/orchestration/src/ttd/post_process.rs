@@ -180,9 +180,9 @@ pub async fn post_process_synthesis_with_graph(
     ) = (profile, graph)
     {
         // F14 deterministic floor first: attach cited-node quotes by exact id
-        // for any node-cited claim the merger left without a verified quote.
-        // inherit_graph_quotes then backstops untagged/legacy claims via the
-        // ≥0.5 token-containment match (it skips claims that carry node_refs).
+        // for any node-cited paper the merger left without a verified quote.
+        // inherit_graph_quotes then backstops cited papers without a node ref via
+        // the ≥0.5 token-containment match.
         let (synthesis, n_floor) = attach_node_ref_quotes(synthesis, g);
         let (synthesis, n_inherited) = inherit_graph_quotes(synthesis, g);
         if n_floor + n_inherited > 0 {
@@ -744,13 +744,13 @@ pub(crate) fn snap_quote_to_source(quote: &str, source_text: &str) -> Option<Str
 /// Each F14 draft claim carries explicit `node_refs` — the graph node ids the
 /// draft cited (it authors no quotes itself; the Opus merger authors verbatim
 /// quotes from the cited nodes' verified evidence). This floor is the coverage
-/// guarantee under the merger's relevance selection: for any claim that carries
-/// `node_refs` but ends the verify pass WITHOUT a verified quote (the merger
-/// omitted or mis-copied one), attach the cited nodes' DB-verified quotes by
-/// exact id.
+/// guarantee under the merger's relevance selection: for any paper that a claim
+/// cites and has a node ref for, but that ends the verify pass WITHOUT a verified
+/// quote (the merger omitted or mis-copied one), attach the cited nodes'
+/// DB-verified quotes by exact id.
 ///
-/// Per-claim gate: skip claims that already hold ANY verified quote — the merger
-/// did its job there. This is a floor, not enrichment.
+/// Per-paper gate: skip a paper that already has ANY verified quote in the claim
+/// — the merger did its job there. This is a floor, not enrichment.
 ///
 /// Each attached quote: source=node.expert_id, text=node.quote,
 /// node_id=Some(node.id), inherited=true, status=None (re-stamped by
@@ -772,21 +772,18 @@ pub(crate) fn attach_node_ref_quotes(
         if claim.node_refs.is_empty() {
             continue;
         }
-        // Floor, not enrichment: if the merger already produced a verified quote
-        // for this claim, leave it alone.
-        if claim
-            .quotes
-            .iter()
-            .any(|q| q.status.as_deref() == Some("verified"))
-        {
-            continue;
-        }
-
         for node_ref in &claim.node_refs {
             let Some(node) = graph.nodes.iter().find(|n| &n.id == node_ref) else {
                 continue;
             };
             if node.verification_status.as_deref() != Some("verified") {
+                continue;
+            }
+            // Floor, not enrichment: a claim gets one quote for each paper that it
+            // cites, so repair only a cited paper that has no verified quote yet.
+            if !claim.sources.contains(&node.expert_id)
+                || claim.quotes.iter().any(|q| q.source == node.expert_id && q.is_verified())
+            {
                 continue;
             }
             let Some(quote_text) = node
@@ -872,14 +869,16 @@ pub(crate) fn inherit_graph_quotes(
     let mut n_inherited = 0usize;
 
     for claim in &mut synthesis.claims {
-        // F14: node-cited claims are owned by the deterministic floor
-        // (`attach_node_ref_quotes`), which attaches by exact id. The lossy
-        // ≥0.5 token-containment path here is only a backstop for untagged /
-        // legacy claims that carry no node_refs.
-        if !claim.node_refs.is_empty() {
-            continue;
-        }
         for source in &claim.sources {
+            // F14: a paper that the claim cites by node is owned by the
+            // deterministic floor (`attach_node_ref_quotes`), which attaches by
+            // exact id. The lossy ≥0.5 token-containment path here is only a
+            // backstop for cited papers that have no node ref in the claim.
+            let owned_by_floor =
+                |n: &crate::ttd::artifact::GraphNode| &n.expert_id == source && claim.node_refs.contains(&n.id);
+            if graph.nodes.iter().any(owned_by_floor) {
+                continue;
+            }
             // Skip if there's already a verified quote for this source.
             if claim.quotes.iter().any(|q| &q.source == source && q.status.as_deref() == Some("verified")) {
                 continue;
@@ -2814,5 +2813,53 @@ time-stamped edges."
             !quotes[0].inherited,
             "the merger's own quote must be preserved, not replaced by a floor quote"
         );
+    }
+
+    /// A claim gets one quote for each paper that it cites, so a good quote from
+    /// one paper must not hide a missing or miscopied quote from another.
+    #[tokio::test]
+    async fn repair_works_per_cited_paper_not_per_claim() {
+        const TEXT: &str = "Permafrost thaw releases methane at measurable flux rates.";
+        let ids = ["arxiv:1", "arxiv:2", "arxiv:3"];
+        let words = ["Thaw released methane at site one.", "Flux rose at site two.", "Methane rose at site three."];
+        let mut panel = make_panel(&ids);
+        // arxiv:9 is in the graph but the claim does not cite it.
+        let mut graph = make_graph_with_node("arxiv:9", TEXT, "Uncited words.", Some("verified"));
+        for ((paper, id), text) in panel.iter_mut().zip(ids).zip(words) {
+            paper.prose = text.to_string();
+            graph.nodes.extend(make_graph_with_node(id, TEXT, text, Some("verified")).nodes);
+        }
+        // arxiv:1 is quoted well, arxiv:2 is miscopied, arxiv:3 has neither quote nor ref.
+        let merged = parse_synthesis_xml(
+            &format!(
+                r#"<synthesis><claim id="C1"><text>{TEXT}</text>
+                <sources><source id="arxiv:1"/><source id="arxiv:2"/><source id="arxiv:3"/></sources>
+                <node_refs><ref>arxiv:1_n1</ref><ref>arxiv:2_n1</ref><ref>arxiv:9_n1</ref></node_refs>
+                <quotes><quote source="arxiv:1" node="arxiv:1_n1">{}</quote><quote source="arxiv:2">wrong</quote></quotes>
+                </claim></synthesis>"#,
+                words[0],
+            ),
+            "m", "v", PromptProfile::V2LitReview,
+        )
+        .unwrap();
+        let executor: Arc<dyn crate::executor::AgentExecutor> =
+            Arc::new(RevisionStub(|| panic!("every paper is cited, so no revision")));
+        let result = post_process_synthesis_with_graph(
+            merged, &panel, &executor, PromptProfile::V2LitReview, None, Some(&graph), &DegradationSink::new(),
+        )
+        .await
+        .unwrap();
+
+        let verified: Vec<(&str, &str, bool)> = result.claims[0]
+            .quotes
+            .iter()
+            .filter(|q| q.is_verified())
+            .map(|q| (q.source.as_str(), q.text.as_str(), q.inherited))
+            .collect();
+        assert_eq!(
+            verified,
+            [("arxiv:1", words[0], false), ("arxiv:2", words[1], true), ("arxiv:3", words[2], true)]
+        );
+        assert!(result.claims[0].quotes.iter().all(|q| q.source != "arxiv:9"));
     }
 }

@@ -217,9 +217,12 @@ Output ONLY the XML block below. No preamble, no commentary, no markdown code fe
       <method>brief note on how the evidence was produced</method>
       <year>2021</year>
       <lineage>first shown by {paper} ({year}); replicated by {paper} ({year})</lineage>
-      <sources><source id="arxiv:2304.07620"/></sources>
-      <node_refs><ref>arxiv:2304.07620_C1</ref></node_refs>
-      <quotes><quote source="arxiv:2304.07620" node="arxiv:2304.07620_C1">EXACT verbatim substring copied from that node's quote evidence</quote></quotes>
+      <sources><source id="arxiv:2304.07620"/><source id="arxiv:2308.06046"/></sources>
+      <node_refs><ref>arxiv:2304.07620_C1</ref><ref>arxiv:2308.06046_C2</ref></node_refs>
+      <quotes>
+        <quote source="arxiv:2304.07620" node="arxiv:2304.07620_C1">EXACT verbatim substring copied from that node's quote evidence</quote>
+        <quote source="arxiv:2308.06046" node="arxiv:2308.06046_C2">EXACT verbatim substring copied from that node's quote evidence</quote>
+      </quotes>
       <counterarguments><counterargument>published disagreement, with its source named</counterargument></counterarguments>
     </claim>
   </claims>
@@ -235,10 +238,12 @@ Output ONLY the XML block below. No preamble, no commentary, no markdown code fe
 CRITICAL CONSTRAINTS:
 - Every claim MUST have at least one `<source id="..."/>` and preserve its `<node_refs>` \
 (a claim whose quotes all come from `retrieved (no graph node)` sources omits `<node_refs>`).
+- Every claim SHOULD carry one `<quote>` for each paper in its `<sources>`.
 - Each `<quote>` MUST be copied character-for-character from the '## Quote evidence' \
 section. A quote from a graph node carries both `source` (the paper id) and `node` (the \
 node id); a quote from a source marked `retrieved (no graph node)` carries `source` only. \
-Do NOT invent quotes or node ids; if no evidence passage supports the claim, omit the quote.
+Do NOT invent quotes or node ids; if no evidence passage from a paper supports the claim, omit \
+the quote for that paper.
 - support_level MUST be exactly one of: established, converging, contested, emerging, single-source.
 - evidence_grade MUST be exactly one of: strong, moderate, weak, anecdotal.
 - gap type MUST be exactly one of: epistemic, empirical, methodological, theoretical.
@@ -1009,15 +1014,16 @@ plus quotes from retrieved sources marked `retrieved (no graph node)`.
 
 ## Quote authoring rules
 
-For every claim you author, look up the claim's cited source(s) in the '## Quote evidence' \
-section, find the node(s) under those source(s) whose quote best supports the claim, and copy \
-ONE verbatim quote into the claim, tagging it with that node id: \
-`<quote source="PAPER_ID" node="NODE_ID">copied text</quote>`. Copy \
+For every claim you author, take EACH paper that the claim cites in turn: look it up in the \
+'## Quote evidence' section, find the node under it whose quote best supports the claim, and \
+copy one verbatim quote from that paper into the claim, tagging it with that node id: \
+`<quote source="PAPER_ID" node="NODE_ID">copied text</quote>`. A claim that cites three \
+papers carries up to three quotes, one for each. Copy \
 character-for-character — quotes are checked mechanically. Set the claim's \
 `<node_refs>` to the node id(s) you quoted from. Do NOT invent quotes or copy \
-from anywhere else. If no node under the claim's sources has a passage that \
-genuinely supports it, omit the quote (it is attached deterministically \
-afterwards) — never fabricate one.
+from anywhere else. If a cited paper has no passage that genuinely supports the claim, \
+omit the quote for that paper (one is attached deterministically \
+afterwards where possible) — never fabricate one.
 
 Evidence sources marked `retrieved (no graph node)` are first-class: do NOT drop \
 or down-rank a claim because its source is retrieved rather than graph-anchored. \
@@ -1221,6 +1227,8 @@ quote best supports the claim and copy it into the claim, tagged with that node 
 `<quote source="PAPER_ID" node="NODE_ID">copied text</quote>`. Copy
 character-for-character: quotes are checked mechanically. If no node under a paper
 supports the claim, do not add that paper to it. Never fabricate a quote.
+When you change a claim, also quote each paper that it already cites but has no
+quote from, where a node supports it.
 
 {node_evidence}
 
@@ -2482,6 +2490,27 @@ mod tests {
         assert_eq!(reply.ids, ["C3", "new"]);
         assert_eq!(reply.n_unreadable, 0);
         assert_eq!(reply.edits.claims[1].quotes[0].node_id.as_deref(), Some("arxiv:2308.06046_C2"));
+    }
+
+    /// The merger is asked for one quote from each cited paper, and its example
+    /// shows two that the parser keeps apart.
+    #[test]
+    fn merger_asks_for_a_quote_from_each_cited_paper() {
+        let synthesis = SynthesisArtifact::new("", "", "", "test", "v2");
+        let prompt =
+            render_synthesis_merger_v2(&[&synthesis], "q", "400", "", &std::collections::BTreeMap::new());
+        assert!(prompt.contains("EACH paper that the claim cites"));
+        assert!(!prompt.contains("ONE verbatim quote"), "one quote for a whole claim is the old rule");
+
+        let example = crate::ttd::stages::synthesis::parse_synthesis_xml(
+            V2_MERGER_SCHEMA, "m", "v", crate::ttd::term_sheet::PromptProfile::V2LitReview,
+        )
+        .unwrap();
+        let claim = &example.claims[0];
+        let quoted: Vec<_> =
+            claim.quotes.iter().map(|q| (q.source.clone(), q.node_id.clone().unwrap())).collect();
+        assert_eq!(quoted.iter().map(|q| q.0.clone()).collect::<Vec<_>>(), claim.sources);
+        assert_eq!(quoted.into_iter().map(|q| q.1).collect::<Vec<_>>(), claim.node_refs);
     }
 
     /// #31: the model sees the evidence that a claim holds before it rewords it.
