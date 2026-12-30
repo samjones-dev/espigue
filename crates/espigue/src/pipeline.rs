@@ -1458,31 +1458,51 @@ async fn fetch_paper_meta(
     map
 }
 
-/// Names to publish for papers added from disk: `(stored id, public id)`.
+/// What to publish in place of each private name of a file added from disk:
+/// `(private text, public text)`, longest first, so that no name is replaced
+/// inside a longer one.
 ///
 /// A stored id holds the path below the folder that was added, such as
-/// `local:Client/2026/plan.pdf`. Folder names are private, so only the file name
-/// goes out. Files that share a name are numbered. Longest ids come first, so
-/// that no id is replaced inside a longer one.
-async fn public_local_ids(pool: &sqlx::SqlitePool) -> anyhow::Result<Vec<(String, String)>> {
-    let stored: Vec<String> =
-        sqlx::query_scalar("SELECT paper_id FROM papers WHERE source = 'local' ORDER BY paper_id")
+/// `local:Client/2026/plan.pdf`, and the link is the whole path. Only the file
+/// name goes out. Files that share a name are numbered. A model may also write
+/// the path without `local:`, or cite (`named`) an id that is not in the store.
+async fn public_local_ids(
+    pool: &sqlx::SqlitePool,
+    named: Vec<String>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let stored: Vec<(String, String)> =
+        sqlx::query_as("SELECT paper_id, url FROM papers WHERE source = 'local' ORDER BY paper_id")
             .fetch_all(pool)
             .await?;
+    let known: std::collections::BTreeSet<String> = stored.iter().map(|(id, _)| id.clone()).collect();
+    let unknown = named.into_iter().filter(|id| id.starts_with("local:") && !known.contains(id));
+    let mut files = stored.clone();
+    files.extend(unknown.map(|id| (id, String::new())));
+
+    let in_folder = |text: &str| text.contains(['/', '\\']);
     let mut used: std::collections::BTreeSet<String> =
-        stored.iter().filter(|id| !id.contains(['/', '\\'])).cloned().collect();
-    let mut ids = Vec::new();
-    for id in stored.into_iter().filter(|id| id.contains(['/', '\\'])) {
-        let name = id.rsplit(['/', '\\']).next().unwrap_or_default();
-        let public = (1..)
-            .map(|n| if n == 1 { format!("local:{name}") } else { format!("local:{name} ({n})") })
-            .find(|candidate| !used.contains(candidate))
-            .expect("numbers do not run out");
-        used.insert(public.clone());
-        ids.push((id, public));
+        files.iter().filter(|(id, _)| !in_folder(id)).map(|(id, _)| id.clone()).collect();
+    let mut names: std::collections::BTreeMap<String, String> = Default::default();
+    for (id, url) in files {
+        let mut public = id.clone();
+        if in_folder(&id) && !names.contains_key(&id) {
+            let name = id.rsplit(['/', '\\']).next().unwrap_or_default();
+            public = (1..)
+                .map(|n| if n == 1 { format!("local:{name}") } else { format!("local:{name} ({n})") })
+                .find(|candidate| !used.contains(candidate))
+                .expect("numbers do not run out");
+            used.insert(public.clone());
+            let bare = public.trim_start_matches("local:").to_string();
+            names.insert(id.trim_start_matches("local:").to_string(), bare);
+            names.insert(id, public.clone());
+        }
+        if in_folder(&url) {
+            names.insert(url, public.trim_start_matches("local:").to_string());
+        }
     }
-    ids.sort_by_key(|(id, _)| std::cmp::Reverse(id.len()));
-    Ok(ids)
+    let mut names: Vec<(String, String)> = names.into_iter().collect();
+    names.sort_by_key(|(private, _)| std::cmp::Reverse(private.len()));
+    Ok(names)
 }
 
 fn replace_ids(text: &str, ids: &[(String, String)]) -> String {
@@ -2290,7 +2310,11 @@ async fn run_engine_and_finish(
                 .map(|q| (q.source.clone(), q.status.as_deref() == Some("verified")))
                 .collect();
             log_text_held(ctx.lit_pool.as_ref(), &run_id, "review", &cited, Some(&quotes)).await;
-            let public_ids = public_local_ids(ctx.lit_pool.as_ref()).await?;
+            let claims = &result.synthesis.claims;
+            let named = claims.iter().flat_map(|c| {
+                c.sources.iter().chain(c.quotes.iter().map(|q| &q.source)).cloned()
+            });
+            let public_ids = public_local_ids(ctx.lit_pool.as_ref(), named.collect()).await?;
             let graph_markdown = replace_ids(&result.graph.to_markdown(), &public_ids);
             let narrative = result.synthesis.narrative.clone();
             let mut cited: Vec<String> = Vec::new();
@@ -2862,15 +2886,19 @@ mod tests {
     async fn local_paths_stay_out_of_the_files() {
         let claims = ONE_CLAIM
             .replace("'arxiv:p1'", "'local:Secret/a.pdf'")
-            .replace("'arxiv:p2'", "'local:Other/a.pdf'");
+            .replace("'arxiv:p2'", "'local:Other/a.pdf', 'local:Secret/typo.pdf'")
+            + "  method: Read Secret/a.pdf and /Users/me/Other/a.pdf
+  counterarguments: [Not in Secret/a.pdf]
+";
         let r = publish(PreNotices::default(), &claims).await;
         for file in [&r.review_markdown, &r.synthesis_yaml, &r.graph_markdown] {
             assert!(!file.contains("Secret") && !file.contains("/Users"), "{file}");
         }
         assert!(r.graph_markdown.contains("local:a.pdf"), "{}", r.graph_markdown);
-        assert!(!r.notice.contains("match no paper"), "{}", r.notice);
-        assert_eq!(r.quoted_citations, (1, 2));
-        assert!(r.review_markdown.contains("(a.pdf (2); a.pdf†)"), "{}", r.review_markdown);
+        assert!(r.notice.contains("local:typo.pdf") && !r.notice.contains("Secret"), "{}", r.notice);
+        assert_eq!(r.quoted_citations, (1, 3));
+        assert!(r.synthesis_yaml.contains("Read a.pdf (2) and a.pdf"), "{}", r.synthesis_yaml);
+        assert!(r.review_markdown.contains("(a.pdf (2); a.pdf†; typo.pdf†)"), "{}", r.review_markdown);
     }
 
     /// The whole way: the gate fails, the run dies, and the resumed review still
