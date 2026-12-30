@@ -42,11 +42,11 @@ trustworthy](#why-the-output-is-trustworthy)).
 Five more complete, unedited reviews — a small knowledge base on multi-agent LLM
 systems — are in [`examples/reviews/`](../../examples/reviews/).
 
-espigue has been evaluated end-to-end with **Haiku driving the expert draft
+espigue has been evaluated end-to-end with **Haiku 4.5 driving the expert draft
 swarm and a single Opus 4.8 call to merge**. The surprising result is how much of
 this quality holds when the bulk of the reasoning runs on Haiku, with just one
-stronger-model call to fuse the drafts. The shipped default uses
-`gemini-2.5-flash` for the drafts; pass `--model anthropic/claude-haiku-4.5` to
+stronger-model call to fuse the drafts. Drafts now default to Haiku 5.5, which
+has not had that evaluation yet; pass `--model anthropic/claude-haiku-4.5` to
 reproduce the tested setup.
 
 ## Quickstart
@@ -260,7 +260,7 @@ converge on a verified synthesis rather than a single confident summary.
 | `--profile` | `v3/lit-review-long` | Output depth and structure |
 | `--scope` | `corpus+web` | `corpus-only` to cite only ingested docs |
 | `--seed-papers` | — | Comma-separated arXiv/DOI/S2 ids to seed the panel |
-| `--model` | `google/gemini-2.5-flash` | Generation model for the draft stages |
+| `--model` | `anthropic/claude-haiku-5.5` | Generation model for the draft stages |
 | `--merger-model` | `anthropic/claude-opus-4.8` | Stage-2 merge model |
 | `--no-rerank` | off | Keep pure RRF order (skip the cross-encoder) |
 | `--top-k` | engine default | Sources retrieved per lane |

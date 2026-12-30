@@ -62,7 +62,7 @@ struct Cli {
     profile: Option<String>,
 
     /// Generation model slug for the TTD stages.
-    #[arg(long, default_value = "anthropic/claude-sonnet-5")]
+    #[arg(long, default_value = espigue::pipeline::DEFAULT_MODEL)]
     model: String,
 
     /// Stage-2 merger model slug for v2/v3 profiles (Opus, OpenRouter-shaped).
@@ -553,6 +553,14 @@ mod tests {
                     .into();
             assert_eq!(parsed, scope);
         }
+    }
+
+    /// The CLI flag and the library default must name the same draft model.
+    #[test]
+    fn draft_model_defaults_to_haiku_5_5() {
+        let cli = Cli::try_parse_from(["espigue", "q"]).unwrap();
+        assert_eq!(cli.model, "anthropic/claude-haiku-5.5");
+        assert_eq!(cli.model, ReviewOptions::default().model);
     }
 
     #[test]
