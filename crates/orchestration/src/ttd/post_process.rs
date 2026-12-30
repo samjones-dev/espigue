@@ -2286,9 +2286,7 @@ time-stamped edges."
             // A good change, but the ids of a whole synthesis are not to be trusted.
             ("old full format", format!("<synthesis><claims>{good}</claims></synthesis>"), true),
             ("cut off", format!("<revision>{good}"), true),
-            ("a stray <", fix(&format!("<method>p < 0.05</method>{q3}")), true),
             ("no closing tag", revision(&good.replace("</claim>", "")), true),
-            ("a bare & in a correction", revision(&change("C1", WORDS, "in R&D pulses", &q3)), true),
             ("empty claim", new("", &q3), true),
             ("new words without evidence", fix(""), true),
             ("evidence it already has", fix(&quote("arxiv:1", "Abrupt thaw released methane at twice")), true),
@@ -2417,14 +2415,29 @@ time-stamped edges."
         assert!(reasons.is_empty(), "something was used: {reasons:?}");
     }
 
+    /// Papers write "< 0.1" and "R&D". Both reach the claim as they stand, and
+    /// the quote is found in the stored text, escaped by the model or not.
+    #[tokio::test]
+    async fn stray_marks_in_a_reply_are_text() {
+        let stored = "We keep loss < 0.1 & R&D <think> tokens at x<y with 3-bit keys.";
+        for sent in [stored.to_string(), stored.replace('&', "&amp;").replace('<', "&lt;")] {
+            let reply = revision(&change("C1", WORDS, "at loss < 0.1 in R&D", &quote("arxiv:3", &sent)));
+            let (after, reasons) = revise_with(&reply, stored).await;
+            let c1 = &after.claims[0];
+            assert_eq!(c1.text, "Abrupt permafrost thaw releases methane at loss < 0.1 in R&D.");
+            assert_eq!(c1.quotes[1].text, stored);
+            assert!(c1.quotes[1].is_verified() && !c1.quotes[1].snapped);
+            assert!(reasons.is_empty(), "{reasons:?}");
+        }
+    }
+
     /// A claim that cannot be read takes no other claim with it, and an empty
     /// block in the remarks does not hide the real one.
     #[tokio::test]
     async fn unreadable_parts_do_not_hide_a_good_claim() {
         let good = change("C1", WORDS, RIGHT, &quote("arxiv:3", PAPER_3));
         for (why, reply) in [
-            ("bare &", revision(&format!("{}{good}", edit("new", "R&D.", "")))),
-            ("stray <", revision(&format!("{}{good}", edit("new", "p < 0.05", "")))),
+            ("a broken tag", revision(&format!("<claim id=\"new\"><text>Cut.</quote></claim>{good}"))),
             ("no closing tag", revision(&format!("<claim id=\"new\"><text>Cut.</text>{good}"))),
             ("empty block first", format!("I will not return <revision></revision>. {}", revision(&good))),
             ("wrapped", revision(&format!("<claims>{good}</claims>"))),
@@ -2434,7 +2447,7 @@ time-stamped edges."
             assert_eq!(after.claims.len(), 2, "{why}");
             assert!(reasons.is_empty(), "{why}: {reasons:?}");
         }
-        let two = parse_revision_xml(&revision("<claim id=\"C1\"><claim id=\"C2\">a < b</claim>"), "m", "v").unwrap();
+        let two = parse_revision_xml(&revision("<claim id=\"C1\"><claim id=\"C2\"></text></claim>"), "m", "v").unwrap();
         assert_eq!((two.edits.claims.len(), two.n_unreadable), (0, 2), "both are counted");
         let wrapped = parse_revision_xml(&revision(&format!("<claims>{good}</claims>")), "m", "v").unwrap();
         assert_eq!((wrapped.edits.claims.len(), wrapped.n_unreadable), (1, 0), "the wrapper is no claim");

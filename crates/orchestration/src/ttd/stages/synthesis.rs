@@ -1302,10 +1302,7 @@ pub(crate) fn parse_revision_xml(
     };
     for claim in block.split("<claim").skip(1).filter(|c| !c.starts_with("s>")) {
         let parsed = claim.rfind("</claim>").and_then(|end| {
-            let xml = format!("<claim{}</claim>", &claim[..end]);
-            // The parser empties a text that holds a bare `&`. An empty text means
-            // "back this claim", so a correction would turn into support.
-            quick_xml::escape::unescape(&xml).ok()?;
+            let xml = escape_stray_marks(&format!("<claim{}</claim>", &claim[..end]));
             let (one, marks) =
                 parse_synthesis_block(&xml, model, prompt_version, PromptProfile::V2LitReview);
             one.claims.into_iter().next().zip(marks.into_iter().next())
@@ -1319,6 +1316,41 @@ pub(crate) fn parse_revision_xml(
         }
     }
     Ok(reply)
+}
+
+/// Escape each `<` and `&` that is part of the text, so that the parser reads it.
+///
+/// A quote is copied from a paper as it stands, and papers write "< 0.1" and
+/// "R&D". The parser stops at such a `<`, and empties a text with such an `&`:
+/// a correction without text would then count as support for the claim that it
+/// corrects. So only a tag of the revision format is a tag, and only a valid
+/// entity is an entity.
+fn escape_stray_marks(xml: &str) -> String {
+    const TAGS: [&str; 18] = [
+        "claim", "quotes", "quote", "words", "text", "support_level", "evidence_grade", "method",
+        "year", "lineage", "counterarguments", "counterargument", "sources", "source", "node_refs",
+        "ref", "agreement_level", "claims",
+    ];
+    let mut out = String::with_capacity(xml.len());
+    for (i, c) in xml.char_indices() {
+        match c {
+            '<' => {
+                let name = xml[i + 1..].trim_start_matches('/');
+                let is_tag = TAGS.iter().any(|t| {
+                    name.strip_prefix(t).is_some_and(|after| after.starts_with([' ', '>', '/', '\n']))
+                });
+                out.push_str(if is_tag { "<" } else { "&lt;" });
+            }
+            '&' => {
+                let is_entity = xml[i..]
+                    .find(';')
+                    .is_some_and(|end| quick_xml::escape::unescape(&xml[i..=i + end]).is_ok());
+                out.push_str(if is_entity { "&" } else { "&amp;" });
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Parse the claims and sections inside one XML block. Also returns the mark of

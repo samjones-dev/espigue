@@ -311,7 +311,6 @@ the paper` has `source` only. Do NOT invent quotes or node ids.
 disagreement, with its source named.
 - support_level MUST be exactly one of: established, converging, contested, emerging, single-source.
 - evidence_grade MUST be exactly one of: strong, moderate, weak, anecdotal.
-- Write `&amp;` for & and `&lt;` for <, also inside a quote.
 - If no uncovered paper bears on this review, return `<revision></revision>`."#;
 
 /// F14 draft-stage output schema. Identical to `V2_OUTPUT_SCHEMA` except claims
