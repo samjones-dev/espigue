@@ -2078,8 +2078,9 @@ pub async fn run_review(
         seed: seed_notice,
         resumed: None,
         version: None,
+        ..PreNotices::default()
     };
-    store_notices(&checkpoint_store, &run_id, &pre_notices).await;
+    store_notices(&checkpoint_store, &run_id, &pre_notices, &ctx.gateway).await;
 
     run_engine_and_finish(
         ctx,
@@ -2102,7 +2103,7 @@ pub async fn run_review(
 /// fails) — a flat list cannot reproduce the exact strings. Fresh runs fill
 /// these from the retrieval path; [`resume_review`] passes
 /// `PreNotices::default()` (the retrieval path is skipped on resume).
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct PreNotices {
     /// What the first search lost, one entry each.
     fusion: Vec<String>,
@@ -2116,16 +2117,31 @@ struct PreNotices {
     resumed: Option<String>,
     /// The checkpoints came from another version of the code.
     version: Option<String>,
+    /// Searches so far, and how many got no answer. A resumed run counts on.
+    #[serde(default)]
+    arxiv_searches: search::SearchTally,
+    #[serde(default)]
+    s2_searches: search::SearchTally,
 }
 
 /// Where the notices from before the engine are kept for a resume: beside the
 /// stage checkpoints, under a name of their own.
 const NOTICES_STAGE: &str = "notices";
 
-/// Keep the notices of the first start. A failure is logged and does not stop the
+/// Keep the notices of the first start, with the searches counted so far. A failure is logged and does not stop the
 /// run: a later resume then says that they were not kept.
-async fn store_notices(store: &SqliteCheckpointStore, run_id: &str, notices: &PreNotices) {
-    let saved = match serde_json::to_string(notices) {
+async fn store_notices(
+    store: &SqliteCheckpointStore,
+    run_id: &str,
+    notices: &PreNotices,
+    gateway: &search::LitGateway,
+) {
+    let notices = PreNotices {
+        arxiv_searches: gateway.search_tally(search::Endpoint::ArxivSearch),
+        s2_searches: gateway.search_tally(search::Endpoint::S2),
+        ..notices.clone()
+    };
+    let saved = match serde_json::to_string(&notices) {
         Ok(json) => {
             let version = orchestration::ttd::artifact::code_version();
             let saved = store.save_stage(run_id, NOTICES_STAGE, &json, &version).await;
@@ -2439,6 +2455,7 @@ async fn run_engine_and_finish(
         Scope::CorpusPlusWeb => RetrievalPolicy::Live,
     };
     let checkpoint_store = Arc::new(SqliteCheckpointStore::new((*ctx.lit_pool).clone()));
+    let notices_so_far = pre_notices.clone();
     let PreNotices {
         fusion: mut fusion_notice,
         gate_failure,
@@ -2446,6 +2463,7 @@ async fn run_engine_and_finish(
         seed: seed_notice,
         resumed: resumed_notice,
         version: version_note,
+        ..
     } = pre_notices;
 
     match search::text_held_in_store(ctx.lit_pool.as_ref()).await {
@@ -2660,6 +2678,8 @@ async fn run_engine_and_finish(
                     "synthesize: mark_run_status(failed) failed"
                 );
             }
+            // Stage 1 searches too. Save its counts for the resumed run.
+            store_notices(&checkpoint_store, &run_id, &notices_so_far, &ctx.gateway).await;
             let notice = format!(
                 "⚠ Synthesis degraded: engine run failed: {}. Bibliography may be partial. \
                  Resume with: espigue resume {run_id}",
@@ -2983,6 +3003,9 @@ pub async fn resume_review(run_id: &str, ctx: &LitContext) -> anyhow::Result<Rev
 
     let mut pre_notices = stored_notices(&store, run_id).await;
     pre_notices.version = version_note;
+    ctx.gateway
+        .restore_search_tally(search::Endpoint::ArxivSearch, pre_notices.arxiv_searches);
+    ctx.gateway.restore_search_tally(search::Endpoint::S2, pre_notices.s2_searches);
 
     run_engine_and_finish(
         ctx,
@@ -3194,7 +3217,7 @@ mod tests {
         search::lit_migrate(&pool, 8).await.unwrap();
         let store = SqliteCheckpointStore::new(pool);
         let first = PreNotices { fusion: vec!["S2 search failed".into()], ..PreNotices::default() };
-        store_notices(&store, "new", &first).await;
+        store_notices(&store, "new", &first, &search::LitGateway::new(0, 0, 0, false)).await;
 
         let r = publish(stored_notices(&store, "new").await, ONE_CLAIM).await;
         assert!(r.degraded && r.review_markdown.contains("S2 search failed"), "{}", r.notice);

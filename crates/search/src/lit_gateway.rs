@@ -242,7 +242,7 @@ pub struct GatewaySnapshot {
 }
 
 /// Searches a run wanted from one service, and how many got no answer.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SearchTally {
     pub asked: usize,
     pub lost: usize,
@@ -464,6 +464,11 @@ impl LitGateway {
     /// What [`record_search`](Self::record_search) has counted for `endpoint`.
     pub fn search_tally(&self, endpoint: Endpoint) -> SearchTally {
         self.tallies.lock().unwrap().get(&endpoint).copied().unwrap_or_default()
+    }
+
+    /// Go on counting for `endpoint` from `tally`, for a run that starts again.
+    pub fn restore_search_tally(&self, endpoint: Endpoint, tally: SearchTally) {
+        self.tallies.lock().unwrap().insert(endpoint, tally);
     }
 
     /// One outside call, retried with [`with_backoff`](Self::with_backoff).

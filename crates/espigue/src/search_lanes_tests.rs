@@ -810,6 +810,8 @@ async fn an_unsplit_question_is_named_in_the_notice() {
 /// for off-topic papers.
 struct WholeRun {
     gate: &'static str,
+    /// Drafts of the synthesis fail, and each time an arXiv search is lost here.
+    down: Option<Arc<LitGateway>>,
 }
 
 #[async_trait::async_trait]
@@ -821,6 +823,10 @@ impl AgentExecutor for WholeRun {
         _model: &str,
         task: &str,
     ) -> AlzinaResult<String> {
+        if let ("synthesis_draft", Some(gateway)) = (task, &self.down) {
+            gateway.record_search(search::Endpoint::ArxivSearch, false);
+            return Err(base::error::AlzinaError::Orchestration("down".into()));
+        }
         Ok(match task {
             "topicality_gate" => self.gate,
             "seed_query_decompose" => "bee dance\nbee food",
@@ -856,7 +862,7 @@ fn told(review: &ReviewResult, text: &str) -> (Vec<String>, Vec<String>) {
 async fn a_finished_review_tells_how_many_searches_were_lost() {
     for lost_before in [30, 1] {
         let mut r = rig(20).await;
-        r.ctx.executor = Arc::new(WholeRun { gate: "0, 1, 2, 3, 4, 5" });
+        r.ctx.executor = Arc::new(WholeRun { gate: "0, 1, 2, 3, 4, 5", down: None });
         mount_arxiv(&r.arxiv, feed(FIVE_PAPERS)).await;
         mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
         for _ in 0..lost_before {
@@ -879,7 +885,7 @@ async fn a_finished_review_tells_how_many_searches_were_lost() {
 #[tokio::test]
 async fn one_outage_is_told_once() {
     let mut r = rig(20).await;
-    r.ctx.executor = Arc::new(WholeRun { gate: "0, 1, 2, 3, 4, 5" });
+    r.ctx.executor = Arc::new(WholeRun { gate: "0, 1, 2, 3, 4, 5", down: None });
     mount_arxiv(&r.arxiv, ResponseTemplate::new(400).set_body_string("account of jo")).await;
     mount_s2(&r.s2, s2_reply(&[("abc", Some("2401.00001"), "bee dance"), ("abd", None, "bees")])).await;
     let review = run_review("How do bees dance?", &ReviewOptions::default(), &r.ctx).await.unwrap();
@@ -897,7 +903,7 @@ async fn one_outage_is_told_once() {
 #[tokio::test]
 async fn a_gate_that_brings_every_paper_back_has_not_failed() {
     let mut r = rig(0).await;
-    r.ctx.executor = Arc::new(WholeRun { gate: "0" });
+    r.ctx.executor = Arc::new(WholeRun { gate: "0", down: None });
     for i in 1..4 {
         store_paper(&r.ctx, &format!("2401.0000{i}"), &format!("Waggle dance {i}"), "Bees dance.").await;
     }
@@ -907,4 +913,24 @@ async fn a_gate_that_brings_every_paper_back_has_not_failed() {
     assert_eq!(told(&review, "check for off-topic papers"), (vec![], vec![]), "{}", review.notice);
     let (losses, notes) = told(&review, "only 1 of 3 sources on topic");
     assert_eq!((losses.len(), notes.len()), (0, 1), "{}", review.notice);
+}
+
+/// A run loses searches after the engine starts, and dies. A new process, with
+/// counts at zero, resumes it. The review still tells of those searches.
+#[tokio::test]
+async fn a_resumed_review_counts_the_searches_of_the_first_start() {
+    let mut r = rig(20).await;
+    let gate = "0, 1, 2, 3, 4, 5";
+    r.ctx.executor = Arc::new(WholeRun { gate, down: Some(r.ctx.gateway.clone()) });
+    mount_arxiv(&r.arxiv, feed(FIVE_PAPERS)).await;
+    mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
+    let died = run_review("How do bees dance?", &ReviewOptions::default(), &r.ctx).await.unwrap();
+    assert!(died.review_markdown.is_empty(), "stage 2 is down");
+    let first = r.ctx.gateway.search_tally(search::Endpoint::ArxivSearch);
+
+    r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(20, 0, 20, 0, true));
+    r.ctx.executor = Arc::new(WholeRun { gate, down: None });
+    let review = resume_review(&died.run_id, &r.ctx).await.unwrap();
+    let count = format!("{} of {} arXiv look-ups got no answer", first.lost, first.asked);
+    assert_eq!(told(&review, &count).0.len(), 1, "{count}: {}", review.notice);
 }
