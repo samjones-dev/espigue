@@ -42,10 +42,11 @@ use crate::executor::AgentExecutor;
 use crate::ttd::artifact::{ArgumentationGraph, NarrativeStatement, SynthesisArtifact};
 use crate::ttd::config::TtdConfig;
 use crate::ttd::emit::{TtdEmitRecord, emit_synthesis_stamped};
+use crate::ttd::evidence::{dump_dir, dump_synthesis, log_evidence, CountedGapResolve};
 use crate::ttd::mod_types::TtdError;
 use crate::ttd::post_process::post_process_synthesis_with_graph;
 use crate::ttd::retrieval::{ArcRetriever, NoopRetriever, RetrievalPolicy, Retriever};
-use crate::ttd::term_sheet::PromptProfile;
+use crate::ttd::term_sheet::{is_valid_source_id, PromptProfile};
 
 /// F14: model the v2/v3 Stage-2 merger runs on. The merger is the one stage that
 /// authors verbatim quotes from the cited nodes' evidence and folds candidates
@@ -404,6 +405,9 @@ pub struct EngineResult {
     /// means the output is usable but partial — callers must surface it
     /// (espigue folds it into `ReviewResult.degraded`/`notice`, which exits 2).
     pub degradations: Vec<String>,
+    /// Papers that the run read but that no claim cites. Not a degradation: a
+    /// paper may simply not bear on the question. Callers should name them.
+    pub uncovered_papers: Vec<String>,
 }
 
 /// Run the full three-stage TTD engine.
@@ -697,25 +701,42 @@ pub async fn run_engine_with_bib(
                 "ttd_perf: F14 merger output node attribution (pre-post-process)"
             );
         }
+        log_evidence("merged", &merged_synthesis);
+        let dump_dir = dump_dir();
+        if let Some(dir) = &dump_dir {
+            dump_synthesis(dir, &config.run_id, "merged", &merged_synthesis);
+        }
 
         // Post-process synthesis (7-step chain — Pitfall 5 guard).
         let post_process_start = std::time::Instant::now();
         // Quote verification runs against the same panel stage 2 drew from.
         // Fix C (probe-17 cause 2): pass the graph so DB-verified node quotes can
         // be inherited onto synthesis claims. Graph was re-verified at lines 300-353.
-        let synthesis = post_process_synthesis_with_graph(merged_synthesis, stage2_panel, &executor, config.profile, config.panel_refresher.as_ref(), Some(&graph)).await?;
+        let synthesis = post_process_synthesis_with_graph(merged_synthesis, stage2_panel, &executor, config.profile, config.panel_refresher.as_ref(), Some(&graph), &config.ttd_config.degradation_sink).await?;
         tracing::info!(
             target: "ttd_perf",
             run_id = %config.run_id,
             duration_ms = post_process_start.elapsed().as_millis() as u64,
             "ttd_perf: post-process synthesis complete"
         );
+        if let Some(dir) = &dump_dir {
+            dump_synthesis(dir, &config.run_id, "revised", &synthesis);
+        }
 
         // B2 checkpoint seam: save AFTER post_process returns — the checkpoint
         // holds the fully post-processed artifact.
         save_checkpoint(config, "synthesis", &synthesis).await;
         synthesis
     };
+
+    let uncovered_papers = uncovered_papers(&synthesis, panel, &graph);
+    tracing::info!(
+        target: "ttd_perf",
+        run_id = %config.run_id,
+        n_uncovered = uncovered_papers.len(),
+        ids = ?uncovered_papers,
+        "ttd_perf: papers that no claim cites"
+    );
 
     // ── Plan tournament (rubric-encoding Phase 1, W-e714abb4) ────────────────
     // Runs between Stage 2 and Stage 3 when opted in via `plan_mode`. The five
@@ -857,6 +878,7 @@ pub async fn run_engine_with_bib(
         yaml,
         emit_record,
         degradations,
+        uncovered_papers,
     })
 }
 
@@ -1066,9 +1088,9 @@ fn build_synthesis_machine(
             .with_profile(profile),
         ),
         gap_identify: Box::new(SynthesisGapIdentify::new(agent_id, model).with_profile(profile)),
-        gap_resolve: Box::new(
+        gap_resolve: Box::new(CountedGapResolve(
             SynthesisGapResolve::new(agent_id, model).with_profile(profile),
-        ),
+        )),
         eval_fitness: Some(Box::new(
             SynthesisEvalFitness::new(agent_id, model)
                 .with_profile(profile)
@@ -1157,6 +1179,27 @@ fn build_narrative_machine(
         run_id: run_id.to_string(), // CR-01: from EngineConfig.run_id (weave/session id)
         stage_label: "narrative".to_string(),
     })
+}
+
+/// The papers of the panel and the graph that no claim cites, in first-seen
+/// order. Built from both, and not from the refreshed panel, so that a resumed
+/// run gives the same answer.
+fn uncovered_papers(
+    synthesis: &SynthesisArtifact,
+    panel: &[ExpertResponse],
+    graph: &ArgumentationGraph,
+) -> Vec<String> {
+    let panel_ids: std::collections::HashSet<String> =
+        panel.iter().map(|p| p.expert_id.as_str().to_string()).collect();
+    let mut seen: std::collections::HashSet<&str> =
+        synthesis.claims.iter().flat_map(|c| c.sources.iter().map(String::as_str)).collect();
+    panel
+        .iter()
+        .map(|p| p.expert_id.as_str())
+        .chain(graph.nodes.iter().map(|n| n.expert_id.as_str()))
+        .filter(|id| is_valid_source_id(id, &panel_ids) && seen.insert(id))
+        .map(str::to_string)
+        .collect()
 }
 
 // ── Post-narrative helpers ────────────────────────────────────────────────────
@@ -2196,6 +2239,73 @@ mod tests {
              when engine runs under V2LitReview profile. The engine stamp block \
              must set graph.prompt_version = config.profile.graph_prompt_version(), \
              overriding the 'v1/graph' returned by gap_resolve full-regen."
+        );
+    }
+
+    /// Panel and graph papers count, a cited or repeated one does not, and an
+    /// id that names no paper is left out.
+    #[tokio::test]
+    async fn papers_that_no_claim_cites_are_named() {
+        let paper = |id: &str| {
+            let mut p = stub_panel().remove(0);
+            p.expert_id = SourceId::new(id);
+            p
+        };
+        let mut panel = stub_panel(); // cited below
+        panel.extend([paper("arxiv:unused"), paper("pmc_unused")]);
+        let mut config = EngineConfig::new("a", "m", "s", "r", "q");
+        config.ttd_config.n_initial_drafts = 1;
+        config.ttd_config.n_denoise_steps = 1;
+        let mut graph = ArgumentationGraph::new("s", "r", "q", "m", "v");
+        for id in ["arxiv:from-graph", "arxiv:from-graph", "arxiv:unused", "expert_consensus", ""] {
+            graph.nodes.push(crate::ttd::artifact::GraphNode {
+                id: "n".into(),
+                claim: "c".into(),
+                expert_id: id.into(),
+                quote: None,
+                verification_status: None,
+            });
+        }
+        // Both restored: a resumed run must name them too.
+        config.resume.graph = Some(graph);
+        config.resume.synthesis = Some(
+            crate::ttd::stages::synthesis::parse_synthesis_xml(
+                r#"<synthesis><claim><text>T.</text><sources><source id="arxiv:2105.14103"/></sources></claim></synthesis>"#,
+                "m", "v", PromptProfile::V1Delphi,
+            )
+            .unwrap(),
+        );
+        let result = run_engine(&panel, &config, Arc::new(ThreeStageStubExecutor)).await.unwrap();
+        assert_eq!(result.uncovered_papers, ["arxiv:unused", "pmc_unused", "arxiv:from-graph"]);
+        assert!(result.degradations.is_empty(), "an unused paper does not degrade the run");
+    }
+
+    /// The evidence is counted at every step where Stage 2 can lose it, and the
+    /// synthesis is saved before and after post-processing.
+    #[tokio::test]
+    async fn evidence_is_logged_at_each_stage_2_step() {
+        let mut config = EngineConfig::new("a", "m", "s", "r", "q")
+            .with_profile(PromptProfile::V2LitReview)
+            .with_retriever(Arc::new(OneSourceRetriever));
+        config.ttd_config.n_initial_drafts = 1;
+        config.ttd_config.n_denoise_steps = 1;
+
+        config.run_id = "0123456789".into();
+        let dir = tempfile::tempdir().unwrap();
+        crate::ttd::evidence::TEST_DUMP_DIR.set(Some(dir.path().to_str().unwrap().into()));
+        run_engine(&stub_panel(), &config, Arc::new(ThreeStageStubExecutor)).await.unwrap();
+        crate::ttd::evidence::TEST_DUMP_DIR.set(None);
+
+        // Post-processing turns the node id that the stub cites into a paper id.
+        for (name, source) in [("merged", "arxiv:2105.14103_c001"), ("revised", "arxiv:2105.14103")] {
+            let path = dir.path().join(format!("01234567-synthesis-{name}.yaml"));
+            let saved = SynthesisArtifact::from_yaml(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(saved.claims[0].sources, [source], "{name}");
+        }
+        let steps = crate::ttd::evidence::LOGGED_STEPS.take();
+        assert_eq!(
+            steps.iter().map(|(step, _)| step.as_str()).collect::<Vec<_>>(),
+            ["before_gap_resolve", "after_gap_resolve", "merged", "before_revision", "after_revision"]
         );
     }
 

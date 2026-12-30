@@ -1736,6 +1736,11 @@ fn replace_ids(text: &str, ids: &[(String, String)]) -> String {
     ids.iter().fold(text.to_string(), |text, (stored, public)| text.replace(stored, public))
 }
 
+/// `ids` as the review may publish them.
+fn public_names(ids: &[String], public: &[(String, String)]) -> Vec<String> {
+    ids.iter().map(|id| replace_ids(id, public)).collect()
+}
+
 /// `synthesis` with every stored id, in any of its texts, replaced.
 fn with_public_ids(
     synthesis: &SynthesisArtifact,
@@ -2172,6 +2177,13 @@ fn fold_note(degraded: bool, notice: String, note: Option<String>) -> (bool, Str
     }
 }
 
+/// Note for the papers that were read but that no claim cites, with their ids.
+fn uncovered_papers_note(ids: &[String]) -> Option<String> {
+    (!ids.is_empty()).then(|| {
+        format!("papers read but not cited by any claim: {} ({})", ids.len(), ids.join(", "))
+    })
+}
+
 /// What the published review says about its own making.
 fn review_header(
     question: &str,
@@ -2577,6 +2589,7 @@ async fn run_engine_and_finish(
     // C3: engine-internal degradations (bib-write failures, guard truncations)
     // arrive on the success path — captured here, folded into the notice below.
     let mut engine_degradations: Vec<String> = Vec::new();
+    let mut uncovered_papers: Vec<String> = Vec::new();
     // Internal ids the writer left in running prose: a note for the reader.
     let mut leftover_ids: Vec<String> = Vec::new();
     // Cited ids with no stored paper: a mistyped id, or a failed lookup.
@@ -2600,6 +2613,8 @@ async fn run_engine_and_finish(
             });
             let public_ids = public_local_ids(ctx.lit_pool.as_ref(), named.collect()).await?;
             let graph_markdown = replace_ids(&result.graph.to_markdown(), &public_ids);
+            // The published notes name these papers, so their private names go too.
+            uncovered_papers = public_names(&result.uncovered_papers, &public_ids);
             let narrative = result.synthesis.narrative.clone();
             let mut cited: Vec<String> = Vec::new();
             for c in &result.synthesis.claims {
@@ -2699,6 +2714,7 @@ async fn run_engine_and_finish(
         seed_notice,
         resumed_notice,
         leftover_ids_note(&leftover_ids),
+        uncovered_papers_note(&uncovered_papers),
         unknown_papers_note(&unknown_papers),
     ].into_iter().flatten());
     let (degraded, notice) = notes
@@ -3650,6 +3666,24 @@ mod tests {
         );
     }
 
+    /// The notice gives the number and the ids, and the run still exits 0.
+    #[test]
+    fn uncovered_papers_are_a_note_with_number_and_ids() {
+        let ids = ["arxiv:1".to_string(), "s2:2".to_string()];
+        let (degraded, notice) = fold_note(false, String::new(), uncovered_papers_note(&ids));
+        assert!(!degraded);
+        assert_eq!(
+            notice,
+            "⚠ Synthesis note: papers read but not cited by any claim: 2 (arxiv:1, s2:2)"
+        );
+        assert_eq!(uncovered_papers_note(&[]), None);
+
+        // The review publishes its notes, so a file keeps its folder private.
+        let public = [("local:Client/plan.pdf".to_string(), "local:plan.pdf".to_string())];
+        let ids = public_names(&["local:Client/plan.pdf".to_string()], &public);
+        assert!(uncovered_papers_note(&ids).unwrap().ends_with("1 (local:plan.pdf)"));
+    }
+
     // ── C3: engine degradations fold into degraded + notice ──────────────────
 
     /// A result built from an engine run WITH degradations must come out
@@ -4105,7 +4139,8 @@ mod tests {
 
     /// A run loses something before the engine, loses a trajectory in Stage 1,
     /// and dies in Stage 2. Its graph also holds a verdict that is now wrong.
-    /// The resumed review gives each loss once, and counts the checked quote.
+    /// The resumed review gives each loss once, and counts the checked quote,
+    /// which replaces one that the model made up.
     #[tokio::test]
     async fn a_resumed_review_gives_each_loss_once_and_counts_rechecked_quotes() {
         use base::error::AlzinaError;
@@ -4142,7 +4177,8 @@ mod tests {
                     "gap_identify" | "synthesis_gap_identify" => "<gaps></gaps>".into(),
                     t if t.starts_with("synthesis") => "<synthesis><narrative>N [C1].</narrative><claims>\
                         <claim id=\"C1\"><text>Permafrost thaw releases methane under warming.</text>\
-                        <sources><source id=\"local:thaw.md\"/></sources></claim></claims></synthesis>".into(),
+                        <sources><source id=\"local:thaw.md\"/></sources>\
+                        <quotes><quote source=\"local:thaw.md\">Not in the file.</quote></quotes></claim></claims></synthesis>".into(),
                     t if t.starts_with("narrative") => "Thaw releases methane [C1].".into(),
                     _ => "<fitness_evaluation><score>4</score></fitness_evaluation>".into(),
                 })

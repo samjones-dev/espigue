@@ -218,7 +218,8 @@ impl DraftGen<SynthesisArtifact> for SynthesisDraftGen {
             .map_err(TtdError::Executor)?;
 
         // Parse the XML output into a SynthesisArtifact.
-        parse_synthesis_xml(&output, &self.model, &self.prompt_version, self.profile)
+        parse_synthesis_reply(&output, &self.model, &self.prompt_version, self.profile)
+            .map(|reply| keep_and_report(reply, "draft", config))
     }
 }
 
@@ -455,7 +456,7 @@ impl GapResolve<SynthesisArtifact> for SynthesisGapResolve {
         gaps: &[IdentifiedGap],
         retrieved: &[RetrievedContext],
         executor: &Arc<dyn AgentExecutor>,
-        _config: &TtdConfig,
+        config: &TtdConfig,
     ) -> Result<SynthesisArtifact, TtdError> {
         use crate::ttd::prompts::synthesis::{
             render_synthesis_gap_resolve, render_synthesis_gap_resolve_patch,
@@ -523,11 +524,11 @@ impl GapResolve<SynthesisArtifact> for SynthesisGapResolve {
                 // <patch>. Use that answer instead of paying for it twice.
                 // One without claims would wipe the draft, so ask again.
                 if extract_xml_block(&patch_output, "patch").is_none() {
-                    let full = parse_synthesis_xml(
+                    let full = parse_synthesis_reply(
                         &patch_output, &self.model, &draft.prompt_version, self.profile,
                     );
-                    if let Some(refined) = full.ok().filter(|s| !s.claims.is_empty()) {
-                        return Ok(refined);
+                    if let Some(refined) = full.ok().filter(|(s, _)| !s.claims.is_empty()) {
+                        return Ok(keep_and_report(refined, "refinement", config));
                     }
                 }
                 tracing::debug!(
@@ -565,8 +566,8 @@ impl GapResolve<SynthesisArtifact> for SynthesisGapResolve {
             .await
             .map_err(TtdError::Executor)?;
 
-        match parse_synthesis_xml(&full_output, &self.model, &draft.prompt_version, self.profile) {
-            Ok(refined) => Ok(refined),
+        match parse_synthesis_reply(&full_output, &self.model, &draft.prompt_version, self.profile) {
+            Ok(refined) => Ok(keep_and_report(refined, "refinement", config)),
             Err(full_err) => {
                 tracing::debug!(
                     error = %full_err,
@@ -1032,7 +1033,8 @@ impl Merger<SynthesisArtifact> for SynthesisMerger {
         }
         .map_err(TtdError::Executor)?;
 
-        parse_synthesis_xml(&output, &self.model, &self.prompt_version, self.profile)
+        parse_synthesis_reply(&output, &self.model, &self.prompt_version, self.profile)
+            .map(|reply| keep_and_report(reply, "merge", config))
     }
 }
 
@@ -1228,21 +1230,194 @@ impl EvalFitness<SynthesisArtifact> for SynthesisEvalFitness {
 /// are stored verbatim and never interpolated into SQL or shell. T-B1-02
 /// acceptance: v2 removes the v1 deterministic-override design (T-23-08); the
 /// named closure path is B3's traceability VETO.
+///
+/// Also returns what was lost, in our own words, when the parser stops early.
+pub(crate) fn parse_synthesis_reply(
+    output: &str,
+    model: &str,
+    prompt_version: &str,
+    profile: PromptProfile,
+) -> Result<(SynthesisArtifact, Option<String>), TtdError> {
+    // Extract the <synthesis> block from noisy LLM output.
+    let xml_block = extract_xml_block(output, "synthesis").ok_or_else(|| {
+        TtdError::ParseFailed("no <synthesis> block in LLM output".into())
+    })?;
+    let xml_block = escape_stray_marks(&xml_block);
+    let (artifact, _marks, whole) = parse_synthesis_block(&xml_block, model, prompt_version, profile);
+    let loss = (!whole).then(|| {
+        format!(
+            "the reply could be read only in part, {} of {} claims kept",
+            artifact.claims.len(),
+            xml_block.matches("</claim>").count(),
+        )
+    });
+
+    // Provenance drift guard: claims without ANY sources mean the model's
+    // XML shape diverged from what this parser captures (or the model omitted
+    // sources). Downstream this silently degrades agreement levels and kills
+    // traceability — make it loud.
+    if !artifact.claims.is_empty()
+        && artifact.claims.iter().all(|c| c.sources.is_empty())
+    {
+        tracing::warn!(
+            n_claims = artifact.claims.len(),
+            "parse_synthesis_xml: ALL claims parsed with empty sources — \
+             provenance lost (model output shape drift or sources omitted)"
+        );
+    }
+
+    Ok((artifact, loss))
+}
+
+/// Keep what was read of a reply, and report the part that was not.
+fn keep_and_report(
+    (artifact, loss): (SynthesisArtifact, Option<String>),
+    what: &str,
+    config: &TtdConfig,
+) -> SynthesisArtifact {
+    if let Some(loss) = loss {
+        config.degradation_sink.push(format!("stage synthesis {what}: {loss}"), "");
+    }
+    artifact
+}
+
+/// `parse_synthesis_reply` for tests that do not look at the loss.
+#[cfg(test)]
 pub(crate) fn parse_synthesis_xml(
     output: &str,
     model: &str,
     prompt_version: &str,
     profile: PromptProfile,
 ) -> Result<SynthesisArtifact, TtdError> {
+    parse_synthesis_reply(output, model, prompt_version, profile).map(|(artifact, _loss)| artifact)
+}
+
+/// A revision reply: claims to change or add, not a whole synthesis (#31).
+pub(crate) struct RevisionReply {
+    /// Holds the returned claims only.
+    pub edits: SynthesisArtifact,
+    /// What each claim in `edits` says about its place, in the same order.
+    pub marks: Vec<ClaimMark>,
+    /// Claims in the reply that did not parse or were empty.
+    pub n_unreadable: usize,
+}
+
+/// The parts of a returned claim that are not part of the claim itself.
+#[derive(Debug, Default)]
+pub(crate) struct ClaimMark {
+    /// The `id` attribute; empty when absent.
+    pub id: String,
+    /// `<words>`: the words of the named claim that the reply bears on.
+    pub words: String,
+}
+
+/// Parse the `<revision>` block that `V2_REVISION_SCHEMA` asks for.
+///
+/// A reply in any other shape is an error. A whole `<synthesis>` in particular
+/// may number its claims afresh, so its ids cannot be trusted as claim names.
+/// An empty block is valid: the model found nothing to change.
+pub(crate) fn parse_revision_xml(
+    output: &str,
+    model: &str,
+    prompt_version: &str,
+) -> Result<RevisionReply, TtdError> {
+    // From the first opening tag to the last closing tag: a model may show an
+    // empty <revision></revision> in its remarks before the real one.
+    let block = match (output.find("<revision"), output.rfind("</revision>")) {
+        (Some(start), Some(end)) if start < end => &output[start..end],
+        (Some(start), _) if output[start..].starts_with("<revision/>")
+            || output[start..].starts_with("<revision />") => "",
+        _ => return Err(TtdError::ParseFailed("no <revision> block in LLM output".into())),
+    };
+
+    // Parse each claim alone. A stray `<` in one, or a missing closing tag, must
+    // not take the claims after it along.
+    let mut reply = RevisionReply {
+        edits: parse_synthesis_block("", model, prompt_version, PromptProfile::V2LitReview).0,
+        marks: Vec::new(),
+        n_unreadable: 0,
+    };
+    for claim in block.split("<claim").skip(1).filter(|c| !c.starts_with("s>")) {
+        let parsed = claim.rfind("</claim>").and_then(|end| {
+            let xml = escape_stray_marks(&format!("<claim{}</claim>", &claim[..end]));
+            let (one, marks, _whole) =
+                parse_synthesis_block(&xml, model, prompt_version, PromptProfile::V2LitReview);
+            one.claims.into_iter().next().zip(marks.into_iter().next())
+        });
+        if let Some((claim, mark)) = parsed {
+            reply.edits.claims.push(claim);
+            reply.marks.push(mark);
+        } else {
+            tracing::warn!(xml = %claim, "revision claim could not be read");
+            reply.n_unreadable += 1;
+        }
+    }
+    Ok(reply)
+}
+
+/// Escape each `<` and `&` that is part of the text, so that the parser reads it.
+///
+/// A quote is copied from a paper as it stands, and papers write "< 0.1" and
+/// "R&D". The parser stops at such a `<`, which loses all that follows, and it
+/// empties a text with such an `&`. So only a tag of our formats is a tag, and
+/// only a valid entity is an entity. The inside of a tag stays as it is.
+pub(crate) fn escape_stray_marks(xml: &str) -> String {
+    const TAGS: [&str; 40] = [
+        // Stage 2 and the revision
+        "synthesis", "revision", "claims", "claim", "text", "words", "quotes", "quote", "sources",
+        "source", "node_refs", "ref", "agreement_level", "support_level", "evidence_grade", "method",
+        "year", "lineage", "counterarguments", "counterargument", "areas_of_agreement",
+        "areas_of_disagreement", "area", "uncertainties", "uncertainty", "item", "narrative",
+        // gaps and patches
+        "gaps", "gap", "description", "query", "patch", "add",
+        // Stage 1
+        "graph", "nodes", "node", "edges", "edge", "resolution", "merges",
+    ];
+    let is_tag = |rest: &str| {
+        let name = rest[1..].strip_prefix('/').unwrap_or(&rest[1..]);
+        rest.starts_with("<!--")
+            || TAGS.iter().any(|t| {
+                name.strip_prefix(t)
+                    .is_some_and(|after| after.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/'))
+            })
+    };
+    let is_entity = |rest: &str| {
+        rest.find(';').is_some_and(|end| quick_xml::escape::unescape(&rest[..=end]).is_ok())
+    };
+
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(at) = rest.find(['<', '&']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        // How much of `rest` is markup and stays as it is.
+        let keep = if rest.starts_with('<') && is_tag(rest) {
+            rest.find('>').map_or(rest.len(), |end| end + 1)
+        } else if rest.starts_with('&') && is_entity(rest) {
+            1
+        } else {
+            out.push_str(if rest.starts_with('<') { "&lt;" } else { "&amp;" });
+            rest = &rest[1..];
+            continue;
+        };
+        out.push_str(&rest[..keep]);
+        rest = &rest[keep..];
+    }
+    out + rest
+}
+
+/// Parse the claims and sections inside one XML block. Also returns the mark of
+/// each claim, in claim order, and whether the block was read to its end.
+fn parse_synthesis_block(
+    xml_block: &str,
+    model: &str,
+    prompt_version: &str,
+    profile: PromptProfile,
+) -> (SynthesisArtifact, Vec<ClaimMark>, bool) {
     use quick_xml::events::Event;
     use quick_xml::Reader;
 
-    // Extract the <synthesis> block from noisy LLM output.
-    let xml_block = extract_xml_block(output, "synthesis").ok_or_else(|| {
-        TtdError::ParseFailed("no <synthesis> block in LLM output".into())
-    })?;
-
-    let mut reader = Reader::from_str(&xml_block);
+    let mut reader = Reader::from_str(xml_block);
     reader.trim_text(true);
 
     let mut artifact = SynthesisArtifact {
@@ -1264,11 +1439,15 @@ pub(crate) fn parse_synthesis_xml(
         gaps: vec![],
     };
 
+    let mut whole = true;
     let mut buf = Vec::new();
     let mut current_section = String::new();
     let mut current_text = String::new();
     let mut in_narrative = false;
     let mut in_claim = false;
+    let mut claim_mark = ClaimMark::default();
+    let mut claim_marks: Vec<ClaimMark> = vec![];
+    let mut in_words = false;
     // V1: pre-initialised to "divided" (existing mechanism preserved).
     // V2: None initially; set only on explicit child/attribute.
     let mut claim_agreement: Option<String> = None;
@@ -1329,6 +1508,7 @@ pub(crate) fn parse_synthesis_xml(
                         claim_method = None;
                         claim_year = None;
                         claim_lineage = None;
+                        claim_mark = ClaimMark::default();
                         // The aggregator_revision format carries agreement as a
                         // `<claim agreement="...">` ATTRIBUTE (not the
                         // `<agreement_level>` child the diffusion format uses).
@@ -1339,10 +1519,13 @@ pub(crate) fn parse_synthesis_xml(
                                 if let Ok(v) = std::str::from_utf8(&attr.value) {
                                     claim_agreement = Some(v.trim().to_string());
                                 }
+                            } else if attr.key.as_ref() == b"id" {
+                                claim_mark.id = String::from_utf8_lossy(&attr.value).trim().to_string();
                             }
                         }
                     }
                     "text" if in_claim => { in_claim_text = true; claim_text.clear(); }
+                    "words" if in_claim => { in_words = true; }
                     "agreement_level" if in_claim => { in_claim_agreement = true; }
                     "source" if in_claim => {
                         // Two source dialects exist in the prompt set:
@@ -1472,6 +1655,8 @@ pub(crate) fn parse_synthesis_xml(
                 let text = e.unescape().unwrap_or_default().to_string();
                 if in_narrative {
                     current_text.push_str(&text);
+                } else if in_words {
+                    claim_mark.words.push_str(text.trim());
                 } else if in_gap_text && in_gap {
                     gap_text.push_str(&text);
                 } else if in_claim_text {
@@ -1513,7 +1698,8 @@ pub(crate) fn parse_synthesis_xml(
                         in_gaps = false;
                     }
                     "claim" => {
-                        if !claim_text.is_empty() {
+                        // A revision may back a claim's words without a new text.
+                        if !claim_text.is_empty() || !claim_mark.words.is_empty() {
                             use crate::ttd::artifact::Claim;
                             // Normalise agreement level — dialect-specific.
                             let agreement_level = match profile {
@@ -1558,6 +1744,7 @@ pub(crate) fn parse_synthesis_xml(
                             } else {
                                 None
                             };
+                            claim_marks.push(std::mem::take(&mut claim_mark));
                             artifact.claims.push(Claim {
                                 text: claim_text.trim().to_string(),
                                 agreement_level,
@@ -1581,6 +1768,7 @@ pub(crate) fn parse_synthesis_xml(
                         v2_field_text.clear();
                     }
                     "text" if in_claim => { in_claim_text = false; }
+                    "words" => { in_words = false; }
                     "agreement_level" if in_claim => { in_claim_agreement = false; }
                     "ref" if in_claim => {
                         let r = claim_ref_text.trim().to_string();
@@ -1670,27 +1858,17 @@ pub(crate) fn parse_synthesis_xml(
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(e) => {
+                tracing::warn!(error = %e, "a synthesis reply could not be read to its end");
+                whole = false;
+                break;
+            }
             _ => {}
         }
         buf.clear();
     }
 
-    // Provenance drift guard: claims without ANY sources mean the model's
-    // XML shape diverged from what this parser captures (or the model omitted
-    // sources). Downstream this silently degrades agreement levels and kills
-    // traceability — make it loud.
-    if !artifact.claims.is_empty()
-        && artifact.claims.iter().all(|c| c.sources.is_empty())
-    {
-        tracing::warn!(
-            n_claims = artifact.claims.len(),
-            "parse_synthesis_xml: ALL claims parsed with empty sources — \
-             provenance lost (model output shape drift or sources omitted)"
-        );
-    }
-
-    Ok(artifact)
+    (artifact, claim_marks, whole)
 }
 
 /// Extract the first occurrence of `<tag>...</tag>` from noisy LLM output.
@@ -1713,7 +1891,7 @@ pub(crate) fn extract_xml_block(output: &str, tag: &str) -> Option<String> {
 /// from here, so the parse behaviour cannot drift between stages.
 pub(crate) fn parse_gaps_xml(output: &str) -> Result<Vec<IdentifiedGap>, TtdError> {
     let xml_block = match extract_xml_block(output, "gaps") {
-        Some(block) => block,
+        Some(block) => escape_stray_marks(&block),
         None => return Ok(Vec::new()),
     };
 
@@ -1773,7 +1951,10 @@ pub(crate) fn parse_gaps_xml(output: &str) -> Result<Vec<IdentifiedGap>, TtdErro
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(e) => {
+                tracing::warn!(error = %e, "a <gaps> reply could not be read to its end");
+                break;
+            }
             _ => {}
         }
         buf.clear();
@@ -1821,6 +2002,7 @@ pub(crate) fn apply_synthesis_patch(
     use quick_xml::Reader;
 
     let mut refined = draft.clone();
+    let xml_block = escape_stray_marks(&xml_block);
     let mut reader = Reader::from_str(&xml_block);
     reader.trim_text(true);
     let mut buf = Vec::new();
@@ -1875,7 +2057,10 @@ pub(crate) fn apply_synthesis_patch(
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(e) => {
+                tracing::warn!(error = %e, "a <patch> reply could not be read to its end");
+                break;
+            }
             _ => {}
         }
         buf.clear();
@@ -2757,5 +2942,78 @@ mod tests {
             let got = resolve_v3(vec![bad, NEW_SYNTHESIS]).await;
             assert_eq!(got, (vec!["New.".to_string()], 2), "first reply: {bad}");
         }
+    }
+
+    #[test]
+    fn only_our_tags_and_valid_entities_are_markup() {
+        for same in [
+            r#"<claim id="a&b"><year>2026</year><source id="x"/></claim>"#,
+            "<!-- a note --><claims\n></claims>",
+            "a &lt; b &amp; c &#60; d",
+        ] {
+            assert_eq!(escape_stray_marks(same), same);
+        }
+        assert_eq!(
+            escape_stray_marks("<text>x<y, <think>, <texts>, R&D; &nbsp; 5 <</text>"),
+            "<text>x&lt;y, &lt;think>, &lt;texts>, R&amp;D; &amp;nbsp; 5 &lt;</text>"
+        );
+    }
+
+    const STRAY: &str = "loss < 0.1 in R&D at x<y";
+
+    #[test]
+    fn stray_marks_cost_no_claim_and_no_gap() {
+        let claim = format!(r#"<claim><text>{STRAY}</text><quotes><quote source="arxiv:1">{STRAY}</quote></quotes></claim>"#);
+        let xml = format!(
+            "<synthesis><claims>{claim}{claim}</claims><uncertainties><uncertainty>{STRAY}</uncertainty></uncertainties></synthesis>"
+        );
+        let (read, loss) = parse_synthesis_reply(&xml, "m", "v", PromptProfile::V2LitReview).unwrap();
+        assert_eq!(loss, None);
+        assert_eq!(read.claims.len(), 2);
+        assert!(read.claims.iter().all(|c| c.text == STRAY && c.quotes[0].text == STRAY));
+        assert_eq!(read.uncertainties, [STRAY]);
+
+        let gap = format!("<gap><description>{STRAY}</description><query>{STRAY}</query></gap>");
+        let gaps = parse_gaps_xml(&format!("<gaps>{gap}{gap}</gaps>")).unwrap();
+        assert_eq!(gaps.len(), 2);
+        assert!(gaps.iter().all(|g| g.description == STRAY && g.query == STRAY));
+
+        let patch = format!("<patch><add>{claim}{claim}</add></patch>");
+        let patched = apply_synthesis_patch(&read, &patch).unwrap();
+        assert_eq!(patched.claims.len(), 4);
+        assert_eq!(patched.claims[3].text, STRAY);
+    }
+
+    /// A reply that cannot be read to its end loses claims, so the run must say so.
+    #[tokio::test]
+    async fn a_reply_read_in_part_is_reported() {
+        const BROKEN: &str = r#"<synthesis><claims><claim><text>Kept.</text><sources><source id="arxiv:1"/></sources></claim><claim><text>Lost.</quote></claim></claims></synthesis>"#;
+        let profile = PromptProfile::V2LitReview;
+        let exec: Arc<dyn AgentExecutor> =
+            Arc::new(RecordingExecutor { response: BROKEN.into(), invocations: Default::default() });
+        // The second refinement reply is the first that can be used.
+        let second: Arc<dyn AgentExecutor> =
+            Arc::new(Scripted { replies: vec!["no xml here", BROKEN], tasks: Default::default() });
+        let config = make_config();
+        let resolver = SynthesisGapResolve { agent_id: "a".into(), model: "m".into(), profile };
+        let old = parse_synthesis_xml(OLD_SYNTHESIS, "m", "v", profile).unwrap();
+        let fitness = FitnessEval::new(vec![]);
+        let kept = [
+            SynthesisDraftGen::new("a", "m", "v", None)
+                .with_profile(profile)
+                .generate(&[make_expert_response()], &exec, &config, None, None)
+                .await,
+            resolver.resolve(&old, &fitness, &[], &[], &exec, &config).await,
+            resolver.resolve(&old, &fitness, &[], &[], &second, &config).await,
+            SynthesisMerger::new("a", "m", "v").merge(std::slice::from_ref(&old), &exec, &config).await,
+        ];
+        for reply in kept {
+            assert_eq!(reply.unwrap().claims.len(), 1);
+        }
+        let lost = |what| format!("stage synthesis {what}: the reply could be read only in part, 1 of 2 claims kept");
+        assert_eq!(
+            config.degradation_sink.drain(),
+            [lost("draft"), lost("refinement"), lost("refinement"), lost("merge")]
+        );
     }
 }

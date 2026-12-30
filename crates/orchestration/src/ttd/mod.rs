@@ -42,6 +42,7 @@ pub mod personas;
 pub mod sampling;
 pub mod emit;
 pub mod engine;
+mod evidence;
 pub mod fitness;
 pub mod guards;
 mod mod_types;
