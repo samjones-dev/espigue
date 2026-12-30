@@ -46,7 +46,7 @@ use crate::executor::AgentExecutor;
 use crate::ttd::artifact::{Claim, ClaimQuote, MinorityReport, SynthesisArtifact};
 use crate::ttd::config::DegradationSink;
 use crate::ttd::mod_types::TtdError;
-use crate::ttd::stages::synthesis::{parse_revision_xml, parse_synthesis_xml, RevisionReply};
+use crate::ttd::stages::synthesis::{parse_revision_xml, parse_synthesis_reply, RevisionReply};
 use crate::ttd::term_sheet::{is_valid_source_id, PromptProfile};
 
 // ── Public entry point ────────────────────────────────────────────────────────
@@ -1402,12 +1402,15 @@ async fn run_revision(
         return parse_revision_xml(&output, &synthesis.model, &synthesis.prompt_version)
             .map(Revised::Edits);
     }
-    let revised = parse_synthesis_xml(
+    let (revised, loss) = parse_synthesis_reply(
         &output,
         &synthesis.model,
         &synthesis.prompt_version,
         profile,
     )?;
+    if let Some(loss) = loss {
+        return Err(TtdError::ParseFailed(loss));
+    }
 
     // Provenance guard: the revision REPLACES the synthesis. If the original
     // carried sources and the revision lost them all, the revision is a
@@ -1497,6 +1500,7 @@ mod tests {
     use async_trait::async_trait;
 
     use crate::adapter::{ExpertResponse, ResponseProvenance, SourceId};
+    use crate::ttd::stages::synthesis::parse_synthesis_xml;
 
     // ── Mock executor ─────────────────────────────────────────────────────────
 
@@ -2129,7 +2133,12 @@ time-stamped edges."
     async fn failed_revision_keeps_the_merged_synthesis_and_reports_it() {
         use base::error::AlzinaError;
         use PromptProfile::{V1Delphi, V2LitReview};
-        let failures: [(PromptProfile, RevisionReplyFn, &str); 4] = [
+        let failures: [(PromptProfile, RevisionReplyFn, &str); 5] = [
+            (
+                V1Delphi,
+                || Ok(r#"<synthesis><claim><text>T.</text><source id="arxiv:1"/></claim></text></synthesis>"#.into()),
+                "read only in part",
+            ),
             (V2LitReview, || Err(AlzinaError::Orchestration("HTTP 500".into())), "HTTP 500"),
             (V2LitReview, || Ok("no xml here".into()), "parse failed"),
             (V1Delphi, || Ok("<synthesis><claims></claims></synthesis>".into()), "no claims"),

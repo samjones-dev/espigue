@@ -38,7 +38,7 @@ use crate::ttd::artifact::{ArgumentationGraph, GraphEdge, GraphNode, NodeAnnotat
 use crate::ttd::config::TtdConfig;
 use crate::ttd::fitness::{is_valid_graph, is_valid_v2, traceability_veto_graph, FitnessEval};
 use crate::ttd::mod_types::TtdError;
-use crate::ttd::stages::synthesis::parse_gaps_xml;
+use crate::ttd::stages::synthesis::{escape_stray_marks, parse_gaps_xml};
 use crate::ttd::stages::{
     DraftGen, EvalFitness, GapIdentify, GapResolve, Merger, RetrievedContext,
 };
@@ -353,6 +353,7 @@ fn parse_extraction_xml(
     // Extract <graph>...</graph> block from the response.
     let xml_content = extract_xml_block(raw, "graph").unwrap_or_else(|| raw.to_string());
 
+    let xml_content = escape_stray_marks(&xml_content);
     let mut reader = Reader::from_str(&xml_content);
     reader.trim_text(true);
 
@@ -448,6 +449,7 @@ fn apply_resolution_xml(
     use quick_xml::Reader;
 
     let xml_content = extract_xml_block(raw, "resolution").unwrap_or_else(|| raw.to_string());
+    let xml_content = escape_stray_marks(&xml_content);
     let mut reader = Reader::from_str(&xml_content);
     reader.trim_text(true);
 
@@ -518,7 +520,7 @@ fn apply_resolution_xml(
             }
             Ok(Event::Eof) => break,
             Err(_) => {
-                tracing::debug!("resolution XML parse error or truncation; applying partial results");
+                tracing::warn!("resolution XML parse error or truncation; applying partial results");
                 break;
             }
             _ => {}
@@ -923,7 +925,9 @@ impl GapResolve<ArgumentationGraph> for GraphGapResolve {
             Ok(raw) => {
                 if let Some(xml_content) = extract_xml_block(&raw, "graph") {
                     match parse_full_graph_xml(&xml_content, &self.model, self.profile.graph_prompt_version()) {
-                        Ok(graph) => return Ok(graph),
+                        Ok(graph) if !graph.nodes.is_empty() => return Ok(graph),
+                        // An empty graph would wipe the draft.
+                        Ok(_) => tracing::debug!("gap_resolve: full regen gave no node; using heuristic"),
                         Err(e) => {
                             tracing::debug!(
                                 error = %e,
@@ -962,6 +966,8 @@ fn try_apply_patch(graph: &ArgumentationGraph, raw: &str) -> Option<Argumentatio
     use quick_xml::events::Event;
     use quick_xml::Reader;
 
+    // Not escaped: a broken patch must be refused here, so that the model is asked
+    // again. Read as text, it would pass for a patch that adds nothing.
     let mut reader = Reader::from_str(&xml_content);
     reader.trim_text(true);
     let mut buf = Vec::new();
@@ -1043,7 +1049,8 @@ fn parse_full_graph_xml(
     use quick_xml::Reader;
 
     let mut graph = ArgumentationGraph::new("", "", "", model, prompt_version);
-    let mut reader = Reader::from_str(xml_content);
+    let xml_content = escape_stray_marks(xml_content);
+    let mut reader = Reader::from_str(&xml_content);
     reader.trim_text(true);
     let mut buf = Vec::new();
 
@@ -1445,6 +1452,29 @@ mod tests {
     }
 
     // ── F14: node-id namespacing guard ─────────────────────────────────────────
+
+    /// Abstracts write "< 0.1" and "R&D". Neither may cost the nodes after it.
+    #[test]
+    fn stray_marks_cost_no_node_and_no_edge() {
+        const QUOTE: &str = "loss < 0.1 in R&D at x<y";
+        let node = |id: &str| format!("<node id=\"{id}\"><text>{QUOTE}</text><quote>{QUOTE}</quote></node>");
+        let check = |g: &ArgumentationGraph| {
+            assert_eq!(g.nodes.len(), 2);
+            for n in &g.nodes {
+                assert_eq!(n.claim, QUOTE);
+                assert_eq!(n.quote.as_deref(), Some(QUOTE));
+            }
+        };
+        let two = format!("<graph><nodes>{}{}</nodes></graph>", node("C1"), node("C2"));
+        let draft_gen = GraphDraftGen::new("agent", "model", "v1/graph");
+        check(&parse_extraction_xml(&two, "arxiv:1", &draft_gen).unwrap());
+        let read = parse_full_graph_xml(&two, "m", "v").unwrap();
+        check(&read);
+
+        let edge = format!(r#"<edge from="C1" to="C2" type="supports">{QUOTE}</edge>"#);
+        let resolved = apply_resolution_xml(read, &format!("<resolution>{edge}{edge}</resolution>")).unwrap();
+        assert_eq!(resolved.edges.len(), 2);
+    }
 
     /// F14 (probe-22): when the extraction model already paper-scopes a node id,
     /// `parse_extraction_xml` must NOT prepend expert_id again. A double-prefixed
@@ -2139,6 +2169,15 @@ mod tests {
         for bad in ["no xml here", "<graph><node id=\"cut", "<graph></graph>", "<patch></bad></patch>"] {
             let got = resolve_v3(vec![bad, FULL_GRAPH]).await;
             assert_eq!(got, (vec!["new".to_string()], 2), "first reply: {bad}");
+        }
+    }
+
+    /// Two replies without a readable node leave the draft in place.
+    #[tokio::test]
+    async fn a_second_graph_reply_without_nodes_keeps_the_draft() {
+        for bad in ["<graph></graph>", "<graph></bad></graph>"] {
+            let (claims, calls) = resolve_v3(vec!["no xml here", bad]).await;
+            assert_eq!((claims[0].as_str(), calls), ("old", 2), "second reply: {bad}");
         }
     }
 }
