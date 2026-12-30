@@ -73,6 +73,7 @@ async fn rig(calls: usize) -> Rig {
     ctx.arxiv_client = Arc::new(
         ArxivClient::new(ArxivConfig {
             base_url: arxiv.uri(),
+            ar5iv_base_url: arxiv.uri(),
             min_interval_ms: 0,
             ..ArxivConfig::default()
         })
@@ -825,6 +826,7 @@ impl AgentExecutor for WholeRun {
     ) -> AlzinaResult<String> {
         if let ("synthesis_draft", Some(gateway)) = (task, &self.down) {
             gateway.record_search(search::Endpoint::ArxivSearch, false);
+            gateway.record_save("arxiv:lost", false);
             return Err(base::error::AlzinaError::Orchestration("down".into()));
         }
         Ok(match task {
@@ -927,12 +929,16 @@ async fn a_resumed_review_counts_the_searches_of_the_first_start() {
     let died = run_review("How do bees dance?", &ReviewOptions::default(), &r.ctx).await.unwrap();
     assert!(died.review_markdown.is_empty(), "stage 2 is down");
     let first = r.ctx.gateway.search_tally(search::Endpoint::ArxivSearch);
+    let saves = r.ctx.gateway.save_tally();
 
     r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(20, 0, 20, 0, true));
     r.ctx.executor = Arc::new(WholeRun { gate, down: None });
     let review = resume_review(&died.run_id, &r.ctx).await.unwrap();
     let count = format!("{} of {} arXiv look-ups got no answer", first.lost, first.asked);
     assert_eq!(told(&review, &count).0.len(), 1, "{count}: {}", review.notice);
+    let count = format!("{} of {} papers that the searches found", saves.lost, saves.asked);
+    let (losses, notes) = told(&review, &count);
+    assert_eq!(losses.len() + notes.len(), 1, "{count}: {}", review.notice);
 }
 
 // ── Stage 0 obeys the same limits as the lanes ─────────────────────────────
@@ -1124,4 +1130,164 @@ async fn a_stalled_write_loses_no_paper() {
         .await
         .unwrap();
     assert_eq!(searchable, 12);
+}
+
+/// Cannot embed a passage with the word "broken".
+struct RefusesBroken;
+
+#[async_trait::async_trait]
+impl base::EmbeddingService for RefusesBroken {
+    async fn embed(&self, text: &str, task: EmbeddingTask) -> AlzinaResult<Vec<f32>> {
+        if text.contains("broken") {
+            return Err(base::error::AlzinaError::Search(base::error::SearchDetail {
+                message: "no embedding".into(),
+                degraded: true,
+                degradation_reason: None,
+            }));
+        }
+        WordEmbedder.embed(text, task).await
+    }
+    async fn embed_batch(
+        &self,
+        texts: &[String],
+        task: EmbeddingTask,
+    ) -> AlzinaResult<Vec<Vec<f32>>> {
+        WordEmbedder.embed_batch(texts, task).await
+    }
+    fn dimensions(&self) -> usize {
+        DIM
+    }
+}
+
+/// A paper that could not be saved is told as a loss, whether the save failed
+/// or never started. More than half of them makes the review degraded.
+#[tokio::test]
+async fn papers_that_could_not_be_saved_are_counted() {
+    let mut r = rig(0).await;
+    r.ctx.embedder = Arc::new(RefusesBroken);
+    let papers = |titles: &[&str]| -> Vec<Fetched> {
+        titles
+            .iter()
+            .map(|title| {
+                Fetched::Arxiv(ArxivResult {
+                    arxiv_id: format!("2401.{title}"),
+                    title: title.to_string(),
+                    abstract_text: "text".into(),
+                    authors: vec![],
+                    published: "2024-01-01T00:00:00Z".into(),
+                })
+            })
+            .collect()
+    };
+    save_fetched(&r.ctx, papers(&["a", "broken", "c"]), vec![], 10, SAVE_LIMIT).await;
+    let note = "1 of 3 papers that the searches found could not be saved";
+    let lost = lost_searches(&r.ctx.gateway);
+    assert_eq!((lost.len(), lost[0].mostly, lost[0].text.as_str()), (1, false, note));
+
+    let no_time = std::time::Duration::ZERO;
+    save_fetched(&r.ctx, papers(&["d", "e"]), vec![], 10, no_time).await;
+    let note = "3 of 5 papers that the searches found could not be saved";
+    let lost = lost_searches(&r.ctx.gateway);
+    assert_eq!((lost.len(), lost[0].mostly, lost[0].text.as_str()), (1, true, note));
+
+    // The same papers, found too late once more, are no new losses.
+    save_fetched(&r.ctx, papers(&["d", "e"]), vec![], 10, no_time).await;
+    assert_eq!(lost_searches(&r.ctx.gateway)[0].text, note);
+
+    // A later search saves them all.
+    r.ctx.embedder = Arc::new(WordEmbedder);
+    save_fetched(&r.ctx, papers(&["broken", "d", "e"]), vec![], 10, SAVE_LIMIT).await;
+    assert_eq!(lost_searches(&r.ctx.gateway), []);
+
+    // In a new run on this store, papers it already holds count as found.
+    r.ctx.gateway = Arc::new(LitGateway::new(0, 0, 0, true));
+    r.ctx.embedder = Arc::new(RefusesBroken);
+    save_fetched(&r.ctx, papers(&["a", "c", "broken 2"]), vec![], 10, SAVE_LIMIT).await;
+    let note = "1 of 3 papers that the searches found could not be saved";
+    assert_eq!(lost_searches(&r.ctx.gateway)[0].text, note);
+}
+
+/// Two searches save the same paper at once, and one of them fails. The paper
+/// is saved, whichever ends last.
+#[test]
+fn a_saved_paper_stays_saved() {
+    let gateway = LitGateway::new(1, 1, 1, true);
+    for saved in [false, true, false] {
+        gateway.record_save("arxiv:1", saved);
+    }
+    assert_eq!(gateway.save_tally(), search::SearchTally { asked: 1, lost: 0 });
+}
+
+// ── Full texts ─────────────────────────────────────────────────────────────
+
+/// Look for the full text of each paper, as one search does for its hits.
+async fn fetch_full_texts(r: &Rig, ids: &[&str]) {
+    let hits: Vec<FusedHit> = ids
+        .iter()
+        .map(|id| FusedHit {
+            source_type: "arxiv".into(),
+            source_id: id.to_string(),
+            title: String::new(),
+            section: None,
+            content: String::new(),
+            content_preview: String::new(),
+            relevance: 1.0,
+        })
+        .collect();
+    for handle in spawn_fulltext_promotion(&r.ctx, &hits) {
+        handle.await.unwrap();
+    }
+}
+
+/// The papers whose full text was asked for, in order.
+async fn asked_for_full_text(r: &Rig) -> Vec<String> {
+    let requests = r.arxiv.received_requests().await.unwrap();
+    requests.iter().filter_map(|q| q.url.path().strip_prefix("/abs/").map(String::from)).collect()
+}
+
+/// A full text that failed twice is not asked for again, and the slots it would
+/// have used go to another paper.
+#[tokio::test]
+async fn a_full_text_that_failed_twice_is_left_alone() {
+    let mut r = rig(0).await;
+    r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(0, 3, 0, 0, true));
+    Mock::given(wiremock::matchers::path_regex("^/abs/"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&r.arxiv)
+        .await;
+    for _ in 0..5 {
+        fetch_full_texts(&r, &["arxiv:2401.00001"]).await;
+    }
+    fetch_full_texts(&r, &["arxiv:2401.00002"]).await;
+    assert_eq!(asked_for_full_text(&r).await, ["2401.00001", "2401.00001", "2401.00002"]);
+}
+
+/// The review tells why it had only the abstract of the paper it cites. A page
+/// that is not there is no failure, and is not told.
+#[tokio::test]
+async fn a_review_tells_which_full_texts_it_could_not_download() {
+    for (slots, reply, told_as_loss) in [(9, 500, true), (0, 500, true), (9, 404, false)] {
+        let mut r = rig(20).await;
+        r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(20, slots, 20, 0, true));
+        r.ctx.executor = Arc::new(WholeRun { gate: "0, 1, 2, 3, 4, 5", down: None });
+        Mock::given(wiremock::matchers::path_regex("^/abs/"))
+            .respond_with(ResponseTemplate::new(reply))
+            .mount(&r.arxiv)
+            .await;
+        mount_arxiv(&r.arxiv, feed(FIVE_PAPERS)).await;
+        mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
+        let review = run_review("How do bees dance?", &ReviewOptions::default(), &r.ctx).await.unwrap();
+        let text = "the full text of 1 of the 1 cited papers could not be downloaded";
+        let (losses, notes) = told(&review, text);
+        assert_eq!((losses.len(), notes.len()), (usize::from(told_as_loss), 0), "{}", review.notice);
+        assert_eq!(review.review_markdown.matches(text).count(), losses.len());
+    }
+}
+
+/// Half of the cited papers is still a note. One more makes it a loss.
+#[test]
+fn undownloaded_papers_are_a_loss_only_past_half() {
+    assert_eq!(undownloaded_note(0, 4), None);
+    assert!(!undownloaded_note(2, 4).unwrap().0);
+    assert!(undownloaded_note(3, 4).unwrap().0);
 }

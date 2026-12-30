@@ -241,7 +241,11 @@ pub struct GatewaySnapshot {
     pub backoffs: usize,
 }
 
-/// Searches a run wanted from one service, and how many got no answer.
+/// Tries at the full text of one paper in a run.
+const FULLTEXT_TRIES: u32 = 2;
+
+/// Searches a run wanted from one service, and how many got no answer. Also
+/// used for the papers it wanted to save.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SearchTally {
     pub asked: usize,
@@ -316,6 +320,10 @@ pub struct LitGateway {
     /// for the same key gets `false` from `begin_flight` and should skip.
     in_flight: StdMutex<HashSet<String>>,
     tallies: StdMutex<HashMap<Endpoint, SearchTally>>,
+    /// Each paper the run wanted to save, and whether it is saved by now.
+    saves: StdMutex<HashMap<String, bool>>,
+    /// Failed tries at the full text of each paper.
+    fulltext_failures: StdMutex<HashMap<String, u32>>,
     /// arXiv searches answered this run.
     pub arxiv_searches: SearchMemo<crate::arxiv::ArxivResult>,
     /// Semantic Scholar searches answered this run, shared by Stage 0 and the
@@ -352,6 +360,8 @@ impl LitGateway {
             backoffs: StdMutex::new(0),
             in_flight: StdMutex::new(HashSet::new()),
             tallies: StdMutex::new(HashMap::new()),
+            saves: StdMutex::default(),
+            fulltext_failures: StdMutex::default(),
             arxiv_searches: SearchMemo::default(),
             s2_searches: SearchMemo::default(),
         }
@@ -483,6 +493,40 @@ impl LitGateway {
     /// Go on counting for `endpoint` from `tally`, for a run that starts again.
     pub fn restore_search_tally(&self, endpoint: Endpoint, tally: SearchTally) {
         self.tallies.lock().unwrap().insert(endpoint, tally);
+    }
+
+    /// Note whether a paper that a search found is saved now. A later search may
+    /// save a paper that failed before, and a saved paper stays saved.
+    pub fn record_save(&self, paper_id: &str, saved: bool) {
+        *self.saves.lock().unwrap().entry(paper_id.to_string()).or_default() |= saved;
+    }
+
+    /// The papers noted by [`record_save`](Self::record_save), and how many of
+    /// them are still not saved.
+    pub fn save_tally(&self) -> SearchTally {
+        let saves = self.saves.lock().unwrap();
+        SearchTally { asked: saves.len(), lost: saves.values().filter(|saved| !**saved).count() }
+    }
+
+    /// What [`record_save`](Self::record_save) has noted, to keep for a resume.
+    pub fn saves(&self) -> HashMap<String, bool> {
+        self.saves.lock().unwrap().clone()
+    }
+
+    /// Go on from `saves`, for a run that starts again.
+    pub fn restore_saves(&self, saves: HashMap<String, bool>) {
+        *self.saves.lock().unwrap() = saves;
+    }
+
+    /// Note that a try at the full text of a paper failed.
+    pub fn record_fulltext_failure(&self, paper_id: &str) {
+        *self.fulltext_failures.lock().unwrap().entry(paper_id.to_string()).or_default() += 1;
+    }
+
+    /// Whether the full text of a paper failed [`FULLTEXT_TRIES`] times. Each try
+    /// spends a budget slot that another paper could use.
+    pub fn fulltext_given_up(&self, paper_id: &str) -> bool {
+        self.fulltext_failures.lock().unwrap().get(paper_id).is_some_and(|n| *n >= FULLTEXT_TRIES)
     }
 
     /// Whether the run has made every call it may make to `endpoint`.

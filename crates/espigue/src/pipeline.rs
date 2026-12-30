@@ -999,6 +999,14 @@ async fn run_fusion_with_live_queries(
     (fused, losses, promotion_handles)
 }
 
+/// Note a try at a full text that did not end in one. The promotion itself only
+/// logs a failure and sets the status of the paper.
+async fn note_fulltext_try(pool: &sqlx::SqlitePool, gateway: &search::LitGateway, paper_id: &str) {
+    if !search::has_fulltext(pool, paper_id).await.unwrap_or(false) {
+        gateway.record_fulltext_failure(paper_id);
+    }
+}
+
 /// Spawn background full-text promotion for each hit: ar5iv HTML for `arxiv:*`,
 /// open-access PDF for `s2:*`. Each handle promotes one paper from abstract-only
 /// to full text and flips its `fulltext_status` to `indexed`; the caller awaits
@@ -1006,7 +1014,8 @@ async fn run_fusion_with_live_queries(
 /// path and the seed-papers path so both ground on full text identically.
 ///
 /// Gateway budget + single-flight gate every fetch, so re-running over papers
-/// already `indexed` (or in flight) is a cheap no-op.
+/// already `indexed` (or in flight) is a cheap no-op. So is a paper that this
+/// run has given up on.
 fn spawn_fulltext_promotion(
     ctx: &LitContext,
     hits: &[FusedHit],
@@ -1067,12 +1076,18 @@ fn spawn_fulltext_promotion(
                     }
                 };
 
+                if gateway_clone_pdf.fulltext_given_up(&s2_paper_id) {
+                    gateway_clone_pdf.end_flight(&flight_key);
+                    return;
+                }
+
                 if gateway_clone_pdf.acquire(Endpoint::PdfFetch).await == Acquire::BudgetExhausted {
                     gateway_clone_pdf.end_flight(&flight_key);
                     tracing::warn!(
                         paper_id = %s2_paper_id,
                         "ttd_perf: PDF budget exhausted in background promotion"
                     );
+                    let _ = search::set_fulltext_status(pool_clone_pdf.as_ref(), &s2_paper_id, "failed").await;
                     return;
                 }
 
@@ -1106,6 +1121,7 @@ fn spawn_fulltext_promotion(
                         "ttd_perf: background PDF promotion failed"
                     );
                 }
+                note_fulltext_try(&pool_clone_pdf, &gateway_clone_pdf, &s2_paper_id).await;
 
                 gateway_clone_pdf.end_flight(&flight_key);
 
@@ -1131,6 +1147,7 @@ fn spawn_fulltext_promotion(
         let store_clone = Arc::clone(store_arc);
         let embedder_clone: Arc<dyn base::EmbeddingService> = Arc::clone(embedder_arc);
         let gateway_clone = Arc::clone(gateway);
+        let arxiv_config = ctx.arxiv_client.config().clone();
 
         tracing::info!(
             target: "ttd_perf",
@@ -1139,7 +1156,7 @@ fn spawn_fulltext_promotion(
         );
 
         promotion_handles.push(tokio::spawn(async move {
-            use search::{Acquire, ArxivClient, ArxivConfig, Endpoint, LitChunkConfig};
+            use search::{Acquire, ArxivClient, Endpoint, LitChunkConfig};
 
             let flight_key = format!("ar5iv:{arxiv_id}");
 
@@ -1153,12 +1170,18 @@ fn spawn_fulltext_promotion(
                 return;
             }
 
+            if gateway_clone.fulltext_given_up(&paper_id) {
+                gateway_clone.end_flight(&flight_key);
+                return;
+            }
+
             if gateway_clone.acquire(Endpoint::Ar5ivFetch).await == Acquire::BudgetExhausted {
                 gateway_clone.end_flight(&flight_key);
                 tracing::warn!(
                     arxiv_id = %arxiv_id,
                     "ttd_perf: ar5iv budget exhausted in background promotion"
                 );
+                let _ = search::set_fulltext_status(pool_clone.as_ref(), &paper_id, "failed").await;
                 return;
             }
 
@@ -1172,7 +1195,7 @@ fn spawn_fulltext_promotion(
                 );
             }
 
-            let client = match ArxivClient::new(ArxivConfig::default()) {
+            let client = match ArxivClient::new(arxiv_config) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!(
@@ -1238,6 +1261,7 @@ fn spawn_fulltext_promotion(
                     "ttd_perf: background promotion failed"
                 );
             }
+            note_fulltext_try(&pool_clone, &gateway_clone, &paper_id).await;
 
             gateway_clone.end_flight(&flight_key);
 
@@ -1341,15 +1365,14 @@ async fn save_fetched(
     let (mut n_saved, mut n_known, mut n_late) = (0usize, 0usize, 0usize);
     let mut saves = tokio::task::JoinSet::new();
     let mut count = |saved: Result<bool, tokio::task::JoinError>| {
-        if matches!(saved, Ok(true)) {
-            n_saved += 1;
-        }
+        n_saved += usize::from(matches!(saved, Ok(true)));
     };
     for (_, paper) in papers {
         let id = paper.id();
         match search::paper_is_ingested(ctx.lit_pool.as_ref(), &id).await {
             Ok(true) => {
                 n_known += 1;
+                ctx.gateway.record_save(&id, true);
                 continue;
             }
             Ok(false) => {}
@@ -1359,6 +1382,8 @@ async fn save_fetched(
                 "synthesize: paper_is_ingested probe failed (DB fault, NOT a confirmed miss); proceeding to re-ingest"
             ),
         }
+        // Lost until a save succeeds, in this search or a later one.
+        ctx.gateway.record_save(&id, false);
         if saves.len() >= SAVES_AT_ONCE
             && let Some(saved) = saves.join_next().await
         {
@@ -1374,6 +1399,7 @@ async fn save_fetched(
             if let Err(e) = &saved {
                 tracing::warn!(paper_id = %id, error = %e, "synthesize: saving a paper failed; skipping");
             }
+            ctx.gateway.record_save(&id, saved.is_ok());
             saved.is_ok()
         });
     }
@@ -1450,8 +1476,18 @@ struct LostSearches {
     text: String,
 }
 
-/// One entry for each service that left a search unanswered.
+/// One entry for each service that left a search unanswered, and one for papers
+/// that were found but not saved: a paper that is not saved cannot be read.
 fn lost_searches(gateway: &search::LitGateway) -> Vec<LostSearches> {
+    let saves = gateway.save_tally();
+    let unsaved = (saves.lost > 0).then(|| LostSearches {
+        service: "store",
+        mostly: saves.lost * 2 > saves.asked,
+        text: format!(
+            "{} of {} papers that the searches found could not be saved",
+            saves.lost, saves.asked
+        ),
+    });
     [("arXiv", search::Endpoint::ArxivSearch), ("Semantic Scholar", search::Endpoint::S2)]
         .into_iter()
         .map(|(service, endpoint)| (service, gateway.search_tally(endpoint)))
@@ -1465,6 +1501,7 @@ fn lost_searches(gateway: &search::LitGateway) -> Vec<LostSearches> {
                 tally.lost, tally.asked
             ),
         })
+        .chain(unsaved)
         .collect()
 }
 
@@ -2103,6 +2140,8 @@ struct PreNotices {
     arxiv_searches: search::SearchTally,
     #[serde(default)]
     s2_searches: search::SearchTally,
+    #[serde(default)]
+    saves: std::collections::HashMap<String, bool>,
 }
 
 /// Where the notices from before the engine are kept for a resume: beside the
@@ -2120,6 +2159,7 @@ async fn store_notices(
     let notices = PreNotices {
         arxiv_searches: gateway.search_tally(search::Endpoint::ArxivSearch),
         s2_searches: gateway.search_tally(search::Endpoint::S2),
+        saves: gateway.saves(),
         ..notices.clone()
     };
     let saved = match serde_json::to_string(&notices) {
@@ -2332,6 +2372,41 @@ fn partial_coverage_note(n_fulltext: usize, n_experts: usize) -> Option<String> 
             "the first search chose {n_experts} papers, and the run had the full text of {n_fulltext} \
              and only the abstract of {}",
             n_experts - n_fulltext
+        )
+    })
+}
+
+/// How many of the `cited` papers have no full text because the download failed,
+/// was refused by the run's budget, or did not end in time. A paper that offers
+/// no full text is not one of them.
+async fn count_undownloaded(pool: &sqlx::SqlitePool, cited: &[String]) -> usize {
+    let mut n = 0;
+    for paper_id in cited {
+        let status = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT fulltext_status FROM papers WHERE paper_id = ?",
+        )
+        .bind(paper_id)
+        .fetch_optional(pool)
+        .await
+        .inspect_err(|e| tracing::warn!(%paper_id, error = %e, "full-text status not read"))
+        .ok()
+        .flatten()
+        .flatten();
+        let wanted = matches!(status.as_deref(), Some("failed" | "pending"));
+        // An earlier run may have the full text, and a later try have failed.
+        n += usize::from(wanted && !search::has_fulltext(pool, paper_id).await.unwrap_or(false));
+    }
+    n
+}
+
+/// Tell the reader why the review had only the abstract of some cited papers.
+/// The section on trust says how many abstracts; this says what went wrong.
+/// Also returns whether it was more than half, which is a loss and no note.
+fn undownloaded_note(n: usize, n_cited: usize) -> Option<(bool, String)> {
+    (n > 0).then(|| {
+        (
+            n * 2 > n_cited,
+            format!("the full text of {n} of the {n_cited} cited papers could not be downloaded or read"),
         )
     })
 }
@@ -2596,6 +2671,7 @@ async fn run_engine_and_finish(
     let mut unknown_papers: Vec<String> = Vec::new();
     // The finished review, serialised once the run's notice is known.
     let mut published = None;
+    let mut undownloaded = None;
     let (engine_yaml, graph_markdown, narrative, run_degraded, run_notice) = match engine_result {
         Ok(mut result) => {
             engine_degradations = std::mem::take(&mut result.degradations);
@@ -2624,6 +2700,8 @@ async fn run_engine_and_finish(
                     }
                 }
             }
+            let n_undownloaded = count_undownloaded(ctx.lit_pool.as_ref(), &cited).await;
+            undownloaded = undownloaded_note(n_undownloaded, cited.len());
             let mut meta = fetch_paper_meta(ctx.lit_pool.as_ref(), &cited).await;
             if !public_ids.is_empty() {
                 result.synthesis = with_public_ids(&result.synthesis, &public_ids)?;
@@ -2682,7 +2760,10 @@ async fn run_engine_and_finish(
     let engine_degradations: Vec<String> =
         gate_failure.into_iter().chain(engine_degradations).collect();
 
-    let searches_notes = add_lost_searches(&mut fusion_notice, lost_searches(&ctx.gateway));
+    let mut searches_notes = add_lost_searches(&mut fusion_notice, lost_searches(&ctx.gateway));
+    if let Some((mostly, text)) = undownloaded {
+        if mostly { fusion_notice.push(text) } else { searches_notes.push(text) }
+    }
 
     // Every loss, for the YAML. The notice names only the first few.
     let losses = all_losses(&fusion_notice, &engine_degradations, &coverage_notice);
@@ -2978,6 +3059,7 @@ pub async fn resume_review(run_id: &str, ctx: &LitContext) -> anyhow::Result<Rev
     ctx.gateway
         .restore_search_tally(search::Endpoint::ArxivSearch, pre_notices.arxiv_searches);
     ctx.gateway.restore_search_tally(search::Endpoint::S2, pre_notices.s2_searches);
+    ctx.gateway.restore_saves(std::mem::take(&mut pre_notices.saves));
 
     run_engine_and_finish(
         ctx,
