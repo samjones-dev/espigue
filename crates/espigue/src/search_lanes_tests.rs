@@ -917,10 +917,10 @@ async fn a_gate_that_brings_every_paper_back_has_not_failed() {
     assert_eq!((losses.len(), notes.len()), (0, 1), "{}", review.notice);
 }
 
-/// A run loses searches after the engine starts, and dies. A new process, with
-/// counts at zero, resumes it. The review still tells of those searches.
+/// A stage loses searches and a save, and fails. The resumed run does the stage
+/// again without a loss, so they are gone. What the first search lost stays.
 #[tokio::test]
-async fn a_resumed_review_counts_the_searches_of_the_first_start() {
+async fn a_stage_that_is_done_again_does_not_count_its_first_try() {
     let mut r = rig(20).await;
     let gate = "0, 1, 2, 3, 4, 5";
     r.ctx.executor = Arc::new(WholeRun { gate, down: Some(r.ctx.gateway.clone()) });
@@ -928,17 +928,135 @@ async fn a_resumed_review_counts_the_searches_of_the_first_start() {
     mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
     let died = run_review("How do bees dance?", &ReviewOptions::default(), &r.ctx).await.unwrap();
     assert!(died.review_markdown.is_empty(), "stage 2 is down");
-    let first = r.ctx.gateway.search_tally(search::Endpoint::ArxivSearch);
-    let saves = r.ctx.gateway.save_tally();
+    let lost_in_the_stage = |r: &Rig| {
+        let arxiv = r.ctx.gateway.search_tally(search::Endpoint::ArxivSearch);
+        (arxiv.lost, r.ctx.gateway.save_tally().lost)
+    };
+    assert!(lost_in_the_stage(&r).0 > 0 && lost_in_the_stage(&r).1 > 0);
+    let first_search = r.ctx.gateway.search_tally(search::Endpoint::S2);
+    assert!(first_search.lost > 0);
 
     r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(20, 0, 20, 0, true));
     r.ctx.executor = Arc::new(WholeRun { gate, down: None });
     let review = resume_review(&died.run_id, &r.ctx).await.unwrap();
-    let count = format!("{} of {} arXiv look-ups got no answer", first.lost, first.asked);
-    assert_eq!(told(&review, &count).0.len(), 1, "{count}: {}", review.notice);
-    let count = format!("{} of {} papers that the searches found", saves.lost, saves.asked);
-    let (losses, notes) = told(&review, &count);
-    assert_eq!(losses.len() + notes.len(), 1, "{count}: {}", review.notice);
+    assert_eq!(lost_in_the_stage(&r), (0, 0), "{}", review.notice);
+    assert_eq!(r.ctx.gateway.search_tally(search::Endpoint::S2), first_search);
+}
+
+/// A stage saved without its counts, as earlier versions did. The review says
+/// that some may be missing.
+#[tokio::test]
+async fn a_stage_without_counts_is_told() {
+    let r = rig(0).await;
+    let store = SqliteCheckpointStore::new((*r.ctx.lit_pool).clone());
+    store_notices(&store, "run", &PreNotices::default(), &r.ctx.gateway).await;
+    let nothing_done = ResumeState::default();
+    assert_eq!(notices_to_resume(&store, "run", &nothing_done).await.resumed, None);
+    let graph = orchestration::ttd::artifact::ArgumentationGraph::new("s", "r", "q", "m", "v3");
+    let graph_done = ResumeState { graph: Some(graph), ..ResumeState::default() };
+    let told = notices_to_resume(&store, "run", &graph_done).await.resumed.unwrap();
+    assert!(told.contains("not all kept"), "{told}");
+}
+
+/// Answers as [`WholeRun`] does. Stages 1 and 2 lose a search and a save with
+/// each draft and each look for gaps. At the first task named `stop_at` it says
+/// so and never answers, so that a test can kill the run there.
+struct LosesSearches {
+    gateway: Arc<LitGateway>,
+    stop_at: Option<&'static str>,
+    stopped: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl AgentExecutor for LosesSearches {
+    async fn execute(
+        &self,
+        agent: &base::identity::AgentId,
+        prompt: &str,
+        model: &str,
+        task: &str,
+    ) -> AlzinaResult<String> {
+        if ["extract_single", "gap_identify", "synthesis_draft", "synthesis_gap_identify"]
+            .contains(&task)
+        {
+            self.gateway.record_search(search::Endpoint::ArxivSearch, false);
+            self.gateway.record_search(search::Endpoint::S2, true);
+            self.gateway.record_save(&format!("arxiv:{task}"), false);
+        }
+        if self.stop_at == Some(task) {
+            self.stopped.notify_one();
+            std::future::pending::<()>().await;
+        }
+        WholeRun { gate: "0, 1, 2, 3, 4, 5", down: None }.execute(agent, prompt, model, task).await
+    }
+}
+
+/// A run is killed in or after each stage, and a new process with counts at
+/// zero resumes it. It ends with the counts of a run that nobody killed.
+#[tokio::test]
+async fn a_killed_run_ends_with_the_counts_of_an_unbroken_one() {
+    let counts = |r: &Rig| {
+        let tally = |endpoint| r.ctx.gateway.search_tally(endpoint);
+        (
+            tally(search::Endpoint::ArxivSearch),
+            tally(search::Endpoint::S2),
+            r.ctx.gateway.saves(),
+        )
+    };
+    let start = |r: &mut Rig, stop_at| {
+        let stopped = Arc::new(tokio::sync::Notify::new());
+        r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(20, 0, 20, 0, true));
+        r.ctx.executor = Arc::new(LosesSearches {
+            gateway: r.ctx.gateway.clone(),
+            stop_at,
+            stopped: stopped.clone(),
+        });
+        stopped
+    };
+    let mut unbroken = None;
+    for stop_at in [
+        None,
+        Some("extract_single"),
+        Some("gap_identify"),
+        Some("synthesis_draft"),
+        Some("synthesis_gap_identify"),
+        Some("narrative_draft"),
+        Some("the end"),
+    ] {
+        let mut r = rig(20).await;
+        mount_arxiv(&r.arxiv, feed(FIVE_PAPERS)).await;
+        mount_s2(&r.s2, s2_reply(&[("abc", None, "bee dance")])).await;
+        let stopped = start(&mut r, stop_at);
+        let pool = Arc::clone(&r.ctx.lit_pool);
+        let ctx = r.ctx.clone();
+        let mut run = tokio::spawn(async move {
+            run_review("How do bees dance?", &ReviewOptions::default(), &ctx).await.unwrap()
+        });
+        tokio::select! {
+            _ = stopped.notified() => run.abort(),
+            done = &mut run => {
+                done.unwrap();
+                assert!(matches!(stop_at, None | Some("the end")), "never came to {stop_at:?}");
+            }
+        }
+        if stop_at.is_none() {
+            assert!(counts(&r).0.lost > 0 && !counts(&r).2.is_empty());
+            unbroken = Some(counts(&r));
+            continue;
+        }
+        // "The end": every stage is saved, but the files were never written, so
+        // the caller did not mark the run as complete.
+        let run_id: String = sqlx::query_scalar("SELECT run_id FROM synthesis_runs")
+            .fetch_one(pool.as_ref())
+            .await
+            .unwrap();
+        start(&mut r, None);
+        let review = resume_review(&run_id, &r.ctx).await.unwrap();
+        assert_eq!(Some(counts(&r)), unbroken, "killed at {stop_at:?}");
+        let lost = counts(&r).0;
+        let told_once = told(&review, &format!("{} of {} arXiv look-ups", lost.lost, lost.asked));
+        assert_eq!(told_once.0.len() + told_once.1.len(), 1, "{}", review.notice);
+    }
 }
 
 // ── Stage 0 obeys the same limits as the lanes ─────────────────────────────

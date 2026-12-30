@@ -2143,9 +2143,25 @@ struct PreNotices {
 /// stage checkpoints, under a name of their own.
 const NOTICES_STAGE: &str = "notices";
 
-/// Keep the notices of the first start, with the searches counted so far. A failure is logged and does not stop the
-/// run: a later resume then says that they were not kept.
+/// Where the notices are kept with the counts as they stood after `stage`.
+fn notices_after(stage: &str) -> String {
+    format!("{NOTICES_STAGE}:{stage}")
+}
+
+/// Keep the notices of the first start, with the searches counted so far.
 async fn store_notices(
+    store: &SqliteCheckpointStore,
+    run_id: &str,
+    notices: &PreNotices,
+    gateway: &search::LitGateway,
+) {
+    store_notices_as(NOTICES_STAGE, store, run_id, notices, gateway).await;
+}
+
+/// Keep the notices and the counts so far under `name`. A failure is logged and
+/// does not stop the run: a later resume then says that they were not kept.
+async fn store_notices_as(
+    name: &str,
     store: &SqliteCheckpointStore,
     run_id: &str,
     notices: &PreNotices,
@@ -2160,7 +2176,7 @@ async fn store_notices(
     let saved = match serde_json::to_string(&notices) {
         Ok(json) => {
             let version = orchestration::ttd::artifact::code_version();
-            let saved = store.save_stage(run_id, NOTICES_STAGE, &json, &version).await;
+            let saved = store.save_stage(run_id, name, &json, &version).await;
             saved.map_err(|e| e.to_string())
         }
         Err(e) => Err(e.to_string()),
@@ -2182,6 +2198,83 @@ async fn stored_notices(store: &SqliteCheckpointStore, run_id: &str) -> PreNotic
         ),
         ..PreNotices::default()
     })
+}
+
+/// The notices and counts for a resume that goes on after the stages in
+/// `resume`. They replace the counts of the new process.
+///
+/// Each finished stage has counts of its own. A stage that was cut off is done
+/// again, with its searches, so what it had counted is left out.
+async fn notices_to_resume(
+    store: &SqliteCheckpointStore,
+    run_id: &str,
+    resume: &ResumeState,
+) -> PreNotices {
+    let stages = [
+        ("graph", resume.graph.is_some()),
+        ("synthesis", resume.synthesis.is_some()),
+        ("narrative", resume.narrative.is_some()),
+    ];
+    let Some((stage, _)) = stages.into_iter().take_while(|(_, done)| *done).last() else {
+        return stored_notices(store, run_id).await;
+    };
+    let stored = load_stage_lenient(store, run_id, &notices_after(stage)).await;
+    if let Some(notices) = stored.and_then(|cp| serde_json::from_str(&cp.payload).ok()) {
+        return notices;
+    }
+    // An earlier version saved no counts with a stage, or the write failed.
+    let mut notices = stored_notices(store, run_id).await;
+    notices.resumed.get_or_insert_with(|| {
+        "this run was resumed, and any searches it lost after its first one were not all kept"
+            .to_string()
+    });
+    notices
+}
+
+/// Saves the counts of the run with each stage, for a resume from that stage.
+struct CheckpointsWithCounts {
+    store: Arc<SqliteCheckpointStore>,
+    notices: PreNotices,
+    gateway: Arc<search::LitGateway>,
+}
+
+#[async_trait::async_trait]
+impl CheckpointStore for CheckpointsWithCounts {
+    /// The counts go first. If the run dies between the two writes, the stage
+    /// is not there, and the resume does not look at them.
+    async fn save_stage(
+        &self,
+        run_id: &str,
+        stage: &str,
+        payload: &str,
+        code_version: &str,
+    ) -> base::AlzinaResult<()> {
+        let name = notices_after(stage);
+        store_notices_as(&name, &self.store, run_id, &self.notices, &self.gateway).await;
+        self.store.save_stage(run_id, stage, payload, code_version).await
+    }
+    async fn record_run_start(&self, run: &RunRecord) -> base::AlzinaResult<()> {
+        self.store.record_run_start(run).await
+    }
+    async fn load_run(&self, run_id: &str) -> base::AlzinaResult<Option<RunRecord>> {
+        self.store.load_run(run_id).await
+    }
+    async fn load_stage(
+        &self,
+        run_id: &str,
+        stage: &str,
+    ) -> base::AlzinaResult<Option<StageCheckpoint>> {
+        self.store.load_stage(run_id, stage).await
+    }
+    async fn mark_run_status(&self, run_id: &str, status: &str) -> base::AlzinaResult<()> {
+        self.store.mark_run_status(run_id, status).await
+    }
+    async fn delete_checkpoints(&self, run_id: &str) -> base::AlzinaResult<()> {
+        self.store.delete_checkpoints(run_id).await
+    }
+    async fn list_resumable_runs(&self) -> base::AlzinaResult<Vec<RunRecord>> {
+        self.store.list_resumable_runs().await
+    }
 }
 
 /// Cap on engine degradation reasons shown verbatim in the notice; the rest
@@ -2486,7 +2579,11 @@ async fn run_engine_and_finish(
         Scope::CorpusPlusWeb => RetrievalPolicy::Live,
     };
     let checkpoint_store = Arc::new(SqliteCheckpointStore::new((*ctx.lit_pool).clone()));
-    let notices_so_far = pre_notices.clone();
+    let checkpoints_with_counts = Arc::new(CheckpointsWithCounts {
+        store: checkpoint_store.clone(),
+        notices: pre_notices.clone(),
+        gateway: ctx.gateway.clone(),
+    });
     let PreNotices {
         fusion: mut fusion_notice,
         gate_failure,
@@ -2620,7 +2717,7 @@ async fn run_engine_and_finish(
     .with_run_id(run_id.clone())
     .with_question(question)
     .with_stage_retrievers(live_retriever, local_retriever)
-    .with_checkpoint_store(checkpoint_store.clone())
+    .with_checkpoint_store(checkpoints_with_counts)
     .with_resume(resume)
     .with_profile(profile)
     .with_panel_refresher(Arc::new(LitPanelRefresher {
@@ -2712,8 +2809,6 @@ async fn run_engine_and_finish(
                     "synthesize: mark_run_status(failed) failed"
                 );
             }
-            // Stage 1 searches too. Save its counts for the resumed run.
-            store_notices(&checkpoint_store, &run_id, &notices_so_far, &ctx.gateway).await;
             let notice = format!(
                 "⚠ Synthesis degraded: engine run failed: {}. Bibliography may be partial. \
                  Resume with: espigue resume {run_id}",
@@ -3038,7 +3133,7 @@ pub async fn resume_review(run_id: &str, ctx: &LitContext) -> anyhow::Result<Rev
         "resume: run restored — re-entering engine with completed stages skipped"
     );
 
-    let mut pre_notices = stored_notices(&store, run_id).await;
+    let mut pre_notices = notices_to_resume(&store, run_id, &resume).await;
     pre_notices.version = version_note;
     ctx.gateway
         .restore_search_tally(search::Endpoint::ArxivSearch, pre_notices.arxiv_searches);
