@@ -254,8 +254,8 @@ fn trust_section(
             "- {UNQUOTED_FIGURE_MARK} in the text: the sentence has a figure that is in none of \
              the checked quotes for its findings. Look it up before you use it."
         ),
-        "- No mark in the text: a quote exists. It does not mean that the quote backs the \
-         sentence."
+        "- No mark in the text does not mean checked. A sentence with no citation was not checked \
+         at all, even if it has a figure."
             .to_string(),
         format!(
             "- Papers: {collected} collected, {} cited. For {abstracts} of those cited, the run \
@@ -366,6 +366,7 @@ mod tests {
             "## How far to trust this review\n\n- A checked quote may not support its finding.",
             "Findings with a checked quote: 1 of 2.",
             "Finding 2 has none.",
+            "No mark in the text does not mean checked. A sentence with no citation",
             "Citations with a checked quote: 1 of 3.",
             "Papers: 40 collected, 2 cited. For 1 of those",
         ] {

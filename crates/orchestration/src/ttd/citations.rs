@@ -526,7 +526,8 @@ fn render_references(references: &[Reference]) -> String {
     let mut blocks = vec![format!(
         "In the text, {CITED_ONLY_MARK} marks a paper with no checked quote for that finding. \
          {UNQUOTED_FIGURE_MARK} marks a sentence with a figure that is in none of the checked \
-         quotes for its findings. No mark does not mean that a quote backs the sentence."
+         quotes for its findings. No mark does not mean checked: a sentence with no citation was \
+         not checked at all."
     )];
     for (heading, group) in [("Quoted", quoted), ("Cited, not quoted", cited_only)] {
         if group.is_empty() {
