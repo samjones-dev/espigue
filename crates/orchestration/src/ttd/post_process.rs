@@ -44,6 +44,7 @@ use std::sync::Arc;
 use crate::adapter::ExpertResponse;
 use crate::executor::AgentExecutor;
 use crate::ttd::artifact::{MinorityReport, SynthesisArtifact};
+use crate::ttd::config::DegradationSink;
 use crate::ttd::mod_types::TtdError;
 use crate::ttd::term_sheet::{is_valid_source_id, PromptProfile};
 
@@ -74,7 +75,10 @@ pub async fn post_process_synthesis(
     profile: PromptProfile,
     resolver: Option<&Arc<dyn crate::ttd::engine::PanelRefresher>>,
 ) -> Result<SynthesisArtifact, TtdError> {
-    post_process_synthesis_with_graph(synthesis, panel, executor, profile, resolver, None).await
+    // No caller reads this sink: a failed revision is then only in the log.
+    let sink = DegradationSink::new();
+    post_process_synthesis_with_graph(synthesis, panel, executor, profile, resolver, None, &sink)
+        .await
 }
 
 /// Full post-process entry point with optional graph for Fix C quote inheritance.
@@ -82,6 +86,9 @@ pub async fn post_process_synthesis(
 /// Under V2LitReview, if `graph` is Some, inherited DB-verified graph quotes are
 /// attached to synthesis claims after verification (and re-verified before emit).
 /// Pass `None` where no graph is available (e.g. v1 path, tests without graphs).
+///
+/// A failed revision keeps the merged synthesis and pushes a reason to `sink`.
+/// Only a refused model account is an error.
 ///
 /// Engine wiring (Fix C): engine.rs:434 passes `Some(&graph)` — the graph was
 /// DB-re-verified at lines 300-353 before this point.
@@ -92,6 +99,7 @@ pub async fn post_process_synthesis_with_graph(
     profile: PromptProfile,
     resolver: Option<&Arc<dyn crate::ttd::engine::PanelRefresher>>,
     graph: Option<&crate::ttd::artifact::ArgumentationGraph>,
+    sink: &DegradationSink,
 ) -> Result<SynthesisArtifact, TtdError> {
     let panel_size = panel.len();
 
@@ -195,12 +203,33 @@ pub async fn post_process_synthesis_with_graph(
         "post_process_synthesis: step 6 — coverage gate"
     );
 
-    let synthesis = if !missing_experts.is_empty() {
+    let revised = if missing_experts.is_empty() {
+        tracing::debug!("post_process_synthesis: coverage ok — skipping revision");
+        None
+    } else {
         tracing::debug!(
             n_missing = missing_experts.len(),
             "post_process_synthesis: triggering revision pass for missing experts"
         );
-        let revised = run_revision(synthesis, panel, &missing_experts, executor, profile, graph).await?;
+        match run_revision(&synthesis, panel, &missing_experts, executor, profile, graph).await {
+            Ok(revised) => Some(revised),
+            Err(e) if e.is_account_rejected() => return Err(e),
+            // The revision is an optional extra on a paid synthesis, so its
+            // failure must not end the run (#31).
+            Err(e) => {
+                let reason = format!(
+                    "stage synthesis revision failed: {e}; merged synthesis kept, \
+                     {n} papers stay uncovered",
+                    n = missing_experts.len(),
+                );
+                tracing::warn!("{reason}");
+                sink.push(reason);
+                None
+            }
+        }
+    };
+
+    let synthesis = if let Some(revised) = revised {
         // The revision output is a fresh parse — its sources were normalised
         // pre-revision but its agreement labels come from the model/parser.
         // V1: Re-run the deterministic steps so hard thresholds override any LLM
@@ -244,7 +273,6 @@ pub async fn post_process_synthesis_with_graph(
             revised
         }
     } else {
-        tracing::debug!("post_process_synthesis: coverage ok — skipping revision");
         synthesis
     };
 
@@ -978,9 +1006,11 @@ pub fn check_expert_coverage(
 /// Run the optional revision spawn when missing experts are detected.
 ///
 /// Uses `committee/aggregator_revision.mustache` (versioned `v1/committee`).
-/// One governed dispatch. Returns the revised synthesis.
+/// One governed dispatch. Returns the revised synthesis, or an error when there
+/// is no usable one: the call failed, the reply does not parse, or it lost every
+/// claim or every source. The caller then keeps `synthesis`.
 async fn run_revision(
-    synthesis: SynthesisArtifact,
+    synthesis: &SynthesisArtifact,
     panel: &[ExpertResponse],
     missing_expert_ids: &[String],
     executor: &Arc<dyn AgentExecutor>,
@@ -1027,7 +1057,7 @@ async fn run_revision(
                 })
                 .unwrap_or_default();
             crate::ttd::prompts::lit_review::render_revision_v2(
-                &synthesis,
+                synthesis,
                 panel,
                 missing_expert_ids,
                 "500-800",
@@ -1092,43 +1122,27 @@ async fn run_revision(
     let output = executor
         .execute(&agent_id, &prompt, &synthesis.model, "revision")
         .await
-        .map_err(|e| TtdError::SpawnFailed(e.to_string()))?;
+        .map_err(TtdError::Executor)?;
 
-    // Parse the revised synthesis from the output.
-    match crate::ttd::stages::synthesis::parse_synthesis_xml(
+    let revised = crate::ttd::stages::synthesis::parse_synthesis_xml(
         &output,
         &synthesis.model,
         &synthesis.prompt_version,
         profile,
-    ) {
-        Ok(revised) => {
-            // Provenance guard: the revision REPLACES the synthesis. If the
-            // original carried sources and the revision lost them all, the
-            // revision is a provenance regression — keep the original and
-            // say so loudly rather than shipping untraceable claims.
-            let original_had_sources =
-                synthesis.claims.iter().any(|c| !c.sources.is_empty());
-            let revised_lost_sources = !revised.claims.is_empty()
-                && revised.claims.iter().all(|c| c.sources.is_empty());
-            if original_had_sources && revised_lost_sources {
-                tracing::warn!(
-                    n_original_claims = synthesis.claims.len(),
-                    n_revised_claims = revised.claims.len(),
-                    "run_revision: revised synthesis lost ALL claim sources — \
-                     rejecting revision, keeping original (provenance guard)"
-                );
-                return Ok(synthesis);
-            }
-            Ok(revised)
-        }
-        Err(e) => {
-            tracing::debug!(
-                error = %e,
-                "run_revision: parse failed — returning original synthesis"
-            );
-            Ok(synthesis) // graceful fallback: keep original if revision fails
-        }
+    )?;
+
+    // Provenance guard: the revision REPLACES the synthesis. If the original
+    // carried sources and the revision lost them all, the revision is a
+    // provenance regression — reject it rather than ship untraceable claims.
+    if revised.claims.is_empty() {
+        return Err(TtdError::ParseFailed("the revision has no claims".into()));
     }
+    let original_had_sources = synthesis.claims.iter().any(|c| !c.sources.is_empty());
+    let revised_lost_sources = revised.claims.iter().all(|c| c.sources.is_empty());
+    if original_had_sources && revised_lost_sources {
+        return Err(TtdError::ParseFailed("the revision lost all claim sources".into()));
+    }
+    Ok(revised)
 }
 
 // ── Step 7: Enrich citations + minority reports ────────────────────────────
@@ -1648,7 +1662,7 @@ mod tests {
         let missing = vec!["arxiv:2105.14104".to_string()];
 
         // Call run_revision directly with V2LitReview
-        let _result = run_revision(synthesis, &panel, &missing, &executor, PromptProfile::V2LitReview, None)
+        let _result = run_revision(&synthesis, &panel, &missing, &executor, PromptProfile::V2LitReview, None)
             .await
             .expect("run_revision must not error");
 
@@ -1791,6 +1805,78 @@ time-stamped edges."
     // modified here. See `source_ids_normalised`,
     // `normalise_does_not_split_on_literal_underscore_c`, and
     // `normalise_longest_first_then_dedup` above for the step-1 coverage.
+
+    // ── #31: a failed revision keeps the merged synthesis ────────────────────
+
+    type RevisionReplyFn = fn() -> base::AlzinaResult<String>;
+
+    /// Answers the revision call with a fixed reply or error.
+    struct RevisionStub(RevisionReplyFn);
+
+    #[async_trait]
+    impl crate::executor::AgentExecutor for RevisionStub {
+        async fn execute(
+            &self,
+            _agent_id: &base::identity::AgentId,
+            _instruction: &str,
+            _model: &str,
+            task: &str,
+        ) -> base::AlzinaResult<String> {
+            assert_eq!(task, "revision", "post-process makes no other call");
+            (self.0)()
+        }
+    }
+
+    /// Post-process a one-claim synthesis with one uncovered paper, so that the
+    /// revision runs. Returns the result and the reasons that reached the sink.
+    async fn post_process_with_revision(
+        profile: PromptProfile,
+        stub: RevisionReplyFn,
+    ) -> (Result<SynthesisArtifact, TtdError>, Vec<String>) {
+        let executor: Arc<dyn crate::executor::AgentExecutor> = Arc::new(RevisionStub(stub));
+        let panel = make_panel(&["arxiv:1", "arxiv:2"]);
+        let merged = make_synthesis(&[("Merged claim.", "divided", vec!["arxiv:1"])]);
+        let sink = DegradationSink::new();
+        let result = post_process_synthesis_with_graph(
+            merged, &panel, &executor, profile, None, None, &sink,
+        )
+        .await;
+        (result, sink.drain())
+    }
+
+    #[tokio::test]
+    async fn failed_revision_keeps_the_merged_synthesis_and_reports_it() {
+        use base::error::AlzinaError;
+        use PromptProfile::{V1Delphi, V2LitReview};
+        let failures: [(PromptProfile, RevisionReplyFn, &str); 4] = [
+            (V2LitReview, || Err(AlzinaError::Orchestration("HTTP 500".into())), "HTTP 500"),
+            (V2LitReview, || Ok("no xml here".into()), "parse failed"),
+            (V1Delphi, || Ok("<synthesis><claims></claims></synthesis>".into()), "no claims"),
+            (
+                V1Delphi,
+                || Ok("<synthesis><claim><text>T.</text></claim></synthesis>".into()),
+                "lost all claim sources",
+            ),
+        ];
+        for (profile, stub, why) in failures {
+            let (result, reasons) = post_process_with_revision(profile, stub).await;
+            let kept = result.expect("a failed revision must not end the run");
+            assert_eq!(kept.claims.len(), 1, "{why}");
+            assert_eq!(kept.claims[0].text, "Merged claim.", "{why}");
+            assert_eq!(kept.claims[0].sources, ["arxiv:1"], "{why}");
+            assert_eq!(reasons.len(), 1, "{why}: {reasons:?}");
+            assert!(reasons[0].contains(why), "{reasons:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_account_at_the_revision_ends_the_run() {
+        let (result, _) = post_process_with_revision(PromptProfile::V2LitReview, || {
+            Err(base::error::AlzinaError::AccountRejected("HTTP 402".into()))
+        })
+        .await;
+        assert!(result.unwrap_err().is_account_rejected());
+    }
 
     // ── Fix A (probe-17 cause 3): re-verify after revision ───────────────────
 
@@ -2292,6 +2378,7 @@ time-stamped edges."
             PromptProfile::V2LitReview,
             None,
             Some(&graph),
+            &DegradationSink::new(),
         )
         .await
         .expect("post_process must succeed");
@@ -2376,6 +2463,7 @@ time-stamped edges."
             PromptProfile::V2LitReview,
             None,
             Some(&graph),
+            &DegradationSink::new(),
         )
         .await
         .expect("post_process must succeed");
@@ -2428,6 +2516,7 @@ time-stamped edges."
             PromptProfile::V2LitReview,
             None,
             Some(&graph),
+            &DegradationSink::new(),
         )
         .await
         .expect("post_process must succeed");
@@ -2522,6 +2611,7 @@ time-stamped edges."
             PromptProfile::V2LitReview,
             None,
             Some(&graph),
+            &DegradationSink::new(),
         )
         .await
         .expect("post_process must succeed");
@@ -2590,6 +2680,7 @@ time-stamped edges."
             PromptProfile::V2LitReview,
             None,
             Some(&graph),
+            &DegradationSink::new(),
         )
         .await
         .expect("post_process must succeed");

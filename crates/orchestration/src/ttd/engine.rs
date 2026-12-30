@@ -659,7 +659,7 @@ pub async fn run_engine_with_bib(
         // Quote verification runs against the same panel stage 2 drew from.
         // Fix C (probe-17 cause 2): pass the graph so DB-verified node quotes can
         // be inherited onto synthesis claims. Graph was re-verified at lines 300-353.
-        let synthesis = post_process_synthesis_with_graph(merged_synthesis, stage2_panel, &executor, config.profile, config.panel_refresher.as_ref(), Some(&graph)).await?;
+        let synthesis = post_process_synthesis_with_graph(merged_synthesis, stage2_panel, &executor, config.profile, config.panel_refresher.as_ref(), Some(&graph), &config.ttd_config.degradation_sink).await?;
         tracing::info!(
             target: "ttd_perf",
             run_id = %config.run_id,
