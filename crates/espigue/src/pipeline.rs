@@ -741,7 +741,7 @@ async fn run_fusion_with_live_queries(
             }
         },
     );
-    save_fetched(ctx, arxiv_papers, s2_papers, top_k).await;
+    save_fetched(ctx, arxiv_papers, s2_papers, top_k, SAVE_LIMIT).await;
 
     // ── Lit-corpus kNN lane ─────────────────────────────────────────────────
     // Runs after the live lanes have saved their papers, so papers new today
@@ -1225,7 +1225,13 @@ const SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
 /// without an abstract, so that the panel can name them.
 ///
 /// Both lanes are saved here, best first, so one paper is not saved twice.
-async fn save_fetched(ctx: &LitContext, arxiv: Vec<Fetched>, s2: Vec<Fetched>, top_k: usize) {
+async fn save_fetched(
+    ctx: &LitContext,
+    arxiv: Vec<Fetched>,
+    s2: Vec<Fetched>,
+    top_k: usize,
+    limit: std::time::Duration,
+) {
     let started = std::time::Instant::now();
     let ranked = |papers: Vec<Fetched>| papers.into_iter().enumerate();
     let mut papers: Vec<(usize, Fetched)> = ranked(arxiv).chain(ranked(s2)).collect();
@@ -1258,14 +1264,14 @@ async fn save_fetched(ctx: &LitContext, arxiv: Vec<Fetched>, s2: Vec<Fetched>, t
                 "synthesize: paper_is_ingested probe failed (DB fault, NOT a confirmed miss); proceeding to re-ingest"
             ),
         }
-        if started.elapsed() > SAVE_LIMIT {
-            n_late += 1;
-            continue;
-        }
         if saves.len() >= SAVES_AT_ONCE
             && let Some(saved) = saves.join_next().await
         {
             count(saved);
+        }
+        if started.elapsed() > limit {
+            n_late += 1;
+            continue;
         }
         let ctx = ctx.clone();
         saves.spawn(async move {

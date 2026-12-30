@@ -833,3 +833,69 @@ async fn stage_0_shares_the_limit_on_retries() {
     assert_eq!(r.s2.received_requests().await.unwrap().len(), 2 + 3);
     assert!(stats.budget_exhausted);
 }
+
+// ── Saving: best first, once each, within a limit ──────────────────────────
+
+/// Takes a while over each passage and keeps what it was asked to embed.
+#[derive(Default)]
+struct SlowEmbedder(std::sync::Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl base::EmbeddingService for SlowEmbedder {
+    async fn embed(&self, text: &str, task: EmbeddingTask) -> AlzinaResult<Vec<f32>> {
+        self.0.lock().unwrap().push(text.to_string());
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        WordEmbedder.embed(text, task).await
+    }
+    async fn embed_batch(
+        &self,
+        texts: &[String],
+        task: EmbeddingTask,
+    ) -> AlzinaResult<Vec<Vec<f32>>> {
+        WordEmbedder.embed_batch(texts, task).await
+    }
+    fn dimensions(&self) -> usize {
+        DIM
+    }
+}
+
+/// Two services with ten papers each, the first paper the same. Time allows
+/// one batch of eight: the best of both lists, and the shared paper once.
+#[tokio::test]
+async fn saves_go_best_first_and_stop_at_the_limit() {
+    let mut r = rig(0).await;
+    let embedder = Arc::new(SlowEmbedder::default());
+    r.ctx.embedder = embedder.clone();
+    let paper = |id: String, title: String| ArxivResult {
+        arxiv_id: id,
+        abstract_text: "text".into(),
+        title,
+        authors: vec![],
+        published: "2024-01-01T00:00:00Z".into(),
+    };
+    let list = |service: &str| -> Vec<Fetched> {
+        (0..10)
+            .map(|i| match i {
+                0 => paper("2401.00000".into(), "shared".into()),
+                _ => paper(format!("2401.{service}{i}"), format!("{service} rank{i}")),
+            })
+            .map(Fetched::Arxiv)
+            .collect()
+    };
+    let limit = std::time::Duration::from_secs(1);
+    save_fetched(&r.ctx, list("1000"), list("2000"), 10, limit).await;
+
+    let mut saved: Vec<String> = sqlx::query_scalar("SELECT title FROM papers")
+        .fetch_all(r.ctx.lit_pool.as_ref())
+        .await
+        .unwrap();
+    saved.sort();
+    assert_eq!(
+        saved,
+        [
+            "1000 rank1", "1000 rank2", "1000 rank3", "1000 rank4", "2000 rank1", "2000 rank2",
+            "2000 rank3", "shared"
+        ]
+    );
+    assert_eq!(embedder.0.lock().unwrap().len(), 8, "no paper embedded twice");
+}
