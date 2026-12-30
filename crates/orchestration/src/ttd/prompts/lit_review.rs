@@ -683,6 +683,20 @@ pub fn render_gap_resolve_v2(
 
 // ── Stage 2: synthesis draft + gap prompts ────────────────────────────────────
 
+/// What a synthesis may say is missing. The model sees passages, so a paper can
+/// hold what it does not find. A claim of absence made here goes on through the
+/// plan into the prose, where nothing can check it.
+const ABSENCE_RULE_SYNTHESIS: &str = "\
+## What you may say is missing
+
+You see passages, not whole papers.
+- Do not write, in a claim or anywhere else, that a paper or the corpus lacks something (\"no study \
+measures\", \"is supported only by\", \"has not been isolated\") unless a quote says so.
+- Such a quote covers only what its paper looked at: \"none of the methods that we compared\" must not \
+become \"no method\".
+- An uncertainty or a gap asks the open question and names what would answer it. It does not say that \
+nobody has answered it.";
+
 /// Render v2 Stage-2 synthesis draft (graph-seeded) prompt.
 ///
 /// This is the heart of the v2 redesign. Reviewer role (not facilitator),
@@ -730,6 +744,8 @@ against the stored source texts.
 
 {papers}
 
+{absence_rule}
+
 {schema}
 "#,
         n = inputs.len(),
@@ -746,6 +762,7 @@ against the stored source texts.
         // there the model reads AND emits the graph dialect.
         graph_md = graph.to_markdown(),
         papers = papers_section,
+        absence_rule = ABSENCE_RULE_SYNTHESIS,
         schema = schema,
     )
 }
@@ -884,6 +901,8 @@ pub fn render_synthesis_gap_resolve_patch_v2(
 
 {conflict_path}
 
+{absence_rule}
+
 {schema}
 "#,
         gap = gap_description,
@@ -893,6 +912,7 @@ pub fn render_synthesis_gap_resolve_patch_v2(
         guards = GUARDS_BLOCK,
         reweave = REWEAVE_BLOCK,
         conflict_path = CONFLICT_PATH,
+        absence_rule = ABSENCE_RULE_SYNTHESIS,
         schema = schema,
     )
 }
@@ -3269,6 +3289,22 @@ Notable: The use of "converging" for the permafrost claim is appropriate given i
                     "{shape:?} {site}: the rule stands once"
                 );
             }
+        }
+    }
+
+    /// The draft and the gap step, which writes the whole synthesis again, see
+    /// passages only. Neither may turn "I did not see it" into "nobody did it".
+    #[test]
+    fn synthesis_prompts_limit_what_they_may_call_missing() {
+        let inputs = sample_responses();
+        let prompts = [
+            ("draft", render_synthesis_draft_graph_v2("q", &sample_graph(), &inputs, "400")),
+            ("gap resolve", render_synthesis_gap_resolve_patch_v2("<synthesis/>", "gap", &inputs, "400")),
+        ];
+        for (site, prompt) in &prompts {
+            assert!(prompt.contains("You see passages, not whole papers."), "{site}");
+            assert!(prompt.contains("unless a quote says so"), "{site}");
+            assert!(prompt.contains("asks the open question"), "{site}: gaps and uncertainties too");
         }
     }
 }
