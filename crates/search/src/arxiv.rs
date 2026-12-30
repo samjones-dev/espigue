@@ -238,6 +238,11 @@ impl ArxivClient {
         })
     }
 
+    /// The settings this client was made with.
+    pub fn config(&self) -> &ArxivConfig {
+        &self.config
+    }
+
     // ── Rate-limit gate (verbatim from s2_enrichment.rs:174-185) ─────────
 
     async fn rate_limit_gate(&self) {

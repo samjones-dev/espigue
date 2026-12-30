@@ -73,6 +73,7 @@ async fn rig(calls: usize) -> Rig {
     ctx.arxiv_client = Arc::new(
         ArxivClient::new(ArxivConfig {
             base_url: arxiv.uri(),
+            ar5iv_base_url: arxiv.uri(),
             min_interval_ms: 0,
             ..ArxivConfig::default()
         })
@@ -1215,4 +1216,48 @@ fn a_saved_paper_stays_saved() {
         gateway.record_save("arxiv:1", saved);
     }
     assert_eq!(gateway.save_tally(), search::SearchTally { asked: 1, lost: 0 });
+}
+
+// ── Full texts ─────────────────────────────────────────────────────────────
+
+/// Look for the full text of each paper, as one search does for its hits.
+async fn fetch_full_texts(r: &Rig, ids: &[&str]) {
+    let hits: Vec<FusedHit> = ids
+        .iter()
+        .map(|id| FusedHit {
+            source_type: "arxiv".into(),
+            source_id: id.to_string(),
+            title: String::new(),
+            section: None,
+            content: String::new(),
+            content_preview: String::new(),
+            relevance: 1.0,
+        })
+        .collect();
+    for handle in spawn_fulltext_promotion(&r.ctx, &hits) {
+        handle.await.unwrap();
+    }
+}
+
+/// The papers whose full text was asked for, in order.
+async fn asked_for_full_text(r: &Rig) -> Vec<String> {
+    let requests = r.arxiv.received_requests().await.unwrap();
+    requests.iter().filter_map(|q| q.url.path().strip_prefix("/abs/").map(String::from)).collect()
+}
+
+/// A full text that failed twice is not asked for again, and the slots it would
+/// have used go to another paper.
+#[tokio::test]
+async fn a_full_text_that_failed_twice_is_left_alone() {
+    let mut r = rig(0).await;
+    r.ctx.gateway = Arc::new(LitGateway::new_with_pdf(0, 3, 0, 0, true));
+    Mock::given(wiremock::matchers::path_regex("^/abs/"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&r.arxiv)
+        .await;
+    for _ in 0..5 {
+        fetch_full_texts(&r, &["arxiv:2401.00001"]).await;
+    }
+    fetch_full_texts(&r, &["arxiv:2401.00002"]).await;
+    assert_eq!(asked_for_full_text(&r).await, ["2401.00001", "2401.00001", "2401.00002"]);
 }

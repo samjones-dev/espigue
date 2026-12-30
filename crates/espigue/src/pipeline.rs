@@ -999,6 +999,14 @@ async fn run_fusion_with_live_queries(
     (fused, losses, promotion_handles)
 }
 
+/// Note a try at a full text that did not end in one. The promotion itself only
+/// logs a failure and sets the status of the paper.
+async fn note_fulltext_try(pool: &sqlx::SqlitePool, gateway: &search::LitGateway, paper_id: &str) {
+    if !search::has_fulltext(pool, paper_id).await.unwrap_or(false) {
+        gateway.record_fulltext_failure(paper_id);
+    }
+}
+
 /// Spawn background full-text promotion for each hit: ar5iv HTML for `arxiv:*`,
 /// open-access PDF for `s2:*`. Each handle promotes one paper from abstract-only
 /// to full text and flips its `fulltext_status` to `indexed`; the caller awaits
@@ -1006,7 +1014,8 @@ async fn run_fusion_with_live_queries(
 /// path and the seed-papers path so both ground on full text identically.
 ///
 /// Gateway budget + single-flight gate every fetch, so re-running over papers
-/// already `indexed` (or in flight) is a cheap no-op.
+/// already `indexed` (or in flight) is a cheap no-op. So is a paper that this
+/// run has given up on.
 fn spawn_fulltext_promotion(
     ctx: &LitContext,
     hits: &[FusedHit],
@@ -1067,6 +1076,11 @@ fn spawn_fulltext_promotion(
                     }
                 };
 
+                if gateway_clone_pdf.fulltext_given_up(&s2_paper_id) {
+                    gateway_clone_pdf.end_flight(&flight_key);
+                    return;
+                }
+
                 if gateway_clone_pdf.acquire(Endpoint::PdfFetch).await == Acquire::BudgetExhausted {
                     gateway_clone_pdf.end_flight(&flight_key);
                     tracing::warn!(
@@ -1106,6 +1120,7 @@ fn spawn_fulltext_promotion(
                         "ttd_perf: background PDF promotion failed"
                     );
                 }
+                note_fulltext_try(&pool_clone_pdf, &gateway_clone_pdf, &s2_paper_id).await;
 
                 gateway_clone_pdf.end_flight(&flight_key);
 
@@ -1131,6 +1146,7 @@ fn spawn_fulltext_promotion(
         let store_clone = Arc::clone(store_arc);
         let embedder_clone: Arc<dyn base::EmbeddingService> = Arc::clone(embedder_arc);
         let gateway_clone = Arc::clone(gateway);
+        let arxiv_config = ctx.arxiv_client.config().clone();
 
         tracing::info!(
             target: "ttd_perf",
@@ -1139,7 +1155,7 @@ fn spawn_fulltext_promotion(
         );
 
         promotion_handles.push(tokio::spawn(async move {
-            use search::{Acquire, ArxivClient, ArxivConfig, Endpoint, LitChunkConfig};
+            use search::{Acquire, ArxivClient, Endpoint, LitChunkConfig};
 
             let flight_key = format!("ar5iv:{arxiv_id}");
 
@@ -1149,6 +1165,11 @@ fn spawn_fulltext_promotion(
 
             let already_indexed = search::has_fulltext(pool_clone.as_ref(), &paper_id).await.unwrap_or(false);
             if already_indexed {
+                gateway_clone.end_flight(&flight_key);
+                return;
+            }
+
+            if gateway_clone.fulltext_given_up(&paper_id) {
                 gateway_clone.end_flight(&flight_key);
                 return;
             }
@@ -1172,7 +1193,7 @@ fn spawn_fulltext_promotion(
                 );
             }
 
-            let client = match ArxivClient::new(ArxivConfig::default()) {
+            let client = match ArxivClient::new(arxiv_config) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!(
@@ -1238,6 +1259,7 @@ fn spawn_fulltext_promotion(
                     "ttd_perf: background promotion failed"
                 );
             }
+            note_fulltext_try(&pool_clone, &gateway_clone, &paper_id).await;
 
             gateway_clone.end_flight(&flight_key);
 
