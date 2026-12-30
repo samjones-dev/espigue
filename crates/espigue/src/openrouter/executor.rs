@@ -425,6 +425,30 @@ mod tests {
         }
     }
 
+    /// #11: one request that is too large for the budget costs that call only.
+    /// The same limit without that reason is a real lack of credit.
+    #[tokio::test]
+    async fn a_402_for_one_oversized_request_is_not_an_account_rejection() {
+        for (metadata, rejected) in [
+            (r#"{"limit_source":"openrouter_credits","reason":"weight_exceeds_budget"}"#, false),
+            (r#"{"limit_source":"openrouter_credits"}"#, true),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(ResponseTemplate::new(402).set_body_string(format!(
+                    r#"{{"error":{{"code":402,"message":"m","metadata":{metadata}}}}}"#
+                )))
+                .expect(1) // the same request cannot succeed on a retry
+                .mount(&server)
+                .await;
+
+            let exec = OpenRouterExecutor::with_base_url("k", server.uri()).unwrap();
+            let err = exec.execute(&agent(), "p", "m", "graph_draft").await.unwrap_err();
+            assert_eq!(matches!(err, AlzinaError::AccountRejected(_)), rejected, "{metadata}: {err:?}");
+        }
+    }
+
     const IN_FLIGHT_402: &str = r#"{"error":{"code":402,"message":"This request would exceed your available credits given your current in-flight requests.","metadata":{"limit_source":"openrouter_in_flight_budget"}}}"#;
 
     /// #11: this 402 clears when other calls finish, so it retries like a 429.
