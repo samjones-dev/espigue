@@ -1255,36 +1255,41 @@ fn extend_unique(into: &mut Vec<String>, from: Vec<String>) {
     }
 }
 
-/// The opening of each uncovered paper that has no quote evidence in the graph.
+/// The abstract of each uncovered paper that `shown` does not hold yet.
 ///
-/// Without it the revision knows only the title of such a paper, so it can
-/// neither weave it in nor quote it (#31). The text is an exact slice of the
-/// stored prose, so a quote copied from it passes the check.
-fn uncovered_paper_openings(
+/// A graph passage often comes from the introduction or the method, and the
+/// revision then takes the problem that a paper describes for its result. The
+/// abstract says what the paper itself found (#31). For a paper without one the
+/// opening of its text stands in, but only when `shown` has nothing from it.
+///
+/// Each text is an exact slice of the stored prose, so a quote copied from it
+/// passes the check.
+fn uncovered_paper_texts(
     panel: &[ExpertResponse],
     missing_expert_ids: &[String],
-    graph: Option<&crate::ttd::artifact::ArgumentationGraph>,
+    shown: &str,
 ) -> String {
-    /// Holds an abstract and the start of an introduction.
-    const MAX_OPENING_CHARS: usize = 3000;
+    /// Longer than any normal abstract.
+    const MAX_CHARS: usize = 3000;
 
     let mut out = String::new();
     for paper in panel.iter().filter(|p| missing_expert_ids.iter().any(|id| id == p.expert_id.as_str())) {
         let id = paper.expert_id.as_str();
-        // The same test as `build_graph_evidence_with_sections`.
-        let has_evidence = graph.is_some_and(|g| {
-            g.nodes.iter().any(|n| {
-                n.expert_id == id
-                    && n.verification_status.as_deref() == Some("verified")
-                    && n.quote.as_deref().is_some_and(|q| !q.trim().is_empty())
-            })
-        });
-        let prose = paper.prose.trim();
-        if has_evidence || prose.is_empty() {
+        let sections = crate::ttd::plan::split_sections(&paper.prose);
+        let paper_abstract = sections
+            .iter()
+            .find(|(heading, body)| heading.eq_ignore_ascii_case("abstract") && !body.trim().is_empty());
+        let (kind, text) = match paper_abstract {
+            Some((_, body)) => ("abstract", body.trim()),
+            // The heading that the evidence builder gives each paper it holds.
+            None if shown.lines().any(|l| l.strip_prefix("### ").is_some_and(|l| l.split(' ').next() == Some(id))) => continue,
+            None => ("opening of the paper", paper.prose.trim()),
+        };
+        let text: String = text.chars().take(MAX_CHARS).collect();
+        if text.is_empty() || shown.contains(&text) {
             continue;
         }
-        let opening: String = prose.chars().take(MAX_OPENING_CHARS).collect();
-        out.push_str(&format!("\n### {id} — opening of the paper (no graph node)\n<paper_text id=\"{id}\">{opening}</paper_text>\n"));
+        out.push_str(&format!("\n### {id} — {kind}\n<paper_text id=\"{id}\">{text}</paper_text>\n"));
     }
     out
 }
@@ -1338,8 +1343,8 @@ async fn run_revision(
                     )
                 })
                 .unwrap_or_default();
-            let node_evidence =
-                node_evidence + &uncovered_paper_openings(panel, missing_expert_ids, graph);
+            let paper_texts = uncovered_paper_texts(panel, missing_expert_ids, &node_evidence);
+            let node_evidence = node_evidence + &paper_texts;
             crate::ttd::prompts::lit_review::render_revision_v2(
                 synthesis,
                 panel,
@@ -3255,12 +3260,40 @@ time-stamped edges."
 
         let prompt = executor.0.lock().unwrap().clone();
         assert!(prompt.contains(&format!(
-            "### arxiv:3 — opening of the paper (no graph node)\n<paper_text id=\"arxiv:3\">{PAPER_3}"
+            "### arxiv:3 — opening of the paper\n<paper_text id=\"arxiv:3\">{PAPER_3}"
         )));
         assert!(!prompt.contains("THE END"), "the opening is bounded");
         assert!(!prompt.contains("Unquoted rest"), "arxiv:2 has evidence already");
         assert!(!prompt.contains("Cited paper body"), "arxiv:1 is covered");
         assert_eq!(result.claims[0].sources, ["arxiv:1", "arxiv:3"]);
         assert!(result.claims[0].quotes[0].is_verified());
+    }
+
+    /// The abstract is shown for every uncovered paper, beside a graph passage
+    /// from elsewhere in it, but never twice.
+    #[test]
+    fn uncovered_papers_show_their_abstract_once() {
+        let mut panel = make_panel(&["arxiv:1", "arxiv:12", "arxiv:3", "arxiv:4", "arxiv:5"]);
+        for (paper, body) in panel.iter_mut().zip(["We find A.", "We find B.", "We find C.", "", "We find E."]) {
+            paper.prose = format!("## Abstract\n\n{body}\n\n## 1 Introduction\n\nOthers have a problem.");
+        }
+        let missing: Vec<String> = ["arxiv:1", "arxiv:12", "arxiv:3", "arxiv:4"].map(String::from).to_vec();
+        // arxiv:12 has a passage from its introduction, arxiv:3 its whole abstract.
+        let shown = "### arxiv:12 — high credibility\n- node `x`\n  quote: \"Others have a problem.\"\n\
+                     ### arxiv:3\n  context section \"Abstract\":\n  We find C.\n";
+        let texts = uncovered_paper_texts(&panel, &missing, shown);
+        assert_eq!(
+            texts,
+            "\n### arxiv:1 — abstract\n<paper_text id=\"arxiv:1\">We find A.</paper_text>\n\
+             \n### arxiv:12 — abstract\n<paper_text id=\"arxiv:12\">We find B.</paper_text>\n\
+             \n### arxiv:4 — opening of the paper\n<paper_text id=\"arxiv:4\">## Abstract\n\n\n\n## 1 Introduction\n\n\
+             Others have a problem.</paper_text>\n"
+        );
+
+        // Without an abstract, a passage that is there already is enough.
+        panel[1].prose = "## 1 Introduction\n\nOthers have a problem.".into();
+        panel[0].prose = "Opening of paper one.".into(); // arxiv:1 is not arxiv:12
+        let texts = uncovered_paper_texts(&panel, &missing, shown);
+        assert!(!texts.contains("arxiv:12") && texts.contains("Opening of paper one."), "{texts}");
     }
 }

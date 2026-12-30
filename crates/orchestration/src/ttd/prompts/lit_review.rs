@@ -296,6 +296,8 @@ stand in that claim and in no other, character-for-character.
 Do not use a correction to add a finding: a finding that no claim states is a new claim.
 - Every number that you write MUST stand in the quote or in the claim that you correct. A claim with
 any other number is refused.
+- State what the paper itself did or found, not the problem or the earlier work that it describes.
+Its abstract tells you which is which.
 - You see passages, not whole papers. Do not write that a paper or the corpus lacks something ("no
 paper shows", "is not reported") unless a quote says so. If a current claim says that nothing
 shows a thing and an uncovered paper shows it, correct that claim.
@@ -305,8 +307,8 @@ Every other point stays as it is.
 - Write no paper ids, claim ids or lists of sources in `<text>`. The quoted paper becomes a source of
 the claim by itself.
 - Each `<quote>` MUST be copied character-for-character from the '## Quote evidence' section,
-with `source` (the paper id) and `node` (the node id). A quote from an `opening of the paper`
-has `source` only. Do NOT invent quotes or node ids.
+with `source` (the paper id) and `node` (the node id). A quote from an `abstract` or an `opening of
+the paper` has `source` only. Do NOT invent quotes or node ids.
 - `support_level` must fit all the papers of the claim together, the old ones and the new.
 - Add `<counterarguments><counterargument>...</counterargument></counterarguments>` only for a published
 disagreement, with its source named.
@@ -1263,8 +1265,8 @@ with its node id. Copy a quote into a claim tagged with that node id:
 `<quote source="PAPER_ID" node="NODE_ID">copied text</quote>`. Copy
 character-for-character: quotes are checked mechanically. If a paper has no passage
 that bears on this review, leave the paper out. Never fabricate a quote.
-A paper marked `opening of the paper (no graph node)` has no nodes. Quote its text
-with `source=` only: `<quote source="PAPER_ID">copied text</quote>`.
+A block marked `abstract` or `opening of the paper` has no node. Quote its text with
+`source=` only: `<quote source="PAPER_ID">copied text</quote>`.
 Also back a claim that cites a paper but has no quote from it, where a node shows it.
 
 {node_evidence}
@@ -2466,6 +2468,7 @@ mod tests {
         // three", and with it changed claims grew to three times their length.
         assert!(!prompt.contains("## Depth of each claim"), "must not ask for long claims");
         assert!(!prompt.contains("<synthesis>"), "must not show the full-synthesis schema");
+        assert!(prompt.contains("what the paper itself did or found"), "background is not a result");
         // Missing paper title/year present
         assert!(prompt.contains("Methane from permafrost"), "missing missing paper title");
         assert!(prompt.contains("2023"), "missing missing paper year");
