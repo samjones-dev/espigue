@@ -1854,6 +1854,7 @@ fn review_header(
             id: run_id.to_string(),
             degraded,
             notice: notice.to_string(),
+            losses: Vec::new(),
             espigue_version: env!("CARGO_PKG_VERSION").to_string(),
             papers_collected,
             settings: RunSettings {
@@ -1869,6 +1870,21 @@ fn review_header(
             merge: opts.merger_model.clone().unwrap_or_else(|| opts.model.clone()),
         },
     }
+}
+
+/// Every loss of a run once, in the order the notice gives them.
+fn all_losses(
+    fusion: &Option<String>,
+    engine: &[String],
+    coverage: &Option<String>,
+) -> Vec<String> {
+    let mut losses: Vec<String> = Vec::new();
+    for loss in fusion.iter().chain(engine).chain(coverage) {
+        if !losses.contains(loss) {
+            losses.push(loss.clone());
+        }
+    }
+    losses
 }
 
 /// Note for cited ids that match no stored paper, or `None` when all match.
@@ -2152,6 +2168,9 @@ async fn run_engine_and_finish(
     // The gate runs before the engine, so its failure comes first.
     engine_degradations.splice(0..0, gate_failure);
 
+    // Every loss, for the YAML. The notice names only the first few.
+    let losses = all_losses(&fusion_notice, &engine_degradations, &coverage_notice);
+
     // Compose the final notice.
     let (degraded, notice) = if run_degraded {
         (true, run_notice)
@@ -2177,7 +2196,8 @@ async fn run_engine_and_finish(
     let (synthesis_yaml, review_markdown) = match &published {
         None => (engine_yaml, String::new()),
         Some((synthesis, references)) => {
-            let header = review_header(question, opts, &run_id, top_k, papers_collected, degraded, &notice);
+            let mut header = review_header(question, opts, &run_id, top_k, papers_collected, degraded, &notice);
+            header.run.losses = losses;
             let yaml = match profile {
                 PromptProfile::V1Delphi => engine_yaml,
                 _ => emit_review(synthesis, &header, references).unwrap_or_else(|e| {
@@ -2691,6 +2711,28 @@ mod tests {
         for file in [&r.review_markdown, &r.synthesis_yaml] {
             assert!(file.contains("all sources kept"), "{file}");
         }
+    }
+
+    /// The notice stops at a few losses. The files give them all.
+    #[tokio::test]
+    async fn every_loss_reaches_the_files() {
+        let engine: Vec<String> = [1, 2, 3, 4, 5, 6, 6].map(|n| format!("draft {n} failed")).into();
+        let losses = all_losses(&Some("S2 failed".into()), &engine, &Some("abstracts only".into()));
+        assert_eq!(losses.len(), 8);
+        assert_eq!((losses[0].as_str(), losses[6].as_str()), ("S2 failed", "draft 6 failed"));
+
+        let lost = PreNotices {
+            fusion: Some("S2 failed".into()),
+            gate_failure: Some("gate down".into()),
+            ..PreNotices::default()
+        };
+        let r = publish(lost, ONE_CLAIM).await;
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&r.synthesis_yaml).unwrap();
+        assert_eq!(yaml["run"]["losses"][0], "S2 failed");
+        assert_eq!(yaml["run"]["losses"][1], "gate down");
+        // The third is the test's own: its panel is empty.
+        assert_eq!(yaml["run"]["losses"].as_sequence().unwrap().len(), 3);
+        assert!(r.review_markdown.contains("This run reported 3 losses."), "{}", r.review_markdown);
     }
 
     const ONE_CLAIM: &str = "- text: It helps.

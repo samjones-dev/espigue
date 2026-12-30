@@ -34,7 +34,18 @@ pub fn render_review(
         ),
     ];
     if !header.run.notice.is_empty() {
-        sections.push(format!("> {}", one_line(&header.run.notice)));
+        let total = match header.run.losses.len() {
+            0 => String::new(),
+            1 => "
+>
+> This run reported 1 loss.".to_string(),
+            n => format!(
+                "
+>
+> This run reported {n} losses. `run.losses` in `synthesis.yaml` lists them all."
+            ),
+        };
+        sections.push(format!("> {}{total}", one_line(&header.run.notice)));
     }
     sections.push(trust_section(synthesis, header, references));
     sections.push(findings_table(synthesis));
@@ -312,6 +323,7 @@ mod tests {
                 id: "run-1".into(),
                 degraded: true,
                 notice: "⚠ Synthesis degraded: one source failed".into(),
+                losses: vec!["one source failed".into(), "one draft failed".into()],
                 espigue_version: "0.0.0".into(),
                 papers_collected: Some(40),
                 settings: RunSettings {
@@ -344,7 +356,9 @@ mod tests {
         let (top, prose) = review.split_once("## Introduction").unwrap();
         for want in [
             "Drafts: small. Final text: large. Run: `run-1`.",
-            "> ⚠ Synthesis degraded: one source failed",
+            "> ⚠ Synthesis degraded: one source failed
+>
+> This run reported 2 losses.",
             "## How far to trust this review\n\n- A checked quote may not support its finding.",
             "Findings with a checked quote: 1 of 2.",
             "Finding 2 has none.",
