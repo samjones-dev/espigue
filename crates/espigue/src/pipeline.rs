@@ -620,8 +620,6 @@ async fn run_fusion_with_live_queries(
     top_k: usize,
     policy: RetrievalPolicy,
 ) -> (Vec<FusedHit>, Option<String>, Vec<tokio::task::JoinHandle<()>>) {
-    use base::{VectorFilters, VectorStore};
-
     let lit_store = &ctx.lit_store;
     let s2_client = &ctx.s2_client;
     let embedder = &ctx.embedder;
@@ -701,10 +699,7 @@ async fn run_fusion_with_live_queries(
     let internal_start = std::time::Instant::now();
     let search_local = policy == RetrievalPolicy::LocalOnly || warm_internal_lane_enabled();
     let (internal_hits, internal_degraded) = if search_local {
-        match lit_store
-            .search(&query_vec, top_k, &VectorFilters::default())
-            .await
-        {
+        match search::nearest_papers(lit_store.as_ref(), &query_vec, top_k).await {
             Ok(vec_hits) => {
                 let hits: Vec<base::SearchResultHit> = vec_hits
                     .into_iter()

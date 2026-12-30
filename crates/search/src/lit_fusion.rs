@@ -20,9 +20,9 @@
 //! - Loud-degrade: always return whatever hits exist plus an `Option<String>`
 //!   degradation reason. Never hard-fail the dispatch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use base::SearchResultHit;
+use base::{AlzinaResult, SearchResultHit, VectorFilters, VectorHit, VectorStore};
 
 use crate::quality::{QualityThresholds, assess_quality, quality_degradation_reason};
 
@@ -110,6 +110,35 @@ struct AccRow {
     content_preview: String,
 }
 
+/// The largest `k` sqlite-vec accepts.
+const MAX_KNN: usize = 4096;
+
+/// The `top_k` papers nearest to `vector`, nearest first, each as its best
+/// chunk.
+///
+/// The store ranks chunks, and one paper stored in full can hold every one of
+/// the nearest. So this asks for more chunks until enough papers turn up.
+pub async fn nearest_papers(
+    store: &dyn VectorStore,
+    vector: &[f32],
+    top_k: usize,
+) -> AlzinaResult<Vec<VectorHit>> {
+    let mut k = top_k.saturating_mul(10).clamp(1, MAX_KNN);
+    loop {
+        let chunks = store.search(vector, k, &VectorFilters::default()).await?;
+        let mut seen = HashSet::new();
+        let papers: Vec<VectorHit> = chunks
+            .into_iter()
+            .filter(|h| seen.insert(h.metadata.source_id.clone()))
+            .take(top_k)
+            .collect();
+        if papers.len() >= top_k || k == MAX_KNN {
+            return Ok(papers);
+        }
+        k = (k * 4).min(MAX_KNN);
+    }
+}
+
 /// Merge one service's answers to several queries into one ranked lane.
 ///
 /// A paper counts once, at its best rank, so each query's top paper comes
@@ -147,7 +176,8 @@ pub fn merge_ranked<T>(answers: Vec<Vec<T>>, id: impl Fn(&T) -> String) -> Vec<T
 /// top hit has `relevance = 1.0`.
 ///
 /// Every lane must carry canonical paper ids: they alone are the dedup key, so
-/// a paper found by two lanes is one entry with two votes.
+/// a paper found by two lanes is one entry with two votes. A lane gives a paper
+/// one vote, at its best rank, however many of its chunks the lane holds.
 pub fn fuse_rrf_three_lane(
     internal_hits: &[SearchResultHit],
     arxiv_hits: &[ArxivHit],
@@ -181,7 +211,9 @@ pub fn fuse_rrf_three_lane(
     };
 
     // Lane 1: internal hybrid hits (source_type comes from the hit itself).
-    for (i, h) in internal_hits.iter().enumerate() {
+    let mut seen = HashSet::new();
+    let papers = internal_hits.iter().filter(|h| seen.insert(h.source_id.as_str()));
+    for (i, h) in papers.enumerate() {
         vote(
             &h.source_id,
             i + 1,
@@ -197,7 +229,9 @@ pub fn fuse_rrf_three_lane(
     }
 
     // Lane 2: arxiv hits.
-    for (i, h) in arxiv_hits.iter().enumerate() {
+    let mut seen = HashSet::new();
+    let papers = arxiv_hits.iter().filter(|h| seen.insert(h.arxiv_id.as_str()));
+    for (i, h) in papers.enumerate() {
         vote(
             &h.arxiv_id,
             i + 1,
@@ -213,7 +247,9 @@ pub fn fuse_rrf_three_lane(
     }
 
     // Lane 3: S2 hits.
-    for (i, h) in s2_hits.iter().enumerate() {
+    let mut seen = HashSet::new();
+    let papers = s2_hits.iter().filter(|h| seen.insert(h.paper_id.as_str()));
+    for (i, h) in papers.enumerate() {
         vote(
             &h.paper_id,
             i + 1,
@@ -930,5 +966,22 @@ mod tests {
         let answers = vec![vec!["a", "b", "c"], vec!["d", "c"], vec!["e", "b", "d"]];
         // d is first for one query and also found by another, so it leads.
         assert_eq!(merge_ranked(answers, |p| p.to_string()), ["d", "a", "e", "b", "c"]);
+    }
+
+    /// Splitting a paper's text into more chunks does not raise its score, and
+    /// does not push the papers after it down the ranks.
+    #[test]
+    fn a_lane_gives_each_paper_one_vote() {
+        let whole = [make_internal("arxiv", "arxiv:1"), make_internal("arxiv", "arxiv:2")];
+        let mut split = vec![make_internal("arxiv", "arxiv:1"); 5];
+        split.push(make_internal("arxiv", "arxiv:2"));
+
+        let score = |hits: &[SearchResultHit]| -> Vec<(String, f32)> {
+            fuse_rrf_three_lane(hits, &[], &[], 60.0)
+                .into_iter()
+                .map(|h| (h.source_id, h.relevance))
+                .collect()
+        };
+        assert_eq!(score(&split), score(&whole));
     }
 }

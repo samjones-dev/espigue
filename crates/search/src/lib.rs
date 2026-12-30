@@ -95,6 +95,7 @@ pub use s2_enrichment::{
 pub mod lit_fusion;
 pub use lit_fusion::{
     ArxivHit, FusedHit, RRF_K_DEFAULT, S2Hit, apply_rerank, fuse_rrf_three_lane, gate_fused, merge_ranked,
+    nearest_papers,
 };
 
 // ── Phase 21 Plan 03 module registrations ────────────────────────────────

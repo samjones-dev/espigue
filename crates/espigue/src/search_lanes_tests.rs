@@ -373,3 +373,48 @@ async fn silent_service_is_named_in_the_notice() {
     );
     assert!(!notice.contains("arXiv"), "{notice:?}");
 }
+
+// ── #39: the local lane counts papers, not chunks ──────────────────────────
+
+/// Store `n` chunks of one paper that all say the same thing.
+async fn store_chunks(ctx: &LitContext, id: &str, text: &str, n: i64) {
+    use base::{EmbeddingService, VectorStore};
+    let vector = WordEmbedder.embed(text, EmbeddingTask::Passage).await.unwrap();
+    for chunk_index in 0..n {
+        ctx.lit_store
+            .insert(
+                &vector,
+                base::VectorMetadata {
+                    source_type: "arxiv".into(),
+                    source_id: id.into(),
+                    chunk_index,
+                    content_preview: text.into(),
+                    source_agent: None,
+                    source_date: None,
+                    weave_id: None,
+                    section: None,
+                    domain: None,
+                    indexed_at: "2024-01-01T00:00:00Z".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// One paper with 150 near-identical chunks, all closer to the query than nine
+/// papers with one chunk each: more than the first fetch for `top_k` 10 holds.
+#[tokio::test]
+async fn long_paper_does_not_crowd_out_short_ones() {
+    let r = rig(0).await;
+    store_chunks(&r.ctx, "arxiv:long", "bee waggle dance", 150).await;
+    for i in 0..9 {
+        store_chunks(&r.ctx, &format!("arxiv:short{i}"), &format!("bee dance topic{i}"), 1).await;
+    }
+    let (hits, notice, _) =
+        run_three_lane_fusion(&r.ctx, "bee waggle dance", 10, RetrievalPolicy::LocalOnly).await;
+    let got = ids(&hits);
+    assert_eq!(got.len(), 10, "{got:?}");
+    assert_eq!(got[0], "arxiv:long");
+    assert_eq!(notice, None);
+}
