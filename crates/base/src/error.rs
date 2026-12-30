@@ -135,6 +135,11 @@ pub enum AlzinaError {
     #[error("orchestration error: {0}")]
     Orchestration(String),
 
+    /// The model provider refused the account itself: bad key or no credit.
+    /// Every later call will fail the same way, so callers should stop.
+    #[error("model account rejected: {0}")]
+    AccountRejected(String),
+
     #[error("session error: {0}")]
     Session(String),
 

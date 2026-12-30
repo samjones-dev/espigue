@@ -251,7 +251,7 @@ impl GapIdentify<String> for NarrativeCritique {
         let output = executor
             .execute(&agent_id, &prompt, &self.model, "narrative_critique")
             .await
-            .map_err(|e| TtdError::SpawnFailed(e.to_string()))?;
+            .map_err(TtdError::Executor)?;
 
         parse_gaps_xml(&output)
     }
@@ -385,7 +385,7 @@ impl GapResolve<String> for NarrativeRefine {
         executor
             .execute(&agent_id, &prompt, &self.model, "narrative_refine")
             .await
-            .map_err(|e| TtdError::SpawnFailed(e.to_string()))
+            .map_err(TtdError::Executor)
     }
 }
 

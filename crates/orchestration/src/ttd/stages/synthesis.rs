@@ -365,7 +365,7 @@ impl GapIdentify<SynthesisArtifact> for SynthesisGapIdentify {
         let output = executor
             .execute(&agent_id, &prompt, &self.model, "synthesis_gap_identify")
             .await
-            .map_err(|e| TtdError::SpawnFailed(e.to_string()))?;
+            .map_err(TtdError::Executor)?;
 
         // Parse XML gaps response.
         match parse_gaps_xml(&output) {
@@ -514,7 +514,7 @@ impl GapResolve<SynthesisArtifact> for SynthesisGapResolve {
         let patch_output = executor
             .execute(&agent_id, &patch_prompt, &self.model, "synthesis_gap_resolve_patch")
             .await
-            .map_err(|e| TtdError::SpawnFailed(e.to_string()))?;
+            .map_err(TtdError::Executor)?;
 
         match apply_synthesis_patch(draft, &patch_output) {
             Ok(refined) => return Ok(refined),
@@ -552,7 +552,7 @@ impl GapResolve<SynthesisArtifact> for SynthesisGapResolve {
         let full_output = executor
             .execute(&agent_id, &full_prompt, &self.model, "synthesis_gap_resolve")
             .await
-            .map_err(|e| TtdError::SpawnFailed(e.to_string()))?;
+            .map_err(TtdError::Executor)?;
 
         match parse_synthesis_xml(&full_output, &self.model, &draft.prompt_version, self.profile) {
             Ok(refined) => Ok(refined),
