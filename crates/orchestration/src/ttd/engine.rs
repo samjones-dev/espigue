@@ -46,7 +46,7 @@ use crate::ttd::evidence::{dump_synthesis, log_evidence, CountedGapResolve};
 use crate::ttd::mod_types::TtdError;
 use crate::ttd::post_process::post_process_synthesis_with_graph;
 use crate::ttd::retrieval::{ArcRetriever, NoopRetriever, RetrievalPolicy, Retriever};
-use crate::ttd::term_sheet::PromptProfile;
+use crate::ttd::term_sheet::{is_valid_source_id, PromptProfile};
 
 /// F14: model the v2/v3 Stage-2 merger runs on. The merger is the one stage that
 /// authors verbatim quotes from the cited nodes' evidence and folds candidates
@@ -385,6 +385,9 @@ pub struct EngineResult {
     /// means the output is usable but partial — callers must surface it
     /// (espigue folds it into `ReviewResult.degraded`/`notice`, which exits 2).
     pub degradations: Vec<String>,
+    /// Papers that the run read but that no claim cites. Not a degradation: a
+    /// paper may simply not bear on the question. Callers should name them.
+    pub uncovered_papers: Vec<String>,
 }
 
 /// Run the full three-stage TTD engine.
@@ -676,6 +679,15 @@ pub async fn run_engine_with_bib(
         synthesis
     };
 
+    let uncovered_papers = uncovered_papers(&synthesis, panel, &graph);
+    tracing::info!(
+        target: "ttd_perf",
+        run_id = %config.run_id,
+        n_uncovered = uncovered_papers.len(),
+        ids = ?uncovered_papers,
+        "ttd_perf: papers that no claim cites"
+    );
+
     // ── Plan tournament (rubric-encoding Phase 1, W-e714abb4) ────────────────
     // Runs between Stage 2 and Stage 3 when opted in via `plan_mode`. The five
     // trajectories then all develop under the single winning plan (shape b).
@@ -816,6 +828,7 @@ pub async fn run_engine_with_bib(
         yaml,
         emit_record,
         degradations,
+        uncovered_papers,
     })
 }
 
@@ -1087,6 +1100,27 @@ fn build_narrative_machine(
         run_id: run_id.to_string(), // CR-01: from EngineConfig.run_id (weave/session id)
         stage_label: "narrative".to_string(),
     })
+}
+
+/// The papers of the panel and the graph that no claim cites, in first-seen
+/// order. Built from both, and not from the refreshed panel, so that a resumed
+/// run gives the same answer.
+fn uncovered_papers(
+    synthesis: &SynthesisArtifact,
+    panel: &[ExpertResponse],
+    graph: &ArgumentationGraph,
+) -> Vec<String> {
+    let panel_ids: std::collections::HashSet<String> =
+        panel.iter().map(|p| p.expert_id.as_str().to_string()).collect();
+    let mut seen: std::collections::HashSet<&str> =
+        synthesis.claims.iter().flat_map(|c| c.sources.iter().map(String::as_str)).collect();
+    panel
+        .iter()
+        .map(|p| p.expert_id.as_str())
+        .chain(graph.nodes.iter().map(|n| n.expert_id.as_str()))
+        .filter(|id| is_valid_source_id(id, &panel_ids) && seen.insert(id))
+        .map(str::to_string)
+        .collect()
 }
 
 // ── Post-narrative helpers ────────────────────────────────────────────────────
@@ -1982,6 +2016,44 @@ mod tests {
              must set graph.prompt_version = config.profile.graph_prompt_version(), \
              overriding the 'v1/graph' returned by gap_resolve full-regen."
         );
+    }
+
+    /// Panel and graph papers count, a cited or repeated one does not, and an
+    /// id that names no paper is left out.
+    #[tokio::test]
+    async fn papers_that_no_claim_cites_are_named() {
+        let paper = |id: &str| {
+            let mut p = stub_panel().remove(0);
+            p.expert_id = SourceId::new(id);
+            p
+        };
+        let mut panel = stub_panel(); // cited below
+        panel.extend([paper("arxiv:unused"), paper("pmc_unused")]);
+        let mut config = EngineConfig::new("a", "m", "s", "r", "q");
+        config.ttd_config.n_initial_drafts = 1;
+        config.ttd_config.n_denoise_steps = 1;
+        let mut graph = ArgumentationGraph::new("s", "r", "q", "m", "v");
+        for id in ["arxiv:from-graph", "arxiv:from-graph", "arxiv:unused", "expert_consensus", ""] {
+            graph.nodes.push(crate::ttd::artifact::GraphNode {
+                id: "n".into(),
+                claim: "c".into(),
+                expert_id: id.into(),
+                quote: None,
+                verification_status: None,
+            });
+        }
+        // Both restored: a resumed run must name them too.
+        config.resume.graph = Some(graph);
+        config.resume.synthesis = Some(
+            crate::ttd::stages::synthesis::parse_synthesis_xml(
+                r#"<synthesis><claim><text>T.</text><sources><source id="arxiv:2105.14103"/></sources></claim></synthesis>"#,
+                "m", "v", PromptProfile::V1Delphi,
+            )
+            .unwrap(),
+        );
+        let result = run_engine(&panel, &config, Arc::new(ThreeStageStubExecutor)).await.unwrap();
+        assert_eq!(result.uncovered_papers, ["arxiv:unused", "pmc_unused", "arxiv:from-graph"]);
+        assert!(result.degradations.is_empty(), "an unused paper does not degrade the run");
     }
 
     /// The evidence is counted at every step where Stage 2 can lose it.

@@ -1721,6 +1721,13 @@ fn fold_note(degraded: bool, notice: String, note: Option<String>) -> (bool, Str
     }
 }
 
+/// Note for the papers that were read but that no claim cites, with their ids.
+fn uncovered_papers_note(ids: &[String]) -> Option<String> {
+    (!ids.is_empty()).then(|| {
+        format!("papers read but not cited by any claim: {} ({})", ids.len(), ids.join(", "))
+    })
+}
+
 fn fold_engine_degradations(
     degraded: bool,
     notice: String,
@@ -1912,9 +1919,11 @@ async fn run_engine_and_finish(
     // C3: engine-internal degradations (bib-write failures, guard truncations)
     // arrive on the success path — captured here, folded into the notice below.
     let mut engine_degradations: Vec<String> = Vec::new();
+    let mut uncovered_papers: Vec<String> = Vec::new();
     let (synthesis_yaml, graph_markdown, narrative, run_degraded, run_notice) = match engine_result {
         Ok(mut result) => {
             engine_degradations = std::mem::take(&mut result.degradations);
+            uncovered_papers = std::mem::take(&mut result.uncovered_papers);
             let graph_markdown = result.graph.to_markdown();
             let narrative = result.synthesis.narrative.clone();
             let yaml = match profile {
@@ -2001,6 +2010,7 @@ async fn run_engine_and_finish(
     };
     let (degraded, notice) = fold_note(degraded, notice, topicality_notice);
     let (degraded, notice) = fold_note(degraded, notice, seed_notice);
+    let (degraded, notice) = fold_note(degraded, notice, uncovered_papers_note(&uncovered_papers));
 
     tracing::info!(
         run_id = %run_id,
@@ -2527,6 +2537,19 @@ mod tests {
                  current HEAD head1"
             )
         );
+    }
+
+    /// The notice gives the number and the ids, and the run still exits 0.
+    #[test]
+    fn uncovered_papers_are_a_note_with_number_and_ids() {
+        let ids = ["arxiv:1".to_string(), "s2:2".to_string()];
+        let (degraded, notice) = fold_note(false, String::new(), uncovered_papers_note(&ids));
+        assert!(!degraded);
+        assert_eq!(
+            notice,
+            "⚠ Synthesis note: papers read but not cited by any claim: 2 (arxiv:1, s2:2)"
+        );
+        assert_eq!(uncovered_papers_note(&[]), None);
     }
 
     // ── C3: engine degradations fold into degraded + notice ──────────────────
