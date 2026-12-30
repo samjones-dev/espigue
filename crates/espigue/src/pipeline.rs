@@ -2922,6 +2922,7 @@ mod tests {
         let r = publish(PreNotices::default(), &typo).await;
         assert!(r.notice.contains("match no paper in the store") && r.notice.ends_with(": arxiv:p"));
         assert!(r.review_markdown.contains("match no paper in the store"), "{}", r.review_markdown);
+        assert!(r.review_markdown.contains("1 of them cited. Of those 1,"), "{}", r.review_markdown);
     }
 
     /// A file added from disk is published by its name, never by its folders.
