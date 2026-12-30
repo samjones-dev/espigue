@@ -32,7 +32,7 @@ The tool points out a file without gaps, its last list, because that file may be
 | verified quotes before revision, verified pairs before revision | the same counts just before Stage 2 revises its merged output |
 | quotes kept in revision %, pairs kept in revision % | what is in the finished review, as a share of what went into the revision |
 
-'Quotes kept in revision %' shows whether the revision loses quotes. It can vary from run to run more than the final counts do. Once the revision only adds to the merged output (issue #31), any run under 100% points to a bug. A run at 100% does not show a better review. The shares are net: a quote that the revision adds makes up for one that it loses.
+'Quotes kept in revision %' shows whether the revision loses quotes. It can vary from run to run more than the final counts do. Once the revision only adds to the merged output (issue #31), any run under 100% points to a bug. A run at 100% does not show a better review. The shares are net: a quote that the revision adds makes up for one that it loses. So they can hide a full swap. In one replay the count went from 10 to 9, which reads as 90% kept, but all 10 of the old quotes had left their claims.
 
 The numbers from before the revision come from the log. Older logs give the quotes only when they hold debug lines, and never the pairs.
 
