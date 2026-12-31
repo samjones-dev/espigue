@@ -355,7 +355,7 @@ fn prose_check_line(check: &ProseCheck) -> String {
     }
     if !check.doubtful.is_empty() {
         line += &format!(
-            " {} failed the check and could not be corrected, so they still stand.",
+            " {} failed the check and could not be corrected, but stayed in the text.",
             check.doubtful.len()
         );
     }
