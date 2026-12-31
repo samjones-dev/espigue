@@ -1318,7 +1318,7 @@ const CITE_RULE_DRAFT: &str = "\
 A finding above can rest on several papers. They stand below it as [C9a], [C9b] and so on, each with \
 what we quote from it.
 - Cite only the papers that show what your sentence says: [C9b] for that paper alone, [C9a, C9c] for \
-two of them. A reader opens the paper you cite and expects to find the statement there.
+two of them. Write the finding number each time, not [C9a, c]. A reader opens the paper you cite and expects to find the statement there.
 - When a sentence uses one part of a finding, leave out the papers behind the other parts. A named \
 system, a number or a method is from one paper.
 - Use [C9] without a letter only when the finding has one paper, or when each of its papers shows \
@@ -1612,8 +1612,8 @@ distinct argument. No fixed word cap. Flowing prose within sections — no bulle
 
 ## Citation preservation
 
-Inline [Cx] citation markers MUST be preserved. A citation marker that appears in ANY \
-candidate for a given sentence must appear in the merged output.
+Inline [Cx] citation markers MUST be preserved. A statement that a candidate cites must be cited \
+in the merged output, with the marker of the wording you keep.
 
 {cite_rule}
 
@@ -1683,8 +1683,8 @@ opposing position as explicit, attributed dissent.\n\
 2. **Term-registry conformance.** Use ONLY the canonical registry terms for registered \
 concepts:\n{registry}\n\
 3. **Banned phrases.** {phrases} (the last allowed only when naming a specific typed gap).\n\
-4. **Citation preservation.** An inline [Cx] marker that appears in ANY candidate for a \
-given statement must appear in the merged output, with its letter. Never emit a [Cx] id that no candidate carries.\n"
+4. **Citation preservation.** A statement that carries an inline [Cx] marker in a candidate \
+must carry one in the merged output: the marker of the wording you keep, with its letter. Never emit a [Cx] id that no candidate carries.\n"
     )
 }
 
@@ -3338,6 +3338,10 @@ Notable: The use of "converging" for the permafrost claim is appropriate given i
                 ("section merge", render_section_merge_v3(&plan, &plan.sections[0], &[(1, "body")], None)),
             ] {
                 assert_eq!(prompt.matches("Do not drop the letter").count(), 1, "{shape:?} {site}");
+                assert!(
+                    !prompt.contains("ANY candidate") && !prompt.contains("in ANY"),
+                    "{shape:?} {site}: asking for the markers of every draft brings back the extra papers"
+                );
             }
         }
     }
