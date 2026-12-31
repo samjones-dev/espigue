@@ -45,9 +45,9 @@ pub const DEFAULT_TOP_K: usize = 10;
 /// Default generation model for the TTD stages (OpenRouter-shaped slug).
 pub const DEFAULT_MODEL: &str = "anthropic/claude-haiku-5.5";
 /// Default v2/v3 Stage-2 merger model (provider-shaped Opus slug). Mirrors the
-/// daemon's `claude-opus-4-8` pin, but in OpenRouter form (the bare daemon slug
+/// daemon's `claude-opus-5-6` pin, but in OpenRouter form (the bare daemon slug
 /// 400s on OpenRouter).
-pub const DEFAULT_MERGER_MODEL: &str = "anthropic/claude-opus-4.8";
+pub const DEFAULT_MERGER_MODEL: &str = "anthropic/claude-opus-5.6";
 /// Agent-id stamped on TTD executor spawns.
 const TTD_AGENT_ID: &str = "alzina-ttd";
 /// Ceiling (seconds) on waiting for initial-panel full-text promotion.

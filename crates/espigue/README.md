@@ -45,8 +45,9 @@ systems — are in [`examples/reviews/`](../../examples/reviews/).
 espigue has been evaluated end-to-end with **Haiku 4.5 driving the expert draft
 swarm and a single Opus 4.8 call to merge**. The surprising result is how much of
 this quality holds when the bulk of the reasoning runs on Haiku, with just one
-stronger-model call to fuse the drafts. Drafts now default to Haiku 5.5, which
-has not had that evaluation yet; pass `--model anthropic/claude-haiku-4.5` to
+stronger-model call to fuse the drafts. The defaults are now Haiku 5.5 for the
+drafts and Opus 5.6 for the merge, which have not had that evaluation yet; pass
+`--model anthropic/claude-haiku-4.5 --merger-model anthropic/claude-opus-4.8` to
 reproduce the tested setup.
 
 ## Quickstart
@@ -294,7 +295,7 @@ converge on a verified synthesis rather than a single confident summary.
 | `--scope` | `corpus+web` | `corpus-only` to cite only ingested docs |
 | `--seed-papers` | — | Comma-separated arXiv/DOI/S2 ids to seed the panel |
 | `--model` | `anthropic/claude-haiku-5.5` | Generation model for the draft stages |
-| `--merger-model` | `anthropic/claude-opus-4.8` | Stage-2 merge model |
+| `--merger-model` | `anthropic/claude-opus-5.6` | Stage-2 merge model |
 | `--no-rerank` | off | Keep pure RRF order (skip the cross-encoder) |
 | `--top-k` | engine default | Sources retrieved per lane |
 | `--out` | `.` | Output directory for `review.md`, `synthesis.yaml` and `graph.md` |
