@@ -111,15 +111,19 @@ pub(crate) fn dump_dir() -> Option<String> {
 /// Write `synthesis` to `<dir>/<run8>-synthesis-<name>.yaml`, next to the
 /// merge-input files. A failure is a warning: a dump must not end a run.
 pub(crate) fn dump_synthesis(dir: &str, run_id: &str, name: &str, synthesis: &SynthesisArtifact) {
+    match synthesis.to_yaml() {
+        Ok(yaml) => dump_text(dir, run_id, &format!("synthesis-{name}.yaml"), &yaml),
+        Err(e) => tracing::warn!(name, error = %e, "synthesis dump failed"),
+    }
+}
+
+/// Write `text` to `<dir>/<run8>-<name>`. A failure is only logged.
+pub(crate) fn dump_text(dir: &str, run_id: &str, name: &str, text: &str) {
     let base = std::path::Path::new(dir);
     let run8: String = run_id.chars().take(8).collect();
-    let path = base.join(format!("{run8}-synthesis-{name}.yaml"));
-    let written = std::fs::create_dir_all(base)
-        .map_err(|e| e.to_string())
-        .and_then(|()| synthesis.to_yaml().map_err(|e| e.to_string()))
-        .and_then(|yaml| std::fs::write(&path, yaml).map_err(|e| e.to_string()));
-    if let Err(e) = written {
-        tracing::warn!(path = %path.display(), error = %e, "synthesis dump failed");
+    let path = base.join(format!("{run8}-{name}"));
+    if let Err(e) = std::fs::create_dir_all(base).and_then(|()| std::fs::write(&path, text)) {
+        tracing::warn!(path = %path.display(), error = %e, "dump failed");
     }
 }
 

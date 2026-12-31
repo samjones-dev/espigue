@@ -51,3 +51,33 @@ Answer with one line for every number from 1 to {n}, in order, and nothing else:
 corrected sentence, with its markers</fix></r>"
     )
 }
+
+/// Render the last read of the whole text, after `corrections` were made in it.
+///
+/// Each section was checked alone, so a neighbour can still speak of words that
+/// are gone, and the introduction can still say what a section no longer says.
+pub fn render_prose_follow_up(text: &str, corrections: &str) -> String {
+    format!(
+        "Some sentences of this literature review were corrected after a check against the papers. The rest of the \
+text was written for the old wording. Find the sentences that no longer fit, and put them right.\n\n\
+## The corrections\n\n\
+{corrections}\n\n\
+## The review as it is now\n\n\
+Every sentence is inside <s n=\"...\">. A marker such as [C9b] names a paper.\n\n\
+{text}\n\n\
+## What to do\n\n\
+Go through the corrections one at a time. For each, read the sentences around it, and look in the rest of the \
+review, the opening and the conclusion too, for a sentence that:\n\
+- still says what the correction took back;\n\
+- speaks of words, a result or a system that the correction took out, or now points at the wrong one with \"it\", \
+\"this\", \"these\" or \"such\";\n\
+- says the same as the corrected sentence beside it.\n\n\
+Write such a sentence again with the smallest change that makes it fit. Use only what the corrections and the \
+sentence itself say: no new facts, no new figures. Keep its markers. When nothing is left for it to say, leave \
+<fix> empty and it is taken out.\n\n\
+Leave every other sentence alone, and leave the corrected sentences as they are. Most corrections need no change \
+elsewhere.\n\n\
+Answer with one line for each sentence to change, and nothing else. If there is none, answer: none\n\
+<r n=\"12\"><why>which correction it no longer fits, and how</why><fix>the whole sentence as it should be</fix></r>"
+    )
+}

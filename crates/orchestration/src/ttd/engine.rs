@@ -43,7 +43,7 @@ use crate::ttd::artifact::{ArgumentationGraph, NarrativeStatement, SynthesisArti
 use crate::ttd::citations::{claim_papers, marker_ids, parse_claim_marker, pick};
 use crate::ttd::config::TtdConfig;
 use crate::ttd::emit::{TtdEmitRecord, emit_synthesis_stamped};
-use crate::ttd::evidence::{dump_dir, dump_synthesis, log_evidence, CountedGapResolve};
+use crate::ttd::evidence::{dump_dir, dump_synthesis, dump_text, log_evidence, CountedGapResolve};
 use crate::ttd::mod_types::TtdError;
 use crate::ttd::post_process::post_process_synthesis_with_graph;
 use crate::ttd::prose_check::{ProseCheck, check_prose};
@@ -839,6 +839,11 @@ pub async fn run_engine_with_bib(
         narrative
     };
 
+    if let Some(dir) = dump_dir() {
+        // The text before the check, for whoever debugs it.
+        dump_text(&dir, &config.run_id, "narrative-written.md", &narrative);
+    }
+
     // ── Check the prose against the papers ───────────────────────────────────
     // After the checkpoint, so that a run that stops here resumes with the text
     // as it was written and checks it again.
@@ -847,12 +852,9 @@ pub async fn run_engine_with_bib(
         let papers = cited_texts(config, &synthesis, stage2_panel).await;
         let check_start = std::time::Instant::now();
         let (narrative, done, failed) =
-            check_prose(&narrative, &synthesis, &papers, &executor, agent_id, model).await?;
-        for section in &failed {
-            config.ttd_config.degradation_sink.push(
-                format!("the section \"{section}\" was not checked against its papers"),
-                "",
-            );
+            check_prose(&narrative, &synthesis, &papers, &executor, agent_id, model).await;
+        for failure in failed {
+            config.ttd_config.degradation_sink.push(failure, "");
         }
         tracing::info!(
             target: "ttd_perf",
@@ -862,6 +864,7 @@ pub async fn run_engine_with_bib(
             corrected = done.corrected,
             taken_out = done.taken_out,
             narrowed = done.citations_narrowed,
+            adjusted = done.adjusted,
             not_checked = done.not_checked,
             doubtful = done.doubtful.len(),
             "ttd_perf: prose check complete"
@@ -926,7 +929,7 @@ pub async fn run_engine_with_bib(
 }
 
 /// The stored text of every cited paper. A resumed run has only its first panel,
-/// so the store is asked, and the panel stands in when it cannot answer.
+/// so the store is asked, and the panel fills what it does not have.
 async fn cited_texts(
     config: &EngineConfig,
     synthesis: &SynthesisArtifact,
@@ -940,8 +943,14 @@ async fn cited_texts(
     }
     if let Some(refresher) = &config.panel_refresher {
         match refresher.refresh(&ids).await {
-            Ok(papers) if !papers.is_empty() => return papers,
-            Ok(_) => tracing::warn!(run_id = %config.run_id, "prose check: no stored text found"),
+            Ok(mut papers) => {
+                for paper in panel {
+                    if !papers.iter().any(|p| p.expert_id == paper.expert_id) {
+                        papers.push(paper.clone());
+                    }
+                }
+                return papers;
+            }
             Err(e) => tracing::warn!(run_id = %config.run_id, error = %e, "prose check: store read failed"),
         }
     }
@@ -3038,6 +3047,9 @@ mod tests {
                 _m: &str,
                 task: &str,
             ) -> base::AlzinaResult<String> {
+                if task == "prose_follow_up" {
+                    return Ok("none".into());
+                }
                 assert_eq!(task, "prose_check");
                 assert!(prompt.contains("Only messages leak."), "{prompt}");
                 Ok("<r n=\"1\"><why>messages only</why><fix>Messages leak [C1].</fix></r>".into())

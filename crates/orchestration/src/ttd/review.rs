@@ -44,7 +44,7 @@ pub fn render_review(
     let split = narrative.rfind("## References").unwrap_or(narrative.len());
     let (prose, reference_list) = narrative.split_at(split);
     sections.push(prose.trim().to_string());
-    sections.push(findings_in_full(synthesis, references));
+    sections.push(findings_in_full(synthesis, references, header.run.prose_check.as_ref()));
     sections.push(reference_list.to_string());
     sections.retain(|s| !s.is_empty());
     sections.join("\n\n") + "\n"
@@ -144,13 +144,25 @@ fn link_findings(text: &str, synthesis: &SynthesisArtifact) -> String {
 }
 
 /// Every finding in full, with its checked quotes and the papers that have none.
-fn findings_in_full(synthesis: &SynthesisArtifact, references: &[Reference]) -> String {
+fn findings_in_full(
+    synthesis: &SynthesisArtifact,
+    references: &[Reference],
+    check: Option<&ProseCheck>,
+) -> String {
     if synthesis.claims.is_empty() {
         return String::new();
     }
     let findings = synthesis.claims.iter().enumerate();
     let blocks: Vec<String> =
-        findings.map(|(i, claim)| finding_in_full(i + 1, claim, references)).collect();
+        findings
+            .map(|(i, claim)| {
+                let mut block = finding_in_full(i + 1, claim, references);
+                for why in check.map(|c| c.corrections_to(i + 1)).unwrap_or_default() {
+                    block += &format!("\n\n**A sentence on this finding was corrected:** {}", one_line(why));
+                }
+                block
+            })
+            .collect();
     format!(
         "## Findings and their quotes\n\nFinding 1 is claim `C1` in `synthesis.yaml`, and so on.\n\n{}",
         blocks.join("\n\n")
@@ -297,9 +309,13 @@ fn prose_check_line(check: &ProseCheck) -> String {
     let mut line = format!(
         "- After the text was written, a model compared each of its {} cited sentences with the \
          papers they cite. It corrected {}, took out {}, and took papers that do not show the \
-         point out of {} more. It can miss errors.",
+         point out of {} more. It can miss errors. It did not change the findings below, so \
+         where a finding and the text differ, trust the text.",
         check.cited_sentences, check.corrected, check.taken_out, check.citations_narrowed,
     );
+    if check.adjusted > 0 {
+        line += &format!(" {} other sentences were changed to fit.", check.adjusted);
+    }
     if !check.doubtful.is_empty() {
         line += &format!(
             " {} failed the check and could not be corrected, so they still stand.",
@@ -331,6 +347,7 @@ mod tests {
 
     use super::*;
     use crate::ttd::citations::{PaperMeta, apply_author_year_citations};
+    use crate::ttd::prose_check::ProseChange;
     use crate::ttd::emit::{Models, RunInfo, RunSettings};
 
     /// Finding 1 quotes Lee and only cites Roy. Finding 2 has no checked quote.
@@ -397,7 +414,23 @@ mod tests {
     }
 
     fn checked() -> ProseCheck {
-        ProseCheck { cited_sentences: 80, corrected: 9, citations_narrowed: 6, ..Default::default() }
+        let change = ProseChange {
+            before: "All is well [C2].".into(),
+            after: "Most is well [C2].".into(),
+            why: "the paper says most".into(),
+            reworded: true,
+            checked: true,
+        };
+        let changes = vec![change];
+        ProseCheck { cited_sentences: 80, corrected: 9, citations_narrowed: 6, changes, ..Default::default() }
+    }
+
+    #[test]
+    fn a_finding_says_that_a_sentence_on_it_was_corrected() {
+        let review = render();
+        let note = "**A sentence on this finding was corrected:** the paper says most";
+        let (_, second) = review.split_once("### Finding 2\n").unwrap();
+        assert!(second.contains(note) && review.matches(note).count() == 1, "{review}");
     }
 
     #[test]
