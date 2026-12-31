@@ -54,7 +54,7 @@ use crate::ttd::term_sheet::{is_valid_source_id, PromptProfile};
 /// authors verbatim quotes from the cited nodes' evidence and folds candidates
 /// into the final synthesis — the hard step — so it is pinned to Opus while the
 /// cheap drafts stay on the configured stage model (Sam, 2026-06-14).
-const MERGER_MODEL_V2: &str = "claude-opus-4-8";
+const MERGER_MODEL_V2: &str = "claude-opus-5-6";
 use search::bib_store::{BibliographyStore, NoopBibliographyStore};
 use crate::ttd::stages::narrative::{
     NarrativeCritique, NarrativeDraftGen, NarrativeEvalFitness, NarrativeMerger, NarrativeRefine,

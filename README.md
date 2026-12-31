@@ -22,8 +22,9 @@ fittest is fused into the final review.
 
 It has been evaluated end-to-end with **Haiku 4.5 driving that draft swarm and a
 single Opus 4.8 call to merge** — the surprising part is how much quality holds
-with the bulk of the reasoning on Haiku. Drafts now default to Haiku 5.5, which
-has not had that evaluation yet; pass `--model anthropic/claude-haiku-4.5` to
+with the bulk of the reasoning on Haiku. The defaults are now Haiku 5.5 for the
+drafts and Opus 5.6 for the merge, which have not had that evaluation yet; pass
+`--model anthropic/claude-haiku-4.5 --merger-model anthropic/claude-opus-4.8` to
 reproduce the tested setup.
 
 ```bash

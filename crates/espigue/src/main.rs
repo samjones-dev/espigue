@@ -635,6 +635,14 @@ mod tests {
         assert_eq!(cli.model, ReviewOptions::default().model);
     }
 
+    /// The same for the model that merges the findings.
+    #[test]
+    fn merge_model_defaults_to_opus_5_6() {
+        let cli = Cli::try_parse_from(["espigue", "q"]).unwrap();
+        assert_eq!(cli.merger_model, "anthropic/claude-opus-5.6");
+        assert_eq!(Some(cli.merger_model), ReviewOptions::default().merger_model);
+    }
+
     #[test]
     fn a_fully_local_setup_needs_no_openrouter_key() {
         let uses = |args: &[&str]| Cli::try_parse_from(args).unwrap().openrouter_uses().len();
