@@ -196,8 +196,8 @@ which are the defaults.)
 model reads each section beside the text of the papers it cites. Papers that do not
 show the point leave the citation. A sentence that says something else than its
 papers is corrected or taken out, and a correction may not bring in a figure that
-its papers do not have. In a test on one question, blind readers found 74% of 271
-cited sentences fully supported before this step and 88% after it. The readers were
+its papers do not have. One last read then fits the sentences around it. In a test on one question, blind readers found 73% of 271
+cited sentences fully supported before this step and 89% after it. The readers were
 models too, so take that as a sign and not as proof. The check covers sentences with
 a citation. The rest are the review's own words, and `review.md` says how many.
 
