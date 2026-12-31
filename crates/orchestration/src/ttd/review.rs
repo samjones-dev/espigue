@@ -10,6 +10,7 @@ use crate::ttd::citations::{
     is_passage, is_quoted, parse_internal_id,
 };
 use crate::ttd::emit::{Reference, ReviewHeader};
+use crate::ttd::prose_check::ProseCheck;
 
 /// Render the whole review.
 ///
@@ -251,7 +252,7 @@ fn trust_section(
         Some(n) => n.to_string(),
         None => "an unknown number".to_string(),
     };
-    let lines = [
+    let mut lines = vec![
         format!(
             "- A checked quote may not support its finding. The check shows only that a passage of \
              {MIN_QUOTE_WORDS} words or more is in the paper, word for word. It does not show that \
@@ -281,7 +282,31 @@ fn trust_section(
              the run had the full text of {full} and only the abstract of {abstracts}.{unknown}"
         ),
     ];
+    lines.extend(header.run.prose_check.as_ref().map(prose_check_line));
     format!("## How far to trust this review\n\n{}", lines.join("\n"))
+}
+
+/// What the check of the prose did, and what it left.
+fn prose_check_line(check: &ProseCheck) -> String {
+    let mut line = format!(
+        "- After the text was written, a model compared each of its {} cited sentences with the \
+         papers they cite. It corrected {}, took out {}, and took papers that do not show the \
+         point out of {} more. It can miss errors.",
+        check.cited_sentences, check.corrected, check.taken_out, check.citations_narrowed,
+    );
+    if !check.doubtful.is_empty() {
+        line += &format!(
+            " {} failed the check and could not be corrected, so they still stand.",
+            check.doubtful.len()
+        );
+    }
+    if check.not_checked > 0 {
+        line += &format!(" {} got no answer.", check.not_checked);
+    }
+    if !(check.changes.is_empty() && check.doubtful.is_empty()) {
+        line += " `run.prose_check` in `synthesis.yaml` lists them.";
+    }
+    line
 }
 
 /// One line, with nothing in it that ends a table cell.
@@ -351,6 +376,7 @@ mod tests {
                 notes: vec!["one thing".into(), "another thing".into()],
                 espigue_version: "0.0.0".into(),
                 papers_collected: Some(40),
+                prose_check: Some(checked()),
                 settings: RunSettings {
                     profile: "v3/lit-review-long".into(),
                     scope: "corpus+web".into(),
@@ -362,6 +388,22 @@ mod tests {
             models: Models { draft: "small".into(), merge: "large".into() },
         };
         render_review(&synthesis, &header, &citations.references)
+    }
+
+    fn checked() -> ProseCheck {
+        ProseCheck { cited_sentences: 80, corrected: 9, citations_narrowed: 6, ..Default::default() }
+    }
+
+    #[test]
+    fn the_reader_learns_what_the_prose_check_did() {
+        let review = render();
+        assert!(review.contains("each of its 80 cited sentences"), "{review}");
+        assert!(review.contains("It corrected 9, took out 0, and took papers that do not show the point out of 6 more."));
+        assert!(!review.contains("got no answer") && !review.contains("could not be corrected"));
+        let check = ProseCheck { not_checked: 2, doubtful: vec!["One.".into()], ..checked() };
+        let line = prose_check_line(&check);
+        assert!(line.contains(" 1 failed the check and could not be corrected"), "{line}");
+        assert!(line.contains(" 2 got no answer.") && line.contains("`run.prose_check`"), "{line}");
     }
 
     #[test]

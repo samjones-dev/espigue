@@ -49,6 +49,7 @@ mod mod_types;
 pub mod plan;
 pub mod post_process;
 pub mod prompts;
+pub mod prose_check;
 pub mod retrieval;
 pub mod review;
 pub mod run;

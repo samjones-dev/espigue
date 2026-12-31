@@ -46,6 +46,7 @@ use crate::ttd::emit::{TtdEmitRecord, emit_synthesis_stamped};
 use crate::ttd::evidence::{dump_dir, dump_synthesis, log_evidence, CountedGapResolve};
 use crate::ttd::mod_types::TtdError;
 use crate::ttd::post_process::post_process_synthesis_with_graph;
+use crate::ttd::prose_check::{ProseCheck, check_prose};
 use crate::ttd::retrieval::{ArcRetriever, NoopRetriever, RetrievalPolicy, Retriever};
 use crate::ttd::term_sheet::{is_valid_source_id, PromptProfile};
 
@@ -388,6 +389,12 @@ impl EngineConfig {
         self.ttd_config = self.ttd_config.with_plan_tournament();
         self
     }
+
+    /// Check the finished prose against the papers it cites (#53).
+    pub fn with_prose_check(mut self) -> Self {
+        self.ttd_config.check_prose = true;
+        self
+    }
 }
 
 /// The result of a full three-stage TTD engine run.
@@ -409,6 +416,8 @@ pub struct EngineResult {
     /// Papers that the run read but that no claim cites. Not a degradation: a
     /// paper may simply not bear on the question. Callers should name them.
     pub uncovered_papers: Vec<String>,
+    /// What the check of the prose against the papers did. `None` when it did not run.
+    pub prose_check: Option<ProseCheck>,
 }
 
 /// Run the full three-stage TTD engine.
@@ -830,6 +839,38 @@ pub async fn run_engine_with_bib(
         narrative
     };
 
+    // ── Check the prose against the papers ───────────────────────────────────
+    // After the checkpoint, so that a run that stops here resumes with the text
+    // as it was written and checks it again.
+    let checks = config.ttd_config.check_prose && config.profile != PromptProfile::V1Delphi;
+    let (narrative, prose_check) = if checks {
+        let papers = cited_texts(config, &synthesis, stage2_panel).await;
+        let check_start = std::time::Instant::now();
+        let (narrative, done, failed) =
+            check_prose(&narrative, &synthesis, &papers, &executor, agent_id, model).await?;
+        for section in &failed {
+            config.ttd_config.degradation_sink.push(
+                format!("the section \"{section}\" was not checked against its papers"),
+                "",
+            );
+        }
+        tracing::info!(
+            target: "ttd_perf",
+            run_id = %config.run_id,
+            duration_ms = check_start.elapsed().as_millis() as u64,
+            cited = done.cited_sentences,
+            corrected = done.corrected,
+            taken_out = done.taken_out,
+            narrowed = done.citations_narrowed,
+            not_checked = done.not_checked,
+            doubtful = done.doubtful.len(),
+            "ttd_perf: prose check complete"
+        );
+        (narrative, Some(done))
+    } else {
+        (narrative, None)
+    };
+
     // ── Wire narrative into synthesis ────────────────────────────────────────
     synthesis.narrative = narrative.clone();
     synthesis.narrative_statements =
@@ -880,7 +921,31 @@ pub async fn run_engine_with_bib(
         emit_record,
         degradations,
         uncovered_papers,
+        prose_check,
     })
+}
+
+/// The stored text of every cited paper. A resumed run has only its first panel,
+/// so the store is asked, and the panel stands in when it cannot answer.
+async fn cited_texts(
+    config: &EngineConfig,
+    synthesis: &SynthesisArtifact,
+    panel: &[ExpertResponse],
+) -> Vec<ExpertResponse> {
+    let mut ids: Vec<String> = Vec::new();
+    for id in synthesis.claims.iter().flat_map(|c| &c.sources) {
+        if !id.trim().is_empty() && !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    if let Some(refresher) = &config.panel_refresher {
+        match refresher.refresh(&ids).await {
+            Ok(papers) if !papers.is_empty() => return papers,
+            Ok(_) => tracing::warn!(run_id = %config.run_id, "prose check: no stored text found"),
+            Err(e) => tracing::warn!(run_id = %config.run_id, error = %e, "prose check: store read failed"),
+        }
+    }
+    panel.to_vec()
 }
 
 // ── Checkpoint save helper (harden/checkpoint-resume B2) ──────────────────────
@@ -1298,7 +1363,7 @@ fn prose_blocks(markdown: &str) -> Vec<String> {
 
 /// The text after a leading `- `, `* `, `+ ` or `1. `, or `None` when the line
 /// is not a list item.
-fn strip_list_mark(line: &str) -> Option<&str> {
+pub(crate) fn strip_list_mark(line: &str) -> Option<&str> {
     let after_digits = line.trim_start_matches(|c: char| c.is_ascii_digit());
     let rest = if after_digits.len() < line.len() {
         after_digits.strip_prefix(['.', ')'])?
@@ -2952,6 +3017,56 @@ mod tests {
             .await
             .expect("fully-resumed run must complete with zero LLM calls");
         assert_eq!(result.synthesis.narrative, "Restored narrative.");
+    }
+
+    /// The check runs on a restored text too, reads the store and not the first
+    /// panel, and its result reaches the text, the statements and the caller.
+    #[tokio::test]
+    async fn the_prose_check_corrects_the_text_that_goes_out() {
+        struct Checker;
+        #[async_trait]
+        impl AgentExecutor for Checker {
+            async fn execute(
+                &self,
+                _a: &base::identity::AgentId,
+                prompt: &str,
+                _m: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                assert_eq!(task, "prose_check");
+                assert!(prompt.contains("Only messages leak."), "{prompt}");
+                Ok("<r n=\"1\"><why>messages only</why><fix>Messages leak [C1].</fix></r>".into())
+            }
+        }
+        struct Store;
+        #[async_trait]
+        impl PanelRefresher for Store {
+            async fn refresh(&self, ids: &[String]) -> Result<Vec<ExpertResponse>, String> {
+                assert_eq!(ids, ["arxiv:cited"]);
+                let mut paper = stub_panel().remove(0);
+                paper.expert_id = SourceId::try_new("arxiv:cited".to_string()).unwrap();
+                paper.prose = "Only messages leak.".into();
+                Ok(vec![paper])
+            }
+        }
+        let mut synthesis = SynthesisArtifact::new("s", "r", "q", "m", "v");
+        synthesis.claims = vec![
+            serde_json::from_str(r#"{"text": "All leaks.", "sources": ["arxiv:cited"]}"#).unwrap(),
+        ];
+        let mut config = checkpoint_test_config("weave-prose")
+            .with_panel_refresher(Arc::new(Store))
+            .with_prose_check()
+            .with_resume(ResumeState {
+                graph: Some(ArgumentationGraph::new("s", "r", "q", "m", "v")),
+                synthesis: Some(synthesis),
+                narrative: Some("Memory leaks [C1].".into()),
+                degradations: vec![],
+            });
+        config.profile = PromptProfile::V3LitReviewLong;
+        let result = run_engine(&stub_panel(), &config, Arc::new(Checker)).await.unwrap();
+        assert_eq!(result.synthesis.narrative, "Messages leak [C1].");
+        assert_eq!(result.synthesis.narrative_statements[0].text, "Messages leak [C1].");
+        assert_eq!(result.prose_check.unwrap().corrected, 1);
     }
 
     /// B2 never-kill-the-run contract: a store whose save_stage always errors

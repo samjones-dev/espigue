@@ -47,6 +47,7 @@ use serde_yaml::{Mapping, Value};
 use crate::ttd::artifact::{ArgumentationGraph, ClaimQuote, SynthesisArtifact, code_version};
 use crate::ttd::citations::is_quoted;
 use crate::ttd::mod_types::TtdError;
+use crate::ttd::prose_check::ProseCheck;
 
 // ── Phase 23 fidelity gap note ────────────────────────────────────────────────
 
@@ -235,6 +236,10 @@ pub struct RunInfo {
     /// Papers found in all of the run's searches. The review cites only some.
     /// Null when they could not be counted.
     pub papers_collected: Option<usize>,
+    /// What the check of the prose against the papers changed. Its sentences have
+    /// the markers they had then: `C9b` is the second paper of `claims[8]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prose_check: Option<ProseCheck>,
     pub settings: RunSettings,
 }
 
@@ -788,6 +793,7 @@ mod tests {
                 notes: vec![],
                 espigue_version: "0.0.0".into(),
                 papers_collected: Some(40),
+                prose_check: None,
                 settings: RunSettings {
                     profile: "v3/lit-review-long".into(),
                     scope: "corpus+web".into(),

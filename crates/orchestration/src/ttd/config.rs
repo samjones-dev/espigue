@@ -160,6 +160,10 @@ pub struct TtdConfig {
     /// forks) without cloning the profile surface. Recorded in galdr findings.
     pub plan_mode: crate::ttd::plan::PlanMode,
 
+    /// Compare the finished prose with the papers it cites and correct it (#53).
+    /// Off by default; espigue turns it on. v2 and v3 profiles only.
+    pub check_prose: bool,
+
     // --- Rubric-encoding Phase P (W-522022c5) addition ---
     /// Allow Stage-3 gap resolution (narrative refine) to run even when
     /// retrieval is structurally empty — the C-N2 refine-feedback path.
@@ -216,6 +220,7 @@ impl Default for TtdConfig {
             plateau_threshold: None,        // off by default — Phase 25 validates
             max_concurrent_fitness_evals: 5, // proven fan-out width from probe-10
             plan_mode: crate::ttd::plan::PlanMode::Disabled, // Phase 1 opt-in only
+            check_prose: false,
             resolve_without_retrieval: false, // Phase P opt-in only — default byte-stable
             question: String::new(), // empty → placeholder fallbacks, byte-stable
             degradation_sink: DegradationSink::new(), // C3: fresh empty sink per config

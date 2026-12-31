@@ -257,7 +257,7 @@ pub const UNQUOTED_FIGURE_MARK: &str = "‡";
 ///
 /// Years are left out, and so are digits that belong to a name, such as "Mem0",
 /// "GPT-4" or "2WikiMultiHop".
-fn figures(text: &str) -> BTreeSet<String> {
+pub(crate) fn figures(text: &str) -> BTreeSet<String> {
     let chars: Vec<char> = text.chars().collect();
     let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
     let letter = |i: usize| chars.get(i).is_some_and(|c| c.is_alphabetic());

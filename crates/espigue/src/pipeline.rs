@@ -17,6 +17,7 @@ use orchestration::{
         artifact::{ArgumentationGraph, SynthesisArtifact},
         citations::{apply_author_year_citations, count_quoted, PaperMeta},
         emit::{emit_review, Models, ReviewHeader, RunInfo, RunSettings},
+        prose_check::ProseCheck,
         review::render_review,
         engine::{decode_checkpoint_payload, run_engine_with_bib, EngineConfig, ResumeState},
         retrieval::{CallbackLitSearch, LitRetriever, RetrievalPolicy},
@@ -1800,6 +1801,15 @@ fn replace_ids(text: &str, ids: &[(String, String)]) -> String {
     ids.iter().fold(text.to_string(), |text, (stored, public)| text.replace(stored, public))
 }
 
+/// The same for the sentences that the prose check quotes.
+fn with_public_text(mut check: ProseCheck, ids: &[(String, String)]) -> ProseCheck {
+    let changed = check.changes.iter_mut().flat_map(|c| [&mut c.before, &mut c.after, &mut c.why]);
+    for text in check.doubtful.iter_mut().chain(changed) {
+        *text = replace_ids(text, ids);
+    }
+    check
+}
+
 /// `ids` as the review may publish them.
 fn public_names(ids: &[String], public: &[(String, String)]) -> Vec<String> {
     ids.iter().map(|id| replace_ids(id, public)).collect()
@@ -2364,6 +2374,7 @@ fn review_header(
             notes: Vec::new(),
             espigue_version: env!("CARGO_PKG_VERSION").to_string(),
             papers_collected,
+            prose_check: None,
             settings: RunSettings {
                 profile: prompt_profile_str(opts.profile).to_string(),
                 scope: scope_str(opts.scope).to_string(),
@@ -2766,6 +2777,8 @@ async fn run_engine_and_finish(
         config
     };
 
+    let config = config.with_prose_check();
+
     let engine_run_start = std::time::Instant::now();
     let engine_result = run_engine_with_bib(&panel, &config, executor, bib_store).await;
     tracing::info!(
@@ -2780,6 +2793,7 @@ async fn run_engine_and_finish(
     // arrive on the success path — captured here, folded into the notice below.
     let mut engine_degradations: Vec<String> = Vec::new();
     let mut uncovered_papers: Vec<String> = Vec::new();
+    let mut prose_check: Option<ProseCheck> = None;
     // Internal ids the writer left in running prose: a note for the reader.
     let mut leftover_ids: Vec<String> = Vec::new();
     // Cited ids with no stored paper: a mistyped id, or a failed lookup.
@@ -2806,6 +2820,7 @@ async fn run_engine_and_finish(
             let graph_markdown = replace_ids(&result.graph.to_markdown(), &public_ids);
             // The published notes name these papers, so their private names go too.
             uncovered_papers = public_names(&result.uncovered_papers, &public_ids);
+            prose_check = result.prose_check.take().map(|c| with_public_text(c, &public_ids));
             let narrative = result.synthesis.narrative.clone();
             let mut cited: Vec<String> = Vec::new();
             for c in &result.synthesis.claims {
@@ -2927,6 +2942,7 @@ async fn run_engine_and_finish(
             let mut header = review_header(question, opts, &run_id, top_k, papers_collected, degraded, &notice);
             header.run.losses = losses;
             header.run.notes = notes;
+            header.run.prose_check = prose_check;
             let yaml = match profile {
                 PromptProfile::V1Delphi => engine_yaml,
                 _ => emit_review(synthesis, &header, references).unwrap_or_else(|e| {
