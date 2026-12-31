@@ -25,6 +25,8 @@
 //! carried forward from v1). The wrapper tag is renamed from `expert_response`
 //! so the model is never told these are survey respondents.
 
+use std::collections::HashMap;
+
 use crate::adapter::ExpertResponse;
 use crate::ttd::artifact::{ArgumentationGraph, Claim, SynthesisArtifact};
 use crate::ttd::citations::claim_papers;
@@ -1339,10 +1341,23 @@ as it is, with its letter. Do not drop the letter, and do not add papers from an
 
 /// One finding for the writer, with its papers when it rests on more than one.
 pub(crate) fn render_claim_with_papers(n: usize, claim: &Claim) -> String {
+    render_claim_with_titles(n, claim, &HashMap::new())
+}
+
+/// The same, with the title of each paper that `titles` knows by its id. A single
+/// paper gets a line of its own only for its title.
+pub(crate) fn render_claim_with_titles(
+    n: usize,
+    claim: &Claim,
+    titles: &HashMap<&str, &str>,
+) -> String {
     let support = claim.support_level.as_deref().unwrap_or("unknown");
     let mut out = format!("[C{n}] ({support}) {text}", text = claim.text);
     let papers = claim_papers(claim);
     if papers.len() < 2 {
+        if let Some(title) = papers.first().and_then(|paper| titles.get(paper)) {
+            out.push_str(&format!("\n  - [C{n}] {title}"));
+        }
         return out;
     }
     for (letter, paper) in ('a'..='z').zip(papers) {
@@ -1353,7 +1368,8 @@ pub(crate) fn render_claim_with_papers(n: usize, claim: &Claim) -> String {
             .map(|q| format!("\"{}\"", q.text.split_whitespace().collect::<Vec<_>>().join(" ")))
             .collect();
         let shown = if quotes.is_empty() { "no quote at hand".to_string() } else { quotes.join(" / ") };
-        out.push_str(&format!("\n  - [C{n}{letter}]: {shown}"));
+        let title = titles.get(paper).map(|title| format!(" {title}")).unwrap_or_default();
+        out.push_str(&format!("\n  - [C{n}{letter}]{title}: {shown}"));
     }
     out
 }

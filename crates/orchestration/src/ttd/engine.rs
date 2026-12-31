@@ -764,6 +764,7 @@ pub async fn run_engine_with_bib(
     // it NEVER kills the run.
     // B2 resume: the plan only feeds Stage 3, so a restored narrative makes
     // the tournament dead work — skip it.
+    let checks = config.ttd_config.check_prose && config.profile != PromptProfile::V1Delphi;
     let one_call = config.ttd_config.one_call_writer && config.profile != PromptProfile::V1Delphi;
     let plan: Option<Arc<crate::ttd::plan::ReviewPlan>> = if config.resume.narrative.is_none()
         && !one_call
@@ -819,6 +820,12 @@ pub async fn run_engine_with_bib(
     // B2 resume seam: a restored narrative checkpoint skips Stage 3 (and the
     // plan tournament above — the plan only feeds Stage 3). Everything after
     // (narrative wiring, identity stamps, emit) runs unchanged in all cases.
+    // The writer reads the titles of the cited papers, and the check their text.
+    let papers = if checks || one_call {
+        cited_texts(config, &synthesis, stage2_panel).await
+    } else {
+        Vec::new()
+    };
     let narrative = if let Some(n) = config.resume.narrative.clone() {
         tracing::info!(
             run_id = %config.run_id,
@@ -831,6 +838,7 @@ pub async fn run_engine_with_bib(
         let narrative = write_review(
             &config.ttd_config.question,
             &synthesis,
+            &papers,
             config.profile.narrative_shape(),
             &executor,
             agent_id,
@@ -879,9 +887,7 @@ pub async fn run_engine_with_bib(
     // ── Check the prose against the papers ───────────────────────────────────
     // After the checkpoint, so that a run that stops here resumes with the text
     // as it was written and checks it again.
-    let checks = config.ttd_config.check_prose && config.profile != PromptProfile::V1Delphi;
     let (narrative, prose_check) = if checks {
-        let papers = cited_texts(config, &synthesis, stage2_panel).await;
         let check_start = std::time::Instant::now();
         let (narrative, done, failed) =
             check_prose(&narrative, &synthesis, &papers, &executor, agent_id, model).await;
@@ -985,7 +991,7 @@ async fn cited_texts(
                 }
                 return papers;
             }
-            Err(e) => tracing::warn!(run_id = %config.run_id, error = %e, "prose check: store read failed"),
+            Err(e) => tracing::warn!(run_id = %config.run_id, error = %e, "cited papers: store read failed"),
         }
     }
     panel.to_vec()

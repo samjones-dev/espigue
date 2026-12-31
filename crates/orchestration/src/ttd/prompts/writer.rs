@@ -1,7 +1,9 @@
 //! The prompt that writes the review.
 
+use std::collections::HashMap;
+
 use crate::ttd::artifact::SynthesisArtifact;
-use crate::ttd::prompts::lit_review::render_claim_with_papers;
+use crate::ttd::prompts::lit_review::render_claim_with_titles;
 use crate::ttd::term_sheet::NarrativeShape;
 
 /// Stamped on a review that was written with this prompt.
@@ -12,10 +14,12 @@ pub const WRITER_PROMPT_VERSION: &str = "v4/one-call";
 /// It says who reads the review and what they should get from it, and leaves the
 /// rest to the model. The prompts it replaces asked for an archetype, a focal
 /// question, a term registry and planted threads, and the text then spoke of
-/// those (#93). Think twice before adding a rule here: rules end up in the text.
+/// those (#93). `titles` holds the title of each paper by its id: without them the
+/// writer took the results of two systems for each other's. Think twice before adding a rule here: rules end up in the text.
 pub fn render_review_writer(
     question: &str,
     synthesis: &SynthesisArtifact,
+    titles: &HashMap<&str, &str>,
     shape: NarrativeShape,
 ) -> String {
     let task = match question.trim() {
@@ -36,7 +40,7 @@ pub fn render_review_writer(
         .claims
         .iter()
         .enumerate()
-        .map(|(i, claim)| render_claim_with_papers(i + 1, claim))
+        .map(|(i, claim)| render_claim_with_titles(i + 1, claim, titles))
         .collect();
     let mut notes = format!("## Findings\n\n{}", findings.join("\n"));
     for (heading, items) in [

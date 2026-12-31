@@ -4,10 +4,12 @@
 //! section merge. In a blind test on three sets of findings, every reader put its
 //! text before theirs in every set, and it was as well supported by the papers.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use base::identity::AgentId;
 
+use crate::adapter::ExpertResponse;
 use crate::executor::AgentExecutor;
 use crate::ttd::artifact::SynthesisArtifact;
 use crate::ttd::citations::{marker_ids, parse_claim_marker};
@@ -19,17 +21,23 @@ use crate::ttd::term_sheet::NarrativeShape;
 /// A text with no citation is of no use, so the call is made once more.
 const ATTEMPTS: usize = 2;
 
-/// Write the review of `synthesis`. The text keeps its raw `[C9b]` markers.
+/// Write the review of `synthesis`, whose cited papers are in `papers`. The text keeps its raw `[C9b]` markers.
 pub async fn write_review(
     question: &str,
     synthesis: &SynthesisArtifact,
+    papers: &[ExpertResponse],
     shape: NarrativeShape,
     executor: &Arc<dyn AgentExecutor>,
     agent_id: &str,
     model: &str,
 ) -> Result<String, TtdError> {
     let agent_id = AgentId::new(agent_id);
-    let prompt = render_review_writer(question, synthesis, shape);
+    let titles: HashMap<&str, &str> = papers
+        .iter()
+        .map(|p| (p.expert_id.as_str(), p.provenance.title.trim()))
+        .filter(|(_, title)| !title.is_empty())
+        .collect();
+    let prompt = render_review_writer(question, synthesis, &titles, shape);
     let ids: Vec<String> = (1..=synthesis.claims.len()).map(|n| format!("C{n}")).collect();
     for attempt in 1..=ATTEMPTS {
         let reply = executor.execute(&agent_id, &prompt, model, "write_review").await?;
@@ -54,6 +62,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::adapter::{ResponseProvenance, SourceId};
 
     /// Gives the replies in turn and keeps every prompt.
     struct Replies(Mutex<Vec<&'static str>>, Mutex<Vec<String>>);
@@ -88,11 +97,27 @@ mod tests {
         s
     }
 
+    fn paper(id: &str, title: &str) -> ExpertResponse {
+        ExpertResponse {
+            expert_id: SourceId::new(id),
+            prose: String::new(),
+            provenance: ResponseProvenance {
+                source_id: SourceId::new(id),
+                title: title.into(),
+                year: None,
+                authors: vec![],
+                credibility_tier: search::CredibilityTier::Unknown,
+            },
+        }
+    }
+
     async fn write(replies: Vec<&'static str>) -> (Result<String, TtdError>, Vec<String>) {
         let replies = Arc::new(Replies(Mutex::new(replies), Mutex::default()));
         let executor: Arc<dyn AgentExecutor> = replies.clone();
         let shape = NarrativeShape::SectionedLongForm;
-        let text = write_review("Do bees dance?", &synthesis(), shape, &executor, "a", "large").await;
+        let papers = [paper("p2", "The Bee Book"), paper("p3", "Wasps"), paper("p1", " ")];
+        let text =
+            write_review("Do bees dance?", &synthesis(), &papers, shape, &executor, "a", "large").await;
         let prompts = replies.1.lock().unwrap().clone();
         (text, prompts)
     }
@@ -106,8 +131,9 @@ mod tests {
         for want in [
             "on this question: Do bees dance?\n",
             "[C1] (contested) Bees dance.\n",
-            "[C1b]: \"The bees danced.\"\n",
-            "[C2] (unknown) Wasps do not.",
+            "  - [C1a]: no quote at hand\n",
+            "  - [C1b] The Bee Book: \"The bees danced.\"\n",
+            "[C2] (unknown) Wasps do not.\n  - [C2] Wasps\n",
             "## What is uncertain\n\n- Whether ants dance.\n",
         ] {
             assert!(prompts[0].contains(want), "missing {want:?} in {}", prompts[0]);
@@ -119,7 +145,8 @@ mod tests {
     /// The words of the old plan are what made the text hard to read.
     #[test]
     fn the_prompt_has_no_plan_vocabulary() {
-        let prompt = render_review_writer("Q?", &synthesis(), NarrativeShape::SectionedLongForm);
+        let shape = NarrativeShape::SectionedLongForm;
+        let prompt = render_review_writer("Q?", &synthesis(), &HashMap::new(), shape);
         for word in ["archetype", "lattice", "thread", "focal", "registry", "tension", "dissent"] {
             assert!(!prompt.to_lowercase().contains(word), "{word}");
         }
@@ -127,7 +154,8 @@ mod tests {
 
     #[test]
     fn the_short_profile_asks_for_a_short_text() {
-        let prompt = render_review_writer("Q?", &synthesis(), NarrativeShape::Concise);
+        let shape = NarrativeShape::Concise;
+        let prompt = render_review_writer("Q?", &synthesis(), &HashMap::new(), shape);
         assert!(prompt.contains("300 to 500 words") && !prompt.contains("`##`"), "{prompt}");
     }
 
