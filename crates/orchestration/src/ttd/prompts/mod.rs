@@ -16,3 +16,4 @@ pub mod narrative;
 pub mod prose_check;
 pub mod render;
 pub mod synthesis;
+pub mod writer;

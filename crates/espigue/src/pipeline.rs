@@ -2777,7 +2777,7 @@ async fn run_engine_and_finish(
         config
     };
 
-    let config = config.with_prose_check();
+    let config = config.with_one_call_writer().with_prose_check();
 
     let engine_run_start = std::time::Instant::now();
     let engine_result = run_engine_with_bib(&panel, &config, executor, bib_store).await;
@@ -4076,6 +4076,7 @@ mod tests {
                     self.0.lock().unwrap().push(instruction.to_string());
                     "<graph/>"
                 }
+                "write_review" => "A claim [C1].",
                 _ => "<fitness_evaluation><score>4</score><rationale>r</rationale></fitness_evaluation>",
             }
             .to_string())
@@ -4409,7 +4410,7 @@ mod tests {
                         <claim id=\"C1\"><text>Permafrost thaw releases methane under warming.</text>\
                         <sources><source id=\"local:thaw.md\"/></sources>\
                         <quotes><quote source=\"local:thaw.md\">Not in the file.</quote></quotes></claim></claims></synthesis>".into(),
-                    t if t.starts_with("narrative") => "Thaw releases methane [C1].".into(),
+                    "write_review" => "Thaw releases methane [C1].".into(),
                     _ => "<fitness_evaluation><score>4</score></fitness_evaluation>".into(),
                 })
             }

@@ -57,6 +57,7 @@ pub mod stages;
 pub mod state;
 pub mod term_sheet;
 pub mod weights;
+pub mod writer;
 
 // Re-export the primary types needed by callers (Wave 1+ plan tasks).
 pub use artifact::{ArgumentationGraph, SynthesisArtifact, SCHEMA_VERSION};

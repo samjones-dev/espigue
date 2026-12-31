@@ -46,6 +46,7 @@ use crate::ttd::emit::{TtdEmitRecord, emit_synthesis_stamped};
 use crate::ttd::evidence::{dump_dir, dump_synthesis, dump_text, log_evidence, CountedGapResolve};
 use crate::ttd::mod_types::TtdError;
 use crate::ttd::post_process::post_process_synthesis_with_graph;
+use crate::ttd::prompts::writer::WRITER_PROMPT_VERSION;
 use crate::ttd::prose_check::{ProseCheck, check_prose};
 use crate::ttd::retrieval::{ArcRetriever, NoopRetriever, RetrievalPolicy, Retriever};
 use crate::ttd::term_sheet::{is_valid_source_id, PromptProfile};
@@ -55,6 +56,7 @@ use crate::ttd::term_sheet::{is_valid_source_id, PromptProfile};
 /// into the final synthesis — the hard step — so it is pinned to Opus while the
 /// cheap drafts stay on the configured stage model (Sam, 2026-06-14).
 const MERGER_MODEL_V2: &str = "claude-opus-5-6";
+use crate::ttd::writer::write_review;
 use search::bib_store::{BibliographyStore, NoopBibliographyStore};
 use crate::ttd::stages::narrative::{
     NarrativeCritique, NarrativeDraftGen, NarrativeEvalFitness, NarrativeMerger, NarrativeRefine,
@@ -393,6 +395,12 @@ impl EngineConfig {
     /// Check the finished prose against the papers it cites (#53).
     pub fn with_prose_check(mut self) -> Self {
         self.ttd_config.check_prose = true;
+        self
+    }
+
+    /// Write the review in one call to the merger model (#93).
+    pub fn with_one_call_writer(mut self) -> Self {
+        self.ttd_config.one_call_writer = true;
         self
     }
 }
@@ -756,7 +764,9 @@ pub async fn run_engine_with_bib(
     // it NEVER kills the run.
     // B2 resume: the plan only feeds Stage 3, so a restored narrative makes
     // the tournament dead work — skip it.
+    let one_call = config.ttd_config.one_call_writer && config.profile != PromptProfile::V1Delphi;
     let plan: Option<Arc<crate::ttd::plan::ReviewPlan>> = if config.resume.narrative.is_none()
+        && !one_call
         && config.ttd_config.plan_mode
         != crate::ttd::plan::PlanMode::Disabled
         && matches!(
@@ -815,6 +825,28 @@ pub async fn run_engine_with_bib(
             "checkpoint resume: stage 3 (narrative) restored from checkpoint — skipping plan tournament and narrative machine"
         );
         n
+    } else if one_call {
+        let writer = config.merger_model.as_deref().unwrap_or(MERGER_MODEL_V2);
+        let write_start = std::time::Instant::now();
+        let narrative = write_review(
+            &config.ttd_config.question,
+            &synthesis,
+            config.profile.narrative_shape(),
+            &executor,
+            agent_id,
+            writer,
+        )
+        .await?;
+        tracing::info!(
+            target: "ttd_perf",
+            run_id = %config.run_id,
+            duration_ms = write_start.elapsed().as_millis() as u64,
+            words = narrative.split_whitespace().count(),
+            model = writer,
+            "ttd_perf: stage 3 (narrative) written in one call"
+        );
+        save_checkpoint(config, "narrative", &narrative).await;
+        narrative
     } else {
         // Run TtdMachine<String> from the Stage-2 synthesis.
         // Input: [synthesis] — Stage 3 ignores the `inputs` slice; the synthesis
@@ -891,7 +923,9 @@ pub async fn run_engine_with_bib(
     // Stamp provenance at the merge boundary (generated_at, code_version).
     // Returns the final synthesis with updated provenance + YAML + governance record.
     let (final_synthesis, emit_record) = emit_synthesis_stamped(
-        synthesis, model, config.profile.narrative_prompt_version(),
+        synthesis,
+        model,
+        if one_call { WRITER_PROMPT_VERSION } else { config.profile.narrative_prompt_version() },
     )?;
 
     let yaml = emit_record.yaml.clone();
@@ -2524,6 +2558,43 @@ mod tests {
         let narrative: String = serde_json::from_str(&recorded[2].1)
             .expect("narrative payload must deserialise as a JSON string");
         assert!(!narrative.is_empty(), "narrative checkpoint must carry the text");
+    }
+
+    /// #93: one call to the merger model writes the review. No plan, draft, judge
+    /// or merge runs for it.
+    #[tokio::test]
+    async fn one_call_writes_the_review() {
+        struct Writer(std::sync::Mutex<Vec<(String, String)>>);
+        #[async_trait]
+        impl AgentExecutor for Writer {
+            async fn execute(
+                &self,
+                agent_id: &base::identity::AgentId,
+                instruction: &str,
+                model: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                self.0.lock().unwrap().push((task.to_string(), model.to_string()));
+                if task == "write_review" {
+                    return Ok("## Thaw\n\nIt speeds up [C1].".to_string());
+                }
+                ThreeStageStubExecutor.execute(agent_id, instruction, model, task).await
+            }
+        }
+        let executor = Arc::new(Writer(Default::default()));
+        let config = checkpoint_test_config("weave-one-call")
+            .with_profile(PromptProfile::V3LitReviewLong)
+            .with_merger_model("large")
+            .with_plan_tournament()
+            .with_one_call_writer();
+        let result = run_engine(&stub_panel(), &config, executor.clone()).await.unwrap();
+
+        assert_eq!(result.synthesis.narrative, "## Thaw\n\nIt speeds up [C1].");
+        assert_eq!(result.synthesis.prompt_version, WRITER_PROMPT_VERSION);
+        let calls = executor.0.lock().unwrap();
+        let from = calls.iter().position(|(task, _)| task == "write_review").unwrap();
+        assert_eq!(calls[from..], [("write_review".to_string(), "large".to_string())]);
+        assert!(!calls.iter().any(|(t, _)| t.starts_with("plan_") || t.starts_with("narrative_")));
     }
 
     /// B2 load-bearing resume proof: a run that dies at Stage 3 leaves
