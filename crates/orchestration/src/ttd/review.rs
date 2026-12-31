@@ -7,7 +7,7 @@
 use crate::ttd::artifact::{Claim, SynthesisArtifact};
 use crate::ttd::citations::{
     CITED_ONLY_MARK, InternalId, MIN_QUOTE_WORDS, UNQUOTED_FIGURE_MARK, count_quoted,
-    is_passage, is_quoted, parse_internal_id,
+    claim_papers, is_passage, is_quoted, parse_claim_marker, parse_internal_id, pick,
 };
 use crate::ttd::emit::{Reference, ReviewHeader};
 use crate::ttd::engine::count_sentences;
@@ -158,7 +158,7 @@ fn findings_in_full(
             .map(|(i, claim)| {
                 let mut block = finding_in_full(i + 1, claim, references);
                 for why in check.map(|c| c.corrections_to(i + 1)).unwrap_or_default() {
-                    block += &format!("\n\n**A sentence on this finding was corrected:** {}", one_line(why));
+                    block += &format!("\n\n**A sentence on this finding was corrected:** {}", name_papers(&one_line(why), synthesis, references));
                 }
                 block
             })
@@ -167,6 +167,35 @@ fn findings_in_full(
         "## Findings and their quotes\n\nFinding 1 is claim `C1` in `synthesis.yaml`, and so on.\n\n{}",
         blocks.join("\n\n")
     )
+}
+
+/// Put the paper's label in place of its marker: "C7d says" becomes "Yang et al.,
+/// 2026 says". A marker of a whole finding with several papers becomes its number.
+fn name_papers(text: &str, synthesis: &SynthesisArtifact, references: &[Reference]) -> String {
+    let is_id_char = |c: char| c.is_alphanumeric() || c == '_';
+    let name = |token: &str| {
+        let (n, letters) = parse_claim_marker(token)?;
+        let papers = claim_papers(synthesis.claims.get(n.checked_sub(1)?)?);
+        if letters.is_empty() && papers.len() > 1 {
+            return Some(format!("finding {n}"));
+        }
+        if letters.bytes().any(|b| usize::from(b - b'a') >= papers.len()) {
+            return None;
+        }
+        let label = |id: &&str| references.iter().find(|r| r.id == *id).map(|r| r.label.clone());
+        let labels: Option<Vec<String>> = pick(&papers, letters).iter().map(label).collect();
+        labels.map(|l| l.join(" and "))
+    };
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(is_id_char) {
+        let (before, from) = rest.split_at(start);
+        let (token, after) = from.split_at(from.find(|c| !is_id_char(c)).unwrap_or(from.len()));
+        out.push_str(before);
+        out.push_str(&name(token).unwrap_or_else(|| token.to_string()));
+        rest = after;
+    }
+    out + rest
 }
 
 fn finding_in_full(n: usize, claim: &Claim, references: &[Reference]) -> String {
@@ -417,7 +446,7 @@ mod tests {
         let change = ProseChange {
             before: "All is well [C2].".into(),
             after: "Most is well [C2].".into(),
-            why: "the paper says most".into(),
+            why: "C2 says most, C1b less, C1 and C9 and C1z nothing".into(),
             reworded: true,
             checked: true,
         };
@@ -428,7 +457,7 @@ mod tests {
     #[test]
     fn a_finding_says_that_a_sentence_on_it_was_corrected() {
         let review = render();
-        let note = "**A sentence on this finding was corrected:** the paper says most";
+        let note = "**A sentence on this finding was corrected:** Roy, 2024 says most, Roy, 2024 less, finding 1 and C9 and C1z nothing";
         let (_, second) = review.split_once("### Finding 2\n").unwrap();
         assert!(second.contains(note) && review.matches(note).count() == 1, "{review}");
     }
