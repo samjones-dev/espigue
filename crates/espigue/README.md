@@ -221,8 +221,8 @@ the review grew from. The YAML holds everything behind the prose in machine-read
 - **`citations`** per claim — one entry per cited paper, with the `status` `quoted`
   (a checked quote of 10 words or more), `short-quote` or `cited-only`. The prose
   marks a paper that is not `quoted` with †. It marks a sentence with ‡ when a
-  figure in it is in none of the checked quotes of its claims. A checked quote shows
-  that the passage exists. It does not show that the claim reads it well.
+  figure in it is in none of the checked quotes that its claims have from the papers
+  it cites. A checked quote shows that the passage exists. It does not show that the claim reads it well.
 - **The shape of the field** as first-class lists: `areas_of_agreement`,
   `areas_of_disagreement`, `uncertainties`, and `minority_reports` — not buried in
   prose.
