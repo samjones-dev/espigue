@@ -333,7 +333,7 @@ pub fn is_valid_graph(eval: &FitnessEval) -> bool {
     eval.score("groundedness").map_or(false, |s| s >= 4)
 }
 
-/// Synthesis / narrative stage validity: `faithfulness ≥ 4` (fitness.py:161-163).
+/// Synthesis stage validity: `faithfulness ≥ 4` (fitness.py:161-163).
 pub fn is_valid_synthesis(eval: &FitnessEval) -> bool {
     eval.score("faithfulness").map_or(false, |s| s >= 4)
 }
@@ -507,7 +507,7 @@ pub fn weighted_sum(scores: &[(&str, Option<u8>)], weights: &[(&str, f32)]) -> f
 ///
 /// `is_valid` is the stage-specific validity predicate:
 /// - Graph: `is_valid_graph`
-/// - Synthesis / Narrative: `is_valid_synthesis`
+/// - Synthesis: `is_valid_synthesis`
 pub fn sort_candidates_best_first<A: Clone>(
     candidates: &[A],
     evals: &[FitnessEval],
@@ -726,7 +726,7 @@ mod tests {
         );
     }
 
-    /// faithfulness=3 sorts LAST for synthesis/narrative.
+    /// faithfulness=3 sorts LAST for synthesis.
     #[test]
     fn invalid_candidate_sorts_last_synthesis() {
         let valid_eval = graph_eval(&[

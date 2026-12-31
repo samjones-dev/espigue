@@ -75,13 +75,9 @@ impl AgentExecutor for ThreeStageStubExecutor {
             return Ok("<resolved/>".to_string());
         }
 
-        // Stage 3: narrative
-        if task == "narrative_draft" || task == "narrative_refine" || task == "narrative_final_merge"
-        {
+        // Stage 3: the writer
+        if task == "write_review" {
             return Ok("Permafrost thaw is accelerating under warming, with significant methane release implications [C1].".to_string());
-        }
-        if task == "narrative_critique" {
-            return Ok("<gaps></gaps>".to_string()); // no gaps → fast path
         }
 
         // Fitness judges (all dimensions → score 4)

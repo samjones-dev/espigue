@@ -23,7 +23,7 @@
 /// Schema version string for v2 lit-review artifacts.
 pub const SCHEMA_VERSION_V2: &str = "2.0";
 
-/// Prompt version string for all v2 lit-review stages (graph, synthesis, narrative).
+/// Prompt version string for the v2 lit-review stages (graph, synthesis).
 ///
 /// All three stage methods on `PromptProfile::V2LitReview` return this marker.
 /// Per-stage prompt text differentiation is B2's responsibility; B1 pins one
@@ -42,7 +42,7 @@ pub const PROMPT_VERSION_V3_LIT_REVIEW_LONG: &str = "v3/lit-review-long";
 /// Selects the active prompt/schema dialect for a synthesis run.
 ///
 /// One profile per run — selected at the HTTP boundary via `prompt_profile` and
-/// stamped onto `EngineConfig`. All three stages (graph, synthesis, narrative)
+/// stamped onto `EngineConfig`. The graph and synthesis stages
 /// read their version strings from the profile's methods.
 ///
 /// ## Default
@@ -68,11 +68,10 @@ pub enum PromptProfile {
 
 // ── NarrativeShape ────────────────────────────────────────────────────────────
 
-/// Output shape contract for the Stage-3 narrative prompt family.
+/// Output shape contract for the Stage-3 writer prompt.
 ///
 /// Derived from `PromptProfile::narrative_shape()` — the ONLY derivation point,
-/// so all three constraint sites (draft, refine, merge) move together and one
-/// run yields exactly one shape (no mixed-mode output). Decision 0 / Phase 0.
+/// so one run yields exactly one shape. Decision 0 / Phase 0.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum NarrativeShape {
     /// 300-500 words, no headers, no bullet lists — flowing prose only.
@@ -113,18 +112,9 @@ impl PromptProfile {
         }
     }
 
-    /// Prompt version string for the Stage-3 narrative stage.
-    pub fn narrative_prompt_version(self) -> &'static str {
-        match self {
-            PromptProfile::V1Delphi => "v1/narrative",
-            PromptProfile::V2LitReview => PROMPT_VERSION_V2_LIT_REVIEW,
-            PromptProfile::V3LitReviewLong => PROMPT_VERSION_V3_LIT_REVIEW_LONG,
-        }
-    }
-
-    /// Output shape for the Stage-3 narrative prompt family (Decision 0 / Phase 0).
+    /// Output shape for the Stage-3 writer prompt (Decision 0 / Phase 0).
     ///
-    /// The single derivation point for the draft/refine/merge constraint sites.
+    /// The single derivation point.
     /// Deliberately an exhaustive match (no wildcard): a future profile must
     /// declare its shape or fail to compile.
     pub fn narrative_shape(self) -> NarrativeShape {
@@ -362,100 +352,6 @@ pub const V2_JUDGE_DIMS: [JudgeDim; 5] = [
     },
 ];
 
-// ── V2_NARRATIVE_JUDGE_DIMS — narrative-scoped anchors ───────────────────────
-
-/// The five v2 judge dims, re-anchored for the **narrative** stage.
-///
-/// Why this exists (`.planning/JUDGE-CALIBRATION-PLAN.md`, 2026-06-19): the
-/// narrative judge reused `V2_JUDGE_DIMS` unchanged, whose anchors are written in
-/// synthesis vocabulary — they key off per-claim fields (`support_level`,
-/// `evidence_grade`) that a prose narrative does not carry. Across 10 corpora that
-/// mis-fit pinned narrative `tension_visibility` at 5.0 and `faithfulness` low at
-/// 2.2. This array re-states each dim's 1/3/5 anchors as concrete behaviours of a
-/// *prose review* (sections, transitions, position-taking), per the lit-review
-/// checklist §7.
-///
-/// MAS §1 (shared ontology) is preserved structurally: `name` and `definition` are
-/// copied from `V2_JUDGE_DIMS` by index — they CANNOT drift from the shared
-/// vocabulary. Only the anchors are narrative-native. Order matches
-/// `V2_JUDGE_DIMS` so name→weight lookup against `V2_NARRATIVE_WEIGHTS` is
-/// unaffected.
-///
-/// Residual (flagged in the plan): `faithfulness`'s shared definition still names
-/// `evidence_grade`. Anchors alone may not fully un-pin it; the ≥2-corpus re-run
-/// decides whether an artifact-neutral definition rephrase is also needed.
-pub const V2_NARRATIVE_JUDGE_DIMS: [JudgeDim; 5] = [
-    // [0] faithfulness — prose calibrates language to the evidence it cites.
-    JudgeDim {
-        name: V2_JUDGE_DIMS[0].name,
-        definition: V2_JUDGE_DIMS[0].definition,
-        anchor_1: "The prose asserts findings its cited papers do not support, or states as \
-                   established what a cited paper only proposed or showed in a single model-only \
-                   result — the review overstates the evidence.",
-        anchor_3: "Most assertions match their citations, but the prose occasionally overstates — \
-                   it presents a contested or model-only result as settled, or attaches a strong \
-                   verb (\"proves\", \"establishes\") to support that is indirect or unreplicated.",
-        anchor_5: "Every assertion matches what its cited papers report, and the prose calibrates \
-                   its language to the evidence — hedged where support is indirect or model-only, \
-                   confident only where replication warrants it.",
-    },
-    // [1] coverage — breadth of the corpus carried in the prose.
-    JudgeDim {
-        name: V2_JUDGE_DIMS[1].name,
-        definition: V2_JUDGE_DIMS[1].definition,
-        anchor_1: "The review builds its argument from a handful of papers; most of the reviewed \
-                   corpus never appears in the prose, and the omission is not explained.",
-        anchor_3: "The prose reflects most of the corpus, but relevant work that would change the \
-                   picture is missing without a word on why — or whole sub-areas are named once \
-                   and dropped.",
-        anchor_5: "The prose engages the breadth of the corpus — representative works developed in \
-                   depth, neighbours compressed to a line or citation — and any deliberate \
-                   exclusion is stated (out of scope, superseded by a later cited paper).",
-    },
-    // [2] tension_visibility — disagreement surfaced in prose, not smoothed.
-    JudgeDim {
-        name: V2_JUDGE_DIMS[2].name,
-        definition: V2_JUDGE_DIMS[2].definition,
-        anchor_1: "The review reads as smooth consensus — real disagreements among the cited \
-                   papers are absent, or named only as \"some debate exists\" with no sides.",
-        anchor_3: "Disagreements are mentioned but not characterised — the prose notes that work \
-                   conflicts without saying who takes which side or what divides them.",
-        anchor_5: "The prose names the disagreeing lines of work, states what divides them (method, \
-                   measurement, interpretation, or scope), and either resolves the objection with \
-                   evidence or marks it open — the reader can weigh the disagreement, not just \
-                   note it.",
-    },
-    // [3] lineage_clarity — the intellectual chain is followable in prose.
-    JudgeDim {
-        name: V2_JUDGE_DIMS[3].name,
-        definition: V2_JUDGE_DIMS[3].definition,
-        anchor_1: "Findings float free of intellectual history — the prose gives no sense of which \
-                   work is foundational and which extends it; no years, no \"building on\", no \
-                   descent from earlier results.",
-        anchor_3: "Some lineage is drawn — a few passages trace how one finding grew from an \
-                   earlier one — but it is inconsistent, and other transitions just announce the \
-                   next topic without connecting it to what came before.",
-        anchor_5: "The reader can follow the intellectual chain through the prose — transitions \
-                   name the limitation that forces the next development, foundational work is \
-                   distinguished from recent extension, and years or method provenance ground the \
-                   descent where the sources support it.",
-    },
-    // [4] recency_balance — temporal spread honestly weighted in prose.
-    JudgeDim {
-        name: V2_JUDGE_DIMS[4].name,
-        definition: V2_JUDGE_DIMS[4].definition,
-        anchor_1: "The review reads as if the field began or ended at one moment — dominated by \
-                   the newest preprints with no foundational grounding, or anchored in older work \
-                   with no acknowledgement of recent developments.",
-        anchor_3: "A temporal skew is present and the prose acknowledges it leans recent or \
-                   foundational, but does not say whether this reflects the weight of evidence or \
-                   just what was easiest to cite.",
-        anchor_5: "Recent and foundational work are in balance; the prose cites years to trace \
-                   lineage rather than to rank truth, and does not let a newer date outweigh a \
-                   better-replicated older result.",
-    },
-];
-
 // ── Source-id allowlist predicate (F13 — probe-18) ───────────────────────────
 
 /// Return `true` when `id` is a valid claim/quote source identifier.
@@ -531,13 +427,11 @@ mod tests {
         assert_eq!(PromptProfile::V1Delphi.schema_version(), "1.0");
         assert_eq!(PromptProfile::V1Delphi.graph_prompt_version(), "v1/graph");
         assert_eq!(PromptProfile::V1Delphi.synthesis_prompt_version(), "v1/synthesis");
-        assert_eq!(PromptProfile::V1Delphi.narrative_prompt_version(), "v1/narrative");
 
         // V2 arms return the v2/lit-review marker for all stage methods.
         assert_eq!(PromptProfile::V2LitReview.schema_version(), "2.0");
         assert_eq!(PromptProfile::V2LitReview.graph_prompt_version(), "v2/lit-review");
         assert_eq!(PromptProfile::V2LitReview.synthesis_prompt_version(), "v2/lit-review");
-        assert_eq!(PromptProfile::V2LitReview.narrative_prompt_version(), "v2/lit-review");
     }
 
     /// Decision 0 / Phase 0: V3LitReviewLong version strings and shape mapping.
@@ -555,10 +449,8 @@ mod tests {
         assert_eq!(PromptProfile::V3LitReviewLong.schema_version(), "2.0");
         assert_eq!(PromptProfile::V3LitReviewLong.graph_prompt_version(), "v3/lit-review-long");
         assert_eq!(PromptProfile::V3LitReviewLong.synthesis_prompt_version(), "v3/lit-review-long");
-        assert_eq!(PromptProfile::V3LitReviewLong.narrative_prompt_version(), "v3/lit-review-long");
 
-        // One shape per profile — the single derivation point for all three
-        // narrative constraint sites (draft, refine, merge).
+        // One shape per profile.
         assert_eq!(PromptProfile::V1Delphi.narrative_shape(), NarrativeShape::Concise);
         assert_eq!(PromptProfile::V2LitReview.narrative_shape(), NarrativeShape::Concise);
         assert_eq!(
@@ -602,62 +494,6 @@ mod tests {
 
         // faithfulness must be first (validity anchor)
         assert_eq!(V2_JUDGE_DIMS[0].name, "faithfulness", "faithfulness must be first");
-    }
-
-    /// V2_NARRATIVE_JUDGE_DIMS: §1 shared ontology held — names and definitions are
-    /// byte-identical to V2_JUDGE_DIMS (same order), but every anchor is rewritten.
-    #[test]
-    fn v2_narrative_judge_dims_share_ontology_and_rewrite_anchors() {
-        assert_eq!(
-            V2_NARRATIVE_JUDGE_DIMS.len(),
-            V2_JUDGE_DIMS.len(),
-            "narrative dims must match shared dim count"
-        );
-        for (i, (nar, shared)) in V2_NARRATIVE_JUDGE_DIMS
-            .iter()
-            .zip(V2_JUDGE_DIMS.iter())
-            .enumerate()
-        {
-            // §1: name + definition shared verbatim, same order.
-            assert_eq!(nar.name, shared.name, "name must match shared at index {i}");
-            assert_eq!(
-                nar.definition, shared.definition,
-                "definition must be shared verbatim for {}",
-                nar.name
-            );
-            // Mechanism fix: anchors must actually be re-written, not copied.
-            assert_ne!(nar.anchor_1, shared.anchor_1, "anchor_1 must be narrative-scoped for {}", nar.name);
-            assert_ne!(nar.anchor_3, shared.anchor_3, "anchor_3 must be narrative-scoped for {}", nar.name);
-            assert_ne!(nar.anchor_5, shared.anchor_5, "anchor_5 must be narrative-scoped for {}", nar.name);
-            assert!(!nar.anchor_1.is_empty() && !nar.anchor_3.is_empty() && !nar.anchor_5.is_empty());
-        }
-    }
-
-    /// V2_NARRATIVE_JUDGE_DIMS: the mechanism fix — narrative anchors must NOT grade
-    /// against per-claim fields a prose narrative lacks (`support_level`,
-    /// `evidence_grade`). Those references are what pinned the dims across 10 corpora.
-    #[test]
-    fn v2_narrative_anchors_drop_prose_absent_fields() {
-        for dim in V2_NARRATIVE_JUDGE_DIMS.iter() {
-            for (label, anchor) in [
-                ("anchor_1", dim.anchor_1),
-                ("anchor_3", dim.anchor_3),
-                ("anchor_5", dim.anchor_5),
-            ] {
-                assert!(
-                    !anchor.contains("support_level"),
-                    "{} {} must not key off support_level (prose lacks it): {anchor}",
-                    dim.name,
-                    label
-                );
-                assert!(
-                    !anchor.contains("evidence_grade"),
-                    "{} {} must not key off evidence_grade (prose lacks it): {anchor}",
-                    dim.name,
-                    label
-                );
-            }
-        }
     }
 
     /// V2_JUDGE_DIMS: "faithfulness" definition references evidence_grade vocabulary.

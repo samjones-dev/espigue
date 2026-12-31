@@ -4,14 +4,14 @@
 //! budget counters (wall-clock + LLM call count).
 //!
 //! Generic over artefact type `A` — Stage 1 uses `ArgumentationGraph`,
-//! Stage 2 uses `Synthesis` (a.k.a. `SynthesisArtifact`), Stage 3 uses `String`.
+//! Stage 2 uses `Synthesis` (a.k.a. `SynthesisArtifact`).
 
 use crate::ttd::fitness::FitnessEval;
 
 /// Per-stage TTD diffusion state.
 ///
-/// `A` is the artefact type for this stage (one of `ArgumentationGraph`,
-/// `SynthesisArtifact`, or `String` for the narrative stage).
+/// `A` is the artefact type for this stage (`ArgumentationGraph` or
+/// `SynthesisArtifact`).
 #[derive(Debug, Clone)]
 pub struct DiffusionState<A> {
     /// N current candidate drafts — parallel with the FanOut(N=5) fan-out.

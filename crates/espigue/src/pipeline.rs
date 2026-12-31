@@ -88,15 +88,6 @@ async fn await_promotions(handles: Vec<tokio::task::JoinHandle<()>>, run_id: &st
     );
 }
 
-/// Plan tournament (long-form bookends). Unset → enabled; `0`/`false`/`no`/`off`
-/// disables and restores the plan-less narrative path.
-fn plan_tournament_enabled() -> bool {
-    std::env::var("ALZINA_TTD_PLAN_TOURNAMENT")
-        .ok()
-        .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
-        .unwrap_or(true)
-}
-
 /// Lever B: cross-encoder reranker toggle. Unset → enabled (when a reranker is
 /// configured); `0`/`false`/`no`/`off` keeps pure RRF order.
 fn rerank_enabled() -> bool {
@@ -2770,14 +2761,7 @@ async fn run_engine_and_finish(
         None => config,
     };
 
-    let config = if plan_tournament_enabled() {
-        tracing::info!(run_id = %run_id, "plan tournament ENABLED (PlanMode::Tournament)");
-        config.with_plan_tournament()
-    } else {
-        config
-    };
-
-    let config = config.with_one_call_writer().with_prose_check();
+    let config = config.with_prose_check();
 
     let engine_run_start = std::time::Instant::now();
     let engine_result = run_engine_with_bib(&panel, &config, executor, bib_store).await;

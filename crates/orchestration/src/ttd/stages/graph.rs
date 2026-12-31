@@ -778,7 +778,7 @@ impl GapIdentify<ArgumentationGraph> for GraphGapIdentify {
 }
 
 // `parse_gaps_xml` (T1 ruled contract) lives in synthesis.rs — one canonical
-// copy shared by all three stages; imported at the top of this file.
+// copy shared by both stages; imported at the top of this file.
 
 // ── GraphGapResolve ───────────────────────────────────────────────────────────
 
@@ -1272,7 +1272,7 @@ impl EvalFitness<ArgumentationGraph> for GraphEvalFitness {
                 // WR-05: a per-dimension judge spawn error degrades that dimension to
                 // `None` (consensus `_default_score`, fitness.py:740-747) — it does NOT
                 // abort the whole run with `?`. This makes graph consistent with the
-                // synthesis/narrative evaluators AND keeps the budget accounting honest:
+                // synthesis evaluator AND keeps the budget accounting honest:
                 // every dimension issues exactly one spawn (Ok or Err), so the run loop's
                 // fixed count reflects the real spawn count.
                 for dim in &dimensions {

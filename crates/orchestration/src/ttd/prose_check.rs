@@ -740,7 +740,7 @@ fn clean(fix: &str, claims: &[Claim]) -> String {
         text.replace_range(open..=open + close, "");
     }
     let valid: Vec<String> = (1..=claims.len()).map(|n| format!("C{n}")).collect();
-    let kept = crate::ttd::stages::narrative::sanitise_cx_citations(&text, &valid);
+    let kept = crate::ttd::writer::sanitise_cx_citations(&text, &valid);
     let kept = if kept == text { kept } else { kept.replace(" .", ".") };
     kept.trim_start_matches(['#', ' ']).trim_end().to_string()
 }

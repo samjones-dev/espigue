@@ -5,7 +5,7 @@
 //! 1. **Provenance stamp** — at merge time, stamp the artifact with all five
 //!    provenance fields sourced from runtime values:
 //!    - `model` — from the AgentExecutor (the model string used in spawns)
-//!    - `prompt_version` — per stage ("v1/graph", "v1/synthesis", "v1/narrative")
+//!    - `prompt_version` — per stage ("v1/graph", "v1/synthesis", the writer's own)
 //!    - `code_version` — from `git rev-parse HEAD` (via `artifact::code_version()`)
 //!    - `generated_at` — `Utc::now()` at merge time
 //!    - `schema_version` — `SCHEMA_VERSION` ("1.0") constant
@@ -536,7 +536,7 @@ mod tests {
                 return Ok("<fitness_evaluation><score>4</score><rationale>good</rationale></fitness_evaluation>".to_string());
             }
             // Gap critique: return empty gaps (fast path)
-            if task == "narrative_critique" || task == "gap_identify" {
+            if task == "synthesis_gap_identify" {
                 return Ok("<gaps></gaps>".to_string());
             }
             // Graph operations
@@ -553,7 +553,7 @@ mod tests {
             if task == "synthesis_quote_resolve" {
                 return Ok("<resolved/>".to_string());
             }
-            // Narrative and other spawns
+            // Other spawns
             Ok("A narrative statement about the findings [C1].".to_string())
         }
     }
@@ -561,14 +561,13 @@ mod tests {
     /// ENGINE-05: N=5 draft generation produces 5 draft spawns per TtdMachine run.
     ///
     /// Each draft spawn = one executor.execute() call = one "SpawnCompleted" event.
-    /// Test uses a single TtdMachine<String> (narrative stage) for simplicity.
+    /// Test uses a single TtdMachine<SynthesisArtifact> (synthesis stage) for simplicity.
     #[tokio::test]
     async fn all_drafts_produce_spawn_completed() {
         use crate::adapter::ExpertResponse;
-        use crate::ttd::artifact::{Claim, SynthesisArtifact};
-        use crate::ttd::stages::narrative::{
-            NarrativeCritique, NarrativeDraftGen, NarrativeEvalFitness,
-            NarrativeMerger, NarrativeRefine,
+        use crate::ttd::stages::synthesis::{
+            SynthesisDraftGen, SynthesisEvalFitness, SynthesisGapIdentify,
+            SynthesisGapResolve, SynthesisMerger,
         };
         use crate::ttd::retrieval::NoopRetriever;
         use crate::ttd::{TtdConfig, TtdMachine};
@@ -576,35 +575,17 @@ mod tests {
         let (executor, count, log) = RecordingExecutor::new();
         let executor: Arc<dyn crate::executor::AgentExecutor> = Arc::new(executor);
 
-        let mut synthesis = SynthesisArtifact::new(
-            "s", "r", "q", "model", "v1/synthesis",
-        );
-        synthesis.claims.push(Claim {
-            text: "Test claim.".into(),
-            agreement_level: Some("consensus".into()),
-            sources: vec![],
-            counterarguments: vec![],
-            support_level: None,
-            evidence_grade: None,
-            method: None,
-            year: None,
-            lineage: None,
-            quotes: vec![],
-            node_refs: vec![],
-            citation: None,
-        });
-
         let mut config = TtdConfig::default();
         config.n_initial_drafts = 5; // N=5 (consensus default)
         config.n_denoise_steps = 1;  // S=1 to keep count predictable
 
         let machine = TtdMachine {
             config,
-            draft_gen: Arc::new(NarrativeDraftGen::new("agent", "model", synthesis.clone())),
-            gap_identify: Box::new(NarrativeCritique::new("agent", "model", synthesis.clone())),
-            gap_resolve: Box::new(NarrativeRefine::new("agent", "model", synthesis.clone())),
-            eval_fitness: Some(Box::new(NarrativeEvalFitness::new("agent", "model"))),
-            merger: Box::new(NarrativeMerger::new("agent", "model", synthesis)),
+            draft_gen: Arc::new(SynthesisDraftGen::new("agent", "model", "v1/synthesis", None)),
+            gap_identify: Box::new(SynthesisGapIdentify::new("agent", "model")),
+            gap_resolve: Box::new(SynthesisGapResolve::new("agent", "model")),
+            eval_fitness: Some(Box::new(SynthesisEvalFitness::new("agent", "model"))),
+            merger: Box::new(SynthesisMerger::new("agent", "model", "v1/synthesis")),
             retriever: Box::new(NoopRetriever),
             executor: executor.clone(),
             bib_store: std::sync::Arc::new(search::bib_store::NoopBibliographyStore),
@@ -619,7 +600,7 @@ mod tests {
         let spawn_tasks = log.lock().unwrap().clone();
 
         // Verify N=5 draft spawns occurred
-        let draft_spawns = spawn_tasks.iter().filter(|t| t.as_str() == "narrative_draft").count();
+        let draft_spawns = spawn_tasks.iter().filter(|t| t.as_str() == "synthesis_draft").count();
         assert_eq!(
             draft_spawns, 5,
             "ENGINE-05: exactly N=5 draft spawns must occur (one per draft generate() call). \
@@ -634,7 +615,7 @@ mod tests {
         );
 
         // Verify merger was called once
-        let merge_spawns = spawn_tasks.iter().filter(|t| t.as_str() == "narrative_final_merge").count();
+        let merge_spawns = spawn_tasks.iter().filter(|t| t.as_str() == "synthesis_merger").count();
         assert_eq!(
             merge_spawns, 1,
             "ENGINE-05: exactly 1 merger spawn must occur. Got {merge_spawns}"
@@ -645,14 +626,13 @@ mod tests {
     ///
     /// With N=1 trajectory and S=1 step, there are 6 fitness judge calls in the loop
     /// + 6 in the final re-evaluation = 12 fitness spawns total.
-    /// Plus 1 gap_identify + 1 narrative_draft + 1 narrative_final_merge = 15 total.
+    /// Plus 1 gap_identify + 1 synthesis_draft + 1 synthesis_merger = 15 total.
     #[tokio::test]
     async fn all_fitness_judges_produce_spawn_completed() {
         use crate::adapter::{ExpertResponse};
-        use crate::ttd::artifact::{Claim, SynthesisArtifact};
-        use crate::ttd::stages::narrative::{
-            NarrativeCritique, NarrativeDraftGen, NarrativeEvalFitness,
-            NarrativeMerger, NarrativeRefine,
+        use crate::ttd::stages::synthesis::{
+            SynthesisDraftGen, SynthesisEvalFitness, SynthesisGapIdentify,
+            SynthesisGapResolve, SynthesisMerger,
         };
         use crate::ttd::retrieval::NoopRetriever;
         use crate::ttd::{TtdConfig, TtdMachine};
@@ -660,35 +640,17 @@ mod tests {
         let (executor, _count, log) = RecordingExecutor::new();
         let executor: Arc<dyn crate::executor::AgentExecutor> = Arc::new(executor);
 
-        let mut synthesis = SynthesisArtifact::new(
-            "s", "r", "q", "model", "v1/synthesis",
-        );
-        synthesis.claims.push(Claim {
-            text: "Test claim.".into(),
-            agreement_level: Some("consensus".into()),
-            sources: vec![],
-            counterarguments: vec![],
-            support_level: None,
-            evidence_grade: None,
-            method: None,
-            year: None,
-            lineage: None,
-            quotes: vec![],
-            node_refs: vec![],
-            citation: None,
-        });
-
         let mut config = TtdConfig::default();
         config.n_initial_drafts = 1; // N=1 for precise count
         config.n_denoise_steps = 1;  // S=1 for precise count
 
         let machine = TtdMachine {
             config,
-            draft_gen: Arc::new(NarrativeDraftGen::new("agent", "model", synthesis.clone())),
-            gap_identify: Box::new(NarrativeCritique::new("agent", "model", synthesis.clone())),
-            gap_resolve: Box::new(NarrativeRefine::new("agent", "model", synthesis.clone())),
-            eval_fitness: Some(Box::new(NarrativeEvalFitness::new("agent", "model"))),
-            merger: Box::new(NarrativeMerger::new("agent", "model", synthesis)),
+            draft_gen: Arc::new(SynthesisDraftGen::new("agent", "model", "v1/synthesis", None)),
+            gap_identify: Box::new(SynthesisGapIdentify::new("agent", "model")),
+            gap_resolve: Box::new(SynthesisGapResolve::new("agent", "model")),
+            eval_fitness: Some(Box::new(SynthesisEvalFitness::new("agent", "model"))),
+            merger: Box::new(SynthesisMerger::new("agent", "model", "v1/synthesis")),
             retriever: Box::new(NoopRetriever),
             executor: executor.clone(),
             bib_store: std::sync::Arc::new(search::bib_store::NoopBibliographyStore),
@@ -704,7 +666,7 @@ mod tests {
         // With N=1, S=1:
         // - 1 draft spawn (generate)
         // - 6 fitness judge spawns in the loop (faithfulness, completeness, ...)
-        // - 1 gap_identify spawn (critique)
+        // - 1 gap_identify spawn
         // - 0 gap_resolve (empty retrieved via NoopRetriever)
         // - 6 fitness judge spawns in the final re-evaluation
         // - 1 merger spawn
@@ -746,28 +708,23 @@ mod tests {
     ///   grep in ttd/ for direct HTTP/LLM client construction = 0 matches.
     #[test]
     fn no_new_llm_client_in_ttd_sources() {
-        // The compile-time gate: constructing TtdMachine<String> requires ONLY
+        // The compile-time gate: constructing TtdMachine<SynthesisArtifact> requires ONLY
         // Arc<dyn AgentExecutor>. No direct HTTP client type is accepted.
         // Any attempt to add an HTTP client field would require a type change here.
         use crate::ttd::{TtdMachine};
-        use crate::ttd::stages::narrative::{
-            NarrativeDraftGen, NarrativeCritique, NarrativeRefine,
-            NarrativeEvalFitness, NarrativeMerger,
+        use crate::ttd::stages::synthesis::{
+            SynthesisDraftGen, SynthesisEvalFitness, SynthesisGapIdentify,
+            SynthesisGapResolve, SynthesisMerger,
         };
-        use crate::ttd::artifact::SynthesisArtifact;
         use crate::ttd::retrieval::NoopRetriever;
 
-        let synthesis = SynthesisArtifact::new(
-            "s", "r", "q", "model", "v1/synthesis",
-        );
-
-        let _machine: TtdMachine<String> = TtdMachine {
+        let _machine: TtdMachine<SynthesisArtifact> = TtdMachine {
             config: crate::ttd::TtdConfig::default(),
-            draft_gen: Arc::new(NarrativeDraftGen::new("a", "m", synthesis.clone())),
-            gap_identify: Box::new(NarrativeCritique::new("a", "m", synthesis.clone())),
-            gap_resolve: Box::new(NarrativeRefine::new("a", "m", synthesis.clone())),
-            eval_fitness: Some(Box::new(NarrativeEvalFitness::new("a", "m"))),
-            merger: Box::new(NarrativeMerger::new("a", "m", synthesis)),
+            draft_gen: Arc::new(SynthesisDraftGen::new("a", "m", "v1/synthesis", None)),
+            gap_identify: Box::new(SynthesisGapIdentify::new("a", "m")),
+            gap_resolve: Box::new(SynthesisGapResolve::new("a", "m")),
+            eval_fitness: Some(Box::new(SynthesisEvalFitness::new("a", "m"))),
+            merger: Box::new(SynthesisMerger::new("a", "m", "v1/synthesis")),
             retriever: Box::new(NoopRetriever),
             executor: Arc::new(RecordingExecutor {
                 count: Arc::new(AtomicUsize::new(0)),

@@ -7,8 +7,8 @@
 //!
 //! ```text
 //! Vec<ExpertResponse>
-//!   └─ Sequential(Stage1, Stage2, Stage3)
-//!       └─ TtdMachine<A>::run() → FanOut(N) + Loop(S) + select + Synthesise
+//!   └─ Sequential(Stage1, Stage2, writer)
+//!       └─ Stages 1 and 2: TtdMachine<A>::run() → FanOut(N) + Loop(S) + select + Synthesise
 //! ```
 //!
 //! # Wave 0 status
@@ -24,7 +24,7 @@
 //!
 //! Reproduces consensus's real defaults faithfully BEFORE enhancement:
 //! - N=5 initial drafts, S=2 denoise steps, early_stopping=False (runner.py:67-86)
-//! - Three stage-specific weight tables (fitness.py:326-351)
+//! - Two stage-specific weight tables (fitness.py:326-351)
 //! - None-redistribution weighted-sum (fitness.py:400-418)
 //! - Hard validity gate sort order (is_valid, fitness.py:89-91, 161-163)
 //!
@@ -46,7 +46,6 @@ mod evidence;
 pub mod fitness;
 pub mod guards;
 mod mod_types;
-pub mod plan;
 pub mod post_process;
 pub mod prompts;
 pub mod prose_check;
@@ -65,11 +64,10 @@ pub use term_sheet::{JudgeDim, PromptProfile, V2_JUDGE_DIMS};
 pub use config::{DegradationSink, TtdConfig};
 pub use fitness::{FitnessEval, ParsedFitnessScore, generate_feedback, is_valid_graph, is_valid_synthesis, is_valid_v2, traceability_veto_synthesis, traceability_veto_graph, parse_fitness_response, sort_candidates_best_first, weighted_sum};
 pub use mod_types::TtdError;
-pub use plan::{PlanMode, PlanTournamentOutcome, ReviewPlan, run_plan_tournament};
 pub use retrieval::{LitRetriever, NoopRetriever, RetrievalPolicy, Retriever};
 pub use stages::{DraftGen, EvalFitness, GapIdentify, GapResolve, Merger, RetrievedContext};
 pub use state::{DiffusionState, IdentifiedGap, StepRecord};
-pub use weights::{GRAPH_WEIGHTS, NARRATIVE_WEIGHTS, SYNTHESIS_WEIGHTS, V2_GRAPH_WEIGHTS, V2_SYNTHESIS_WEIGHTS, V2_NARRATIVE_WEIGHTS, V3_PLANNED_NARRATIVE_WEIGHTS};
+pub use weights::{GRAPH_WEIGHTS, SYNTHESIS_WEIGHTS, V2_GRAPH_WEIGHTS, V2_SYNTHESIS_WEIGHTS};
 
 use std::sync::Arc;
 
@@ -80,21 +78,20 @@ use search::bib_store::BibliographyStore;
 
 /// One TTD machine parameterised over artefact type `A`.
 ///
-/// All three stages (graph/synthesis/narrative) share the same `run()` skeleton.
+/// The graph and synthesis stages share the same `run()` skeleton.
 /// Stage-specific behaviour is injected via the task trait implementations.
 ///
 /// ## Pattern source
 ///
 /// Mirrors `TTDRunner<T>` / `TTDStageTasks<T>` from consensus runner.py:111-122.
 /// The one-machine-per-stage design (CONTEXT decision) means the caller
-/// constructs three `TtdMachine` instances (one per stage) rather than
+/// constructs two `TtdMachine` instances (one per stage) rather than
 /// dispatching on stage type inside the machine.
 ///
 /// ## Wave 0 status
 ///
 /// `run()` is a skeleton. Wave 1 implements `TtdMachine<ArgumentationGraph>::run()`,
-/// Wave 2 implements `TtdMachine<SynthesisArtifact>::run()`, Wave 3 implements
-/// `TtdMachine<String>::run()` (narrative).
+/// Wave 2 implements `TtdMachine<SynthesisArtifact>::run()`.
 pub struct TtdMachine<A> {
     /// Engine configuration (consensus defaults, resource guards).
     pub config: TtdConfig,
@@ -108,7 +105,7 @@ pub struct TtdMachine<A> {
     pub eval_fitness: Option<Box<dyn EvalFitness<A>>>,
     /// Candidate merger — synthesises the best-selected candidates.
     pub merger: Box<dyn Merger<A>>,
-    /// Retrieval seam — per-gap lit-store queries. Stage 3 uses `NoopRetriever`.
+    /// Retrieval seam — per-gap lit-store queries.
     pub retriever: Box<dyn Retriever>,
     /// AgentExecutor for governed spawns (no new LLM client).
     pub executor: Arc<dyn AgentExecutor>,
@@ -120,7 +117,7 @@ pub struct TtdMachine<A> {
     /// TTD run identifier for bibliography records (weave_id or session_id).
     /// Empty string in test/default construction; set by the live dispatch path.
     pub run_id: String,
-    /// Stage label for bibliography records ("graph", "synthesis", "narrative").
+    /// Stage label for bibliography records ("graph", "synthesis").
     /// Set explicitly at each engine.rs construction site — there is no implicit
     /// default; an unset field is an empty string.
     pub stage_label: String,

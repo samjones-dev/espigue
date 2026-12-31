@@ -20,7 +20,6 @@
 //! to a multi-trait bundle.
 
 pub mod graph;
-pub mod narrative;
 pub mod synthesis;
 
 use std::sync::Arc;
@@ -40,7 +39,6 @@ use crate::ttd::state::IdentifiedGap;
 ///
 /// For Stage 1 (graph): map-reduce over expert responses.
 /// For Stage 2 (synthesis): draft from the argumentation graph + expert panel.
-/// For Stage 3 (narrative): draft from the synthesis.
 #[async_trait]
 pub trait DraftGen<A>: Send + Sync {
     async fn generate(
@@ -119,7 +117,7 @@ pub trait EvalFitness<A>: Send + Sync {
     ) -> Result<FitnessEval, TtdError>;
 
     /// Stage-specific validity predicate passed to `sort_candidates_best_first`.
-    /// Graph: `is_valid_graph`; Synthesis/Narrative: `is_valid_synthesis`.
+    /// Graph: `is_valid_graph`; Synthesis: `is_valid_synthesis`.
     fn validity_fn(&self) -> fn(&FitnessEval) -> bool;
 
     /// Stage-specific weight table used by `sort_candidates_best_first`.
@@ -132,7 +130,6 @@ pub trait EvalFitness<A>: Send + Sync {
 ///
 /// Receives all N candidates in best-first order (best candidate first).
 /// For Stages 1 and 2 this is a governed spawn through `AgentExecutor`.
-/// For Stage 3 it is `narrative_final_merge` with `[Cx]` citation preservation.
 #[async_trait]
 pub trait Merger<A>: Send + Sync {
     async fn merge(

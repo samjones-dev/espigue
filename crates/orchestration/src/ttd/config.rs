@@ -145,51 +145,15 @@ pub struct TtdConfig {
     /// sidecars at the proven fan-out width.
     pub max_concurrent_fitness_evals: usize,
 
-    // --- Rubric-encoding Phase 1 addition (W-e714abb4) ---
-    /// Plan-stage operating mode (spec §4 shape (b) + reversal chain).
-    ///
-    /// `PlanMode::Disabled` (default) makes ZERO plan calls and leaves every
-    /// existing prompt byte-identical. `Tournament` runs the 5-draft plan
-    /// tournament between Stage 2 and Stage 3 and injects the winning
-    /// `ReviewPlan` into Stage-3 drafting/refine/merge/judging.
-    /// `SinglePlanner` is the round-1 config fallback (1 draft, same judging).
-    ///
-    /// NOTE — named deviation from muninn §3: the spec proposed a
-    /// `v2.1/lit-review-planned` profile clone; this field achieves the same
-    /// byte-stability guarantee (default-off, plan-presence-gated prompt
-    /// forks) without cloning the profile surface. Recorded in galdr findings.
-    pub plan_mode: crate::ttd::plan::PlanMode,
-
     /// Compare the finished prose with the papers it cites and correct it (#53).
     /// Off by default; espigue turns it on. v2 and v3 profiles only.
     pub check_prose: bool,
-
-    /// Write the review in one call to the merger model (#93), in place of the
-    /// plan contest, the drafts, the judges and the section merge. Off by
-    /// default; espigue turns it on. v2 and v3 profiles only.
-    pub one_call_writer: bool,
-
-    // --- Rubric-encoding Phase P (W-522022c5) addition ---
-    /// Allow Stage-3 gap resolution (narrative refine) to run even when
-    /// retrieval is structurally empty — the C-N2 refine-feedback path.
-    ///
-    /// Stage 3 uses `NoopRetriever`, so `unique_retrieved` is always empty and
-    /// the consensus empty-retrieved guard otherwise makes `narrative_refine`
-    /// unreachable (the critique→refine loop that was live in consensus Python).
-    /// `false` (default) keeps that guard byte-identical and lets the critique
-    /// skip its wasted spawn. `true` re-opens the loop: critique runs, fitness
-    /// feedback flows into refine.
-    ///
-    /// Scoped to Stage 3 — the graph/synthesis builders force this off, because
-    /// their retrieval is real and their empty-retrieved guard is genuine
-    /// consensus reproduction (Smidr stress map, seam 3).
-    pub resolve_without_retrieval: bool,
 
     /// The research question the review answers, verbatim from the caller.
     ///
     /// Threaded into the v2/v3 stage prompts that carry a "## Research
     /// question" slot (Stage-1/2 gap identify, Stage-2 draft and merger) and
-    /// into the plan tournament. Empty (the default) keeps every prompt
+    /// into the writer's prompt. Empty (the default) keeps every prompt
     /// byte-identical to the pre-question behaviour: each call site falls back
     /// to its previous placeholder string.
     pub question: String,
@@ -224,10 +188,7 @@ impl Default for TtdConfig {
             top_p_range: (0.8, 1.0),
             plateau_threshold: None,        // off by default — Phase 25 validates
             max_concurrent_fitness_evals: 5, // proven fan-out width from probe-10
-            plan_mode: crate::ttd::plan::PlanMode::Disabled, // Phase 1 opt-in only
             check_prose: false,
-            one_call_writer: false,
-            resolve_without_retrieval: false, // Phase P opt-in only — default byte-stable
             question: String::new(), // empty → placeholder fallbacks, byte-stable
             degradation_sink: DegradationSink::new(), // C3: fresh empty sink per config
         }
@@ -264,16 +225,6 @@ impl TtdConfig {
     pub fn with_v3_profile(mut self) -> Self {
         self.profile = crate::ttd::term_sheet::PromptProfile::V3LitReviewLong;
         self.max_stage_seconds = V3_MAX_STAGE_SECONDS;
-        self
-    }
-
-    /// Return a config with the plan tournament enabled (rubric-encoding
-    /// Phase 1, W-e714abb4 §4 shape (b)).
-    ///
-    /// Opt-in only — `TtdConfig::default()` keeps `PlanMode::Disabled` so
-    /// every pre-Phase-1 path stays byte-identical.
-    pub fn with_plan_tournament(mut self) -> Self {
-        self.plan_mode = crate::ttd::plan::PlanMode::Tournament;
         self
     }
 }
@@ -369,24 +320,5 @@ mod tests {
         assert_eq!(v3_cfg.profile, PromptProfile::V3LitReviewLong);
         assert_eq!(v3_cfg.max_stage_seconds, V3_MAX_STAGE_SECONDS);
         assert!(v3_cfg.max_stage_seconds > 1800, "v3 guard must exceed the consensus default");
-    }
-
-    // ── Rubric-encoding Phase 1 tests (W-e714abb4) ────────────────────────────
-
-    /// Byte-stability gate: the plan stage must be OFF unless explicitly
-    /// selected; the builder enables exactly the tournament mode.
-    #[test]
-    fn plan_mode_disabled_by_default_and_tournament_opt_in() {
-        use crate::ttd::plan::PlanMode;
-
-        assert_eq!(TtdConfig::default().plan_mode, PlanMode::Disabled);
-        // Profile builders never smuggle the plan stage in.
-        assert_eq!(TtdConfig::default().with_v2_profile().plan_mode, PlanMode::Disabled);
-        assert_eq!(TtdConfig::default().with_v3_profile().plan_mode, PlanMode::Disabled);
-        // Explicit opt-in.
-        assert_eq!(
-            TtdConfig::default().with_plan_tournament().plan_mode,
-            PlanMode::Tournament
-        );
     }
 }

@@ -557,7 +557,7 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
                 drop(permit);
                 eval
             } else {
-                // No fitness evaluator (e.g. narrative stage with noop).
+                // No fitness evaluator (the field is `None`).
                 FitnessEval::new(vec![])
             };
             tracing::info!(
@@ -641,14 +641,9 @@ impl<A: Clone + Send + Sync + serde::Serialize + 'static> TtdMachine<A> {
             // d+e. Empty-retrieved guard + gap resolution.
             // Default: if ALL retrieval returned empty, draft is returned
             // UNCHANGED (runner.py / graph_tasks.py:1105-1107 — do NOT call
-            // gap_resolve). Phase P: when `resolve_without_retrieval` is set and
-            // there are gaps, resolve anyway — Stage 3's NoopRetriever makes
-            // retrieval structurally empty, and this re-opens the consensus
-            // critique→refine loop. Flag off → condition reduces to the original.
+            // gap_resolve).
             let current = state.trajectories[0].clone();
-            let resolve_despite_empty =
-                self.config.resolve_without_retrieval && !gaps.is_empty();
-            let refined = if unique_retrieved.is_empty() && !resolve_despite_empty {
+            let refined = if unique_retrieved.is_empty() {
                 tracing::debug!(
                     step,
                     "empty-retrieved guard: all gap queries returned empty; \
@@ -918,27 +913,6 @@ mod tests {
         }
     }
 
-    /// Counting GapResolve — records resolve() calls.
-    struct CountingResolve {
-        count: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl GapResolve<String> for CountingResolve {
-        async fn resolve(
-            &self,
-            draft: &String,
-            _fitness: &FitnessEval,
-            _gaps: &[IdentifiedGap],
-            _retrieved: &[RetrievedContext],
-            _executor: &Arc<dyn AgentExecutor>,
-            _config: &TtdConfig,
-        ) -> Result<String, TtdError> {
-            self.count.fetch_add(1, Ordering::SeqCst);
-            Ok(draft.clone())
-        }
-    }
-
     /// Counting EvalFitness — records evaluate() calls.
     struct CountingEvalFitness {
         count: Arc<AtomicUsize>,
@@ -1131,42 +1105,6 @@ mod tests {
         assert!(
             result.is_ok(),
             "empty-retrieved guard must return the draft unchanged without panicking: {result:?}"
-        );
-    }
-
-    /// Phase P (C-N2): with `resolve_without_retrieval` set and gaps present,
-    /// the empty-retrieved guard is bypassed — gap_resolve runs despite
-    /// structurally-empty retrieval (Stage 3's NoopRetriever). This re-opens the
-    /// consensus critique→refine loop. The mirror of the guard test above:
-    /// flag off → resolve never runs (PanicOnResolve); flag on → resolve runs once.
-    #[tokio::test]
-    async fn resolve_without_retrieval_runs_resolve_despite_empty() {
-        let mut config = TtdConfig::default();
-        config.n_initial_drafts = 1;
-        config.n_denoise_steps = 1;
-        config.resolve_without_retrieval = true; // Phase P fork
-
-        let resolve_count = Arc::new(AtomicUsize::new(0));
-        let machine = TtdMachine {
-            config,
-            draft_gen: Arc::new(CountingDraftGen { count: Arc::new(AtomicUsize::new(0)) }),
-            gap_identify: Box::new(CountingGapIdentify { count: Arc::new(AtomicUsize::new(0)) }),
-            gap_resolve: Box::new(CountingResolve { count: resolve_count.clone() }),
-            eval_fitness: Some(Box::new(CountingEvalFitness { count: Arc::new(AtomicUsize::new(0)) })),
-            merger: Box::new(FirstMerger),
-            retriever: Box::new(NoopRetriever), // always returns empty
-            executor: make_executor(Arc::new(AtomicUsize::new(0))),
-            bib_store: Arc::new(NoopBibliographyStore),
-            run_id: String::new(),
-            stage_label: "test".to_string(),
-        };
-
-        let result = machine.run(&make_inputs()).await;
-        assert!(result.is_ok(), "Phase P resolve path must succeed: {result:?}");
-        assert_eq!(
-            resolve_count.load(Ordering::SeqCst),
-            1,
-            "resolve_without_retrieval must run gap_resolve once despite empty retrieval"
         );
     }
 
@@ -2675,7 +2613,7 @@ mod tests {
         #[tokio::test]
         async fn every_judge_reports_a_refused_account() {
             use crate::ttd::artifact::{ArgumentationGraph, SynthesisArtifact};
-            use crate::ttd::stages::{graph::*, narrative::*, synthesis::*};
+            use crate::ttd::stages::{graph::*, synthesis::*};
             use crate::ttd::term_sheet::PromptProfile;
 
             struct Refuses(Arc<AtomicUsize>);
@@ -2697,7 +2635,6 @@ mod tests {
             let c = TtdConfig::default();
             let graph = ArgumentationGraph::new("s", "r", "q", "m", "v");
             let synthesis = SynthesisArtifact::new("s", "r", "q", "m", "v");
-            let text = "draft".to_string();
             for profile in [PromptProfile::V1Delphi, PromptProfile::V3LitReviewLong] {
                 let (agent_id, model) = ("a".to_string(), "m".to_string());
                 let graph_judge = GraphEvalFitness {
@@ -2705,13 +2642,10 @@ mod tests {
                 };
                 let mut synthesis_judge = SynthesisEvalFitness::new("a", "m");
                 synthesis_judge.profile = profile;
-                let mut narrative_judge = NarrativeEvalFitness::new("a", "m");
-                narrative_judge.profile = profile;
                 calls.store(0, Ordering::SeqCst);
                 let results = [
                     graph_judge.evaluate(&graph, &ex, &c).await,
                     synthesis_judge.evaluate(&synthesis, &ex, &c).await,
-                    narrative_judge.evaluate(&text, &ex, &c).await,
                 ];
                 for (i, result) in results.iter().enumerate() {
                     assert!(
@@ -2720,7 +2654,7 @@ mod tests {
                         i + 1
                     );
                 }
-                assert_eq!(calls.load(Ordering::SeqCst), 3, "one call per judge");
+                assert_eq!(calls.load(Ordering::SeqCst), 2, "one call per judge");
             }
         }
 
@@ -2729,7 +2663,7 @@ mod tests {
         #[tokio::test]
         async fn every_stage_step_reports_a_refused_account() {
             use crate::ttd::artifact::ArgumentationGraph;
-            use crate::ttd::stages::{graph::*, narrative::*, synthesis::*};
+            use crate::ttd::stages::{graph::*, synthesis::*};
 
             struct Refuses(Arc<AtomicUsize>);
             #[async_trait]
@@ -2749,8 +2683,7 @@ mod tests {
             let ex: Arc<dyn AgentExecutor> = Arc::new(Refuses(calls.clone()));
             let (a, mo) = (|| "a".to_string(), || "m".to_string());
             let profile = crate::ttd::term_sheet::PromptProfile::V3LitReviewLong;
-            // Without this flag the narrative critique makes no call at all.
-            let c = TtdConfig { resolve_without_retrieval: true, ..TtdConfig::default() };
+            let c = TtdConfig::default();
             let f = FitnessEval::new(vec![]);
             let gaps = [IdentifiedGap { description: "g".into(), query: "q".into() }];
             let hits = [RetrievedContext { source_id: "arxiv:2105.14103".into(), content: "c".into(), section: None }];
@@ -2759,7 +2692,6 @@ mod tests {
                 r#"<synthesis><narrative>N</narrative><claims><claim id="C1"><text>T.</text><sources><source id="arxiv:2105.14103"/></sources></claim></claims></synthesis>"#,
                 "m", "v", profile,
             ).unwrap();
-            let text = "draft".to_string();
 
             let errors = [
                 GraphGapIdentify { agent_id: a(), model: mo(), profile }
@@ -2770,15 +2702,11 @@ mod tests {
                     .identify(&syn, &f, &ex, &c).await.unwrap_err(),
                 SynthesisGapResolve { agent_id: a(), model: mo(), profile }
                     .resolve(&syn, &f, &gaps, &hits, &ex, &c).await.unwrap_err(),
-                NarrativeCritique { agent_id: a(), model: mo(), synthesis: syn.clone(), profile }
-                    .identify(&text, &f, &ex, &c).await.unwrap_err(),
-                NarrativeRefine { agent_id: a(), model: mo(), synthesis: syn.clone(), profile, plan: None }
-                    .resolve(&text, &f, &gaps, &hits, &ex, &c).await.unwrap_err(),
             ];
             for (i, e) in errors.iter().enumerate() {
                 assert!(e.is_account_rejected(), "step {i}: {e:?}");
             }
-            assert_eq!(calls.load(Ordering::SeqCst), 6, "one call per step");
+            assert_eq!(calls.load(Ordering::SeqCst), 4, "one call per step");
         }
     }
 }
