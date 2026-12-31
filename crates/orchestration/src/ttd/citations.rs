@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ttd::artifact::{Claim, ClaimQuote, SynthesisArtifact};
 use crate::ttd::emit::Reference;
-use crate::ttd::engine::split_sentences;
+use crate::ttd::engine::{split_sentences, strip_list_mark};
 
 /// Resolved metadata for one paper, parsed from the `papers` table row.
 ///
@@ -318,8 +318,10 @@ fn mark_unquoted_figures(text: &str, claims: &[Claim]) -> String {
             out.push_str(line);
             continue;
         }
-        let mut rest = line;
-        for sentence in split_sentences(line) {
+        // The number of a list item is not a figure.
+        let mut rest = strip_list_mark(line.trim_start()).unwrap_or(line);
+        out.push_str(&line[..line.len() - rest.len()]);
+        for sentence in split_sentences(rest) {
             let at = rest.find(&sentence).unwrap_or(0);
             out.push_str(&rest[..at]);
             rest = &rest[at + sentence.len()..];
@@ -995,6 +997,8 @@ mod tests {
             ("Section 3 and Sections 4 to 7 hold 12 cells.", "Section 3 and Sections 4 to 7 hold 12 cells‡."),
             ("Section 3 and Sections 4 to 7 hold it, says 2024.", "Section 3 and Sections 4 to 7 hold it, says 2024."),
             ("## 43 ways\n\nNone.", "## 43 ways\n\nNone."),
+            ("3. **Do it?** Yes.\n4. No.", "3. **Do it?** Yes.\n4. No."),
+            ("  3. It has 12 cells.", "  3. It has 12 cells‡."),
         ] {
             assert_eq!(render_prose(raw, claim).0, want);
         }
