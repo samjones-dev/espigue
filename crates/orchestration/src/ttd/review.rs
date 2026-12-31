@@ -158,7 +158,7 @@ fn findings_in_full(
             .map(|(i, claim)| {
                 let mut block = finding_in_full(i + 1, claim, references);
                 for why in check.map(|c| c.corrections_to(i + 1)).unwrap_or_default() {
-                    block += &format!("\n\n**A sentence on this finding was corrected:** {}", name_papers(&one_line(why), synthesis, references));
+                    block += &format!("\n\n**A sentence on this finding was corrected:** {}", name_papers(&one_line(why), i + 1, synthesis, references));
                 }
                 block
             })
@@ -170,14 +170,15 @@ fn findings_in_full(
 }
 
 /// Put the paper's label in place of its marker: "C7d says" becomes "Yang et al.,
-/// 2026 says". A marker of a whole finding with several papers becomes its number.
-fn name_papers(text: &str, synthesis: &SynthesisArtifact, references: &[Reference]) -> String {
+/// 2026 says". Without a letter it is read as ours only when it names `finding`
+/// itself: papers call their own conditions "C1" and "C2".
+fn name_papers(text: &str, finding: usize, synthesis: &SynthesisArtifact, references: &[Reference]) -> String {
     let is_id_char = |c: char| c.is_alphanumeric() || c == '_';
     let name = |token: &str| {
         let (n, letters) = parse_claim_marker(token)?;
         let papers = claim_papers(synthesis.claims.get(n.checked_sub(1)?)?);
-        if letters.is_empty() && papers.len() > 1 {
-            return Some(format!("finding {n}"));
+        if letters.is_empty() {
+            return (n == finding).then(|| format!("finding {n}"));
         }
         if letters.bytes().any(|b| usize::from(b - b'a') >= papers.len()) {
             return None;
@@ -457,7 +458,7 @@ mod tests {
     #[test]
     fn a_finding_says_that_a_sentence_on_it_was_corrected() {
         let review = render();
-        let note = "**A sentence on this finding was corrected:** Roy, 2024 says most, Roy, 2024 less, finding 1 and C9 and C1z nothing";
+        let note = "**A sentence on this finding was corrected:** finding 2 says most, Roy, 2024 less, C1 and C9 and C1z nothing";
         let (_, second) = review.split_once("### Finding 2\n").unwrap();
         assert!(second.contains(note) && review.matches(note).count() == 1, "{review}");
     }
