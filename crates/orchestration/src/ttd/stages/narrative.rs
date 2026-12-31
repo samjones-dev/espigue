@@ -525,7 +525,7 @@ impl NarrativeMerger {
                 })
                 .collect();
 
-            let prompt = render_section_merge_v3(plan, section, &ranked, prev_tail.as_deref());
+            let prompt = render_section_merge_v3(plan, section, &ranked, prev_tail.as_deref(), &self.synthesis.claims);
             let response = executor
                 .execute(agent_id, &prompt, &self.model, "narrative_section_merge")
                 .await

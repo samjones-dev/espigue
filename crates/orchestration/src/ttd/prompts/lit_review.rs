@@ -1761,11 +1761,14 @@ Merge under the plan above: the merged document keeps the plan's section skeleto
 /// is the carried signal — see `NarrativeMerger` docs).
 /// `prev_tail` — final paragraph of the previously merged section, `None`
 /// for the first section.
+/// `claims` — all claims of the synthesis. The prompt shows those the plan
+/// assigns to this section, so that the merge can tell whether a marker fits.
 pub fn render_section_merge_v3(
     plan: &ReviewPlan,
     section: &PlanSection,
     ranked_candidates: &[(usize, &str)],
     prev_tail: Option<&str>,
+    claims: &[Claim],
 ) -> String {
     let registry_terms = if plan.term_registry.is_empty() {
         "(none declared)".to_string()
@@ -1785,6 +1788,14 @@ pub fn render_section_merge_v3(
     } else {
         section.claim_ids.join(", ")
     };
+    // The list also holds tension ids ("T1"), which are not claims.
+    let assigned: Vec<String> = section
+        .claim_ids
+        .iter()
+        .filter_map(|id| id.trim().strip_prefix('C')?.parse::<usize>().ok())
+        .filter_map(|n| Some(render_claim_with_papers(n, claims.get(n.checked_sub(1)?)?)))
+        .collect();
+    let assigned = if assigned.is_empty() { "(none)".to_string() } else { assigned.join("\n") };
     let prev_block = match prev_tail {
         Some(tail) if !tail.trim().is_empty() => format!(
             "## Tail of the previously merged section (continuity context — do NOT repeat it)\n\n{tail}\n"
@@ -1802,7 +1813,8 @@ pub fn render_section_merge_v3(
         "You are merging the candidates' versions of ONE section of a literature review.\n\n\
 Your context contains, in order, and nothing else:\n\
 1. The winning plan header — archetype, focal question, term registry.\n\
-2. This section's plan entry — heading, purpose, word budget, assigned claim IDs.\n\
+2. This section's plan entry — heading, purpose, word budget, assigned claim IDs, and those findings \
+with what we quote from their papers.\n\
 3. The tail of the previously merged section (continuity).\n\
 4. The candidates' versions of THIS section, each annotated with its whole-document \
 fitness rank (rank 1 = best).\n\
@@ -1824,6 +1836,8 @@ override rank 1's.\n\n\
 **Purpose**: {purpose}\n\
 **Word budget**: {budget}\n\
 **Assigned claim IDs**: {claim_ids}\n\n\
+{assigned}\n\n\
+Where the candidates and these findings differ, the findings are right.\n\n\
 {prev_block}\n\
 ## Candidate versions of this section\n\n\
 {candidates_text}\n\
@@ -3258,6 +3272,10 @@ Notable: The use of "converging" for the permafrost claim is appropriate given i
             section,
             &[(1, "Rank-one section body."), (3, "Rank-three section body.")],
             Some("The previous section closed on the measurement gap."),
+            &serde_yaml::from_str::<Vec<Claim>>(
+                "[{text: First, sources: [p1]}, {text: Second, sources: [p1, p2]}, {text: Third, sources: [p1]}]",
+            )
+            .unwrap(),
         );
 
         // Condition 1 — enumerated context contents.
@@ -3279,7 +3297,10 @@ Notable: The use of "converging" for the permafrost claim is appropriate given i
         // The section's plan entry, fully rendered.
         assert!(prompt.contains("**Heading**: Background"));
         assert!(prompt.contains("**Word budget**: 450 words"));
-        assert!(prompt.contains("**Assigned claim IDs**: C1, C2"));
+        assert!(prompt.contains(
+            "**Assigned claim IDs**: C1, C2\n\n[C1] (unknown) First\n[C2] (unknown) Second\n  - [C2a]: no quote"
+        ), "{prompt}");
+        assert!(!prompt.contains("Third"), "only this section's findings");
         // Exact heading instruction + merge rules embedded.
         assert!(prompt.contains("`## Background` exactly"));
         assert!(prompt.contains("never average into a hedge"));
@@ -3290,7 +3311,7 @@ Notable: The use of "converging" for the permafrost claim is appropriate given i
     #[test]
     fn section_merge_first_section_declares_no_prior_text() {
         let plan = fixture_plan();
-        let prompt = render_section_merge_v3(&plan, &plan.sections[0], &[(1, "body")], None);
+        let prompt = render_section_merge_v3(&plan, &plan.sections[0], &[(1, "body")], None, &[]);
         assert!(prompt.contains("This is the first section — no prior text."));
     }
 
@@ -3335,7 +3356,7 @@ Notable: The use of "converging" for the permafrost claim is appropriate given i
             for (site, prompt) in [
                 ("refine", render_narrative_refine_v2("text", "critique", shape, None)),
                 ("merge", render_narrative_final_merge_v2(&["a", "b"], shape)),
-                ("section merge", render_section_merge_v3(&plan, &plan.sections[0], &[(1, "body")], None)),
+                ("section merge", render_section_merge_v3(&plan, &plan.sections[0], &[(1, "body")], None, &[])),
             ] {
                 assert_eq!(prompt.matches("Do not drop the letter").count(), 1, "{shape:?} {site}");
                 assert!(
@@ -3368,7 +3389,7 @@ Notable: The use of "converging" for the permafrost claim is appropriate given i
             let rewrites = [
                 ("refine", render_narrative_refine_v2("text", "critique", shape, None)),
                 ("merge", render_narrative_final_merge_v2(&["a", "b"], shape)),
-                ("section merge", render_section_merge_v3(&plan, &plan.sections[0], &[(1, "body")], None)),
+                ("section merge", render_section_merge_v3(&plan, &plan.sections[0], &[(1, "body")], None, &[])),
             ];
             for (site, prompt) in &rewrites {
                 assert!(
