@@ -32,6 +32,7 @@ use async_trait::async_trait;
 use crate::adapter::ExpertResponse;
 use crate::executor::AgentExecutor;
 use crate::ttd::artifact::SynthesisArtifact;
+use crate::ttd::citations::{marker_ids, parse_claim_marker};
 use crate::ttd::config::TtdConfig;
 use crate::ttd::fitness::{is_valid_synthesis, is_valid_v2, FitnessEval};
 use crate::ttd::mod_types::TtdError;
@@ -957,7 +958,8 @@ fn last_paragraph(text: &str) -> Option<String> {
 
 /// Strip hallucinated `[Cx]` citation markers from narrative text.
 ///
-/// Keeps markers whose index exists in `valid_claim_ids` (e.g. `["C1", "C2"]`).
+/// Keeps markers whose index exists in `valid_claim_ids` (e.g. `["C1", "C2"]`),
+/// with the letters of the papers they name (`[C2b]`).
 /// Removes markers that reference claim indices not present in the synthesis.
 ///
 /// T-23-10 mitigation: a fake injected `[C99]` is stripped rather than emitted.
@@ -993,23 +995,19 @@ pub fn sanitise_cx_citations(text: &str, valid_claim_ids: &[String]) -> String {
             }
 
             if found_close {
-                // Parse as comma-separated list of claim IDs
-                let ids: Vec<&str> = bracket_content
-                    .split(',')
-                    .map(|s| s.trim())
-                    .collect();
+                let ids: Vec<&str> = marker_ids(&bracket_content).collect();
 
                 // Determine which look like Cx markers
-                let all_cx = ids.iter().all(|id| {
-                    id.starts_with('C')
-                        && id[1..].parse::<usize>().is_ok()
-                });
+                let all_cx = ids.iter().all(|id| parse_claim_marker(id).is_some());
 
                 if all_cx {
                     // Keep only valid IDs
                     let valid_ids: Vec<&str> = ids
                         .iter()
-                        .filter(|id| valid_claim_ids.iter().any(|v| v == *id))
+                        .filter(|id| {
+                            let claim = parse_claim_marker(id).map(|(n, _)| format!("C{n}"));
+                            claim.is_some_and(|c| valid_claim_ids.contains(&c))
+                        })
                         .copied()
                         .collect();
 
@@ -1271,6 +1269,12 @@ mod tests {
             result.contains("C1"),
             "valid citation [C1] must be preserved when mixed with hallucinated: {result}"
         );
+
+        // The letters of the cited papers stay, and an invented claim goes with its letter.
+        let result = sanitise_cx_citations("Two of them agree [C1a, C99b, C2bd].", &valid_ids);
+        assert_eq!(result, "Two of them agree [C1a, C2bd].");
+        let result = sanitise_cx_citations("Two agree [C1a; C99b] and [C2 and C98].", &valid_ids);
+        assert_eq!(result, "Two agree [C1a] and [C2].");
 
         // All-hallucinated citation: entire bracket must be dropped
         let all_fake = "A statement [C50, C99] follows.";

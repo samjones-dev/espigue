@@ -40,6 +40,7 @@ use std::sync::Arc;
 use crate::adapter::ExpertResponse;
 use crate::executor::AgentExecutor;
 use crate::ttd::artifact::{ArgumentationGraph, NarrativeStatement, SynthesisArtifact};
+use crate::ttd::citations::{claim_papers, marker_ids, parse_claim_marker, pick};
 use crate::ttd::config::TtdConfig;
 use crate::ttd::emit::{TtdEmitRecord, emit_synthesis_stamped};
 use crate::ttd::evidence::{dump_dir, dump_synthesis, log_evidence, CountedGapResolve};
@@ -1207,7 +1208,8 @@ fn uncovered_papers(
 /// Parse `NarrativeStatement` items from the narrative text.
 ///
 /// Extracts inline `[Cx]` citation markers and maps them to claim indices.
-/// Each sentence containing a `[Cx]` marker becomes a `NarrativeStatement`.
+/// Each sentence containing a `[Cx]` marker becomes a `NarrativeStatement`, with
+/// the papers that its markers cite: `[C7b]` cites one paper of claim 7.
 ///
 /// This is a lightweight structural parse — fidelity-oracle validation of
 /// statement accuracy is deferred to Phase 25.
@@ -1215,13 +1217,6 @@ fn parse_narrative_statements(
     narrative: &str,
     synthesis: &SynthesisArtifact,
 ) -> Vec<NarrativeStatement> {
-    let valid_claim_ids: Vec<String> = synthesis
-        .claims
-        .iter()
-        .enumerate()
-        .map(|(i, _)| format!("C{}", i + 1))
-        .collect();
-
     let mut statements = Vec::new();
 
     for sentence in prose_blocks(narrative)
@@ -1230,6 +1225,7 @@ fn parse_narrative_statements(
     {
         // Extract [Cx] markers from this sentence
         let mut claim_refs = Vec::new();
+        let mut expert_refs = Vec::new();
         let mut i = 0;
         let chars: Vec<char> = sentence.chars().collect();
         while i < chars.len() {
@@ -1241,11 +1237,12 @@ fn parse_narrative_statements(
                 }
                 if j < chars.len() {
                     let bracket: String = chars[i + 1..j].iter().collect();
-                    // Parse comma-separated claim IDs
-                    for id in bracket.split(',') {
-                        let id = id.trim();
-                        if valid_claim_ids.contains(&id.to_string()) {
-                            claim_refs.push(id.to_string());
+                    for id in marker_ids(&bracket) {
+                        let Some((n, letters)) = parse_claim_marker(id) else { continue };
+                        let Some(claim) = n.checked_sub(1).and_then(|i| synthesis.claims.get(i)) else { continue };
+                        add_new(&mut claim_refs, format!("C{n}"));
+                        for paper in pick(&claim_papers(claim), letters) {
+                            add_new(&mut expert_refs, paper.to_string());
                         }
                     }
                 }
@@ -1259,12 +1256,19 @@ fn parse_narrative_statements(
             statements.push(NarrativeStatement {
                 text: sentence,
                 claim_refs,
-                expert_refs: vec![], // Phase 25 wires expert_refs from claim sources
+                expert_refs,
             });
         }
     }
 
     statements
+}
+
+/// Add `item` unless it is there already.
+fn add_new(items: &mut Vec<String>, item: String) {
+    if !items.contains(&item) {
+        items.push(item);
+    }
 }
 
 /// Cut markdown into blocks of running prose, one string per paragraph or list
@@ -2026,6 +2030,25 @@ mod tests {
         assert!(statements[0].claim_refs.contains(&"C1".to_string()));
         assert!(statements[1].claim_refs.contains(&"C2".to_string()));
         assert!(statements[1].claim_refs.contains(&"C1".to_string()));
+    }
+
+    /// The link from a sentence to its papers survives in the YAML.
+    #[test]
+    fn statements_name_the_claims_and_papers_they_cite() {
+        let mut synthesis = SynthesisArtifact::new("s", "r", "q", "model", "v3");
+        synthesis.claims =
+            serde_yaml::from_str("[{text: one, sources: [p1, p2, p3]}, {text: two, sources: [p2]}]").unwrap();
+        let refs = |text: &str| {
+            let found = parse_narrative_statements(text, &synthesis);
+            found.into_iter().map(|s| (s.claim_refs.join(" "), s.expert_refs.join(" "))).collect::<Vec<_>>()
+        };
+        let pair = |claims: &str, papers: &str| vec![(claims.to_string(), papers.to_string())];
+        assert_eq!(refs("One holds [C1c]."), pair("C1", "p3"));
+        assert_eq!(refs("One holds [C1a, C1c], as does two [C2]."), pair("C1 C2", "p1 p3 p2"));
+        assert_eq!(refs("One holds [C1]."), pair("C1", "p1 p2 p3"));
+        assert_eq!(refs("Both hold [C1b; C2]."), pair("C1 C2", "p2"));
+        assert_eq!(refs("Both hold [C1a and C2]."), pair("C1 C2", "p1 p2"));
+        assert_eq!(refs("None holds [C3a]."), vec![]);
     }
 
     fn statement_texts(narrative: &str) -> Vec<String> {

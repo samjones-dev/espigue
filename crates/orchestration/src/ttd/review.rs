@@ -271,7 +271,7 @@ fn trust_section(
         ),
         format!(
             "- {UNQUOTED_FIGURE_MARK} in the text: the sentence has a figure that is in none of \
-             the checked quotes for its findings. Look it up before you use it."
+             the checked quotes for its findings from the papers it cites. Look it up before you use it."
         ),
         "- No mark in the text does not mean checked. A sentence with no citation was not checked \
          at all, even if it has a figure."
