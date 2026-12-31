@@ -32,7 +32,7 @@ use async_trait::async_trait;
 use crate::adapter::ExpertResponse;
 use crate::executor::AgentExecutor;
 use crate::ttd::artifact::SynthesisArtifact;
-use crate::ttd::citations::parse_claim_marker;
+use crate::ttd::citations::{marker_ids, parse_claim_marker};
 use crate::ttd::config::TtdConfig;
 use crate::ttd::fitness::{is_valid_synthesis, is_valid_v2, FitnessEval};
 use crate::ttd::mod_types::TtdError;
@@ -995,11 +995,7 @@ pub fn sanitise_cx_citations(text: &str, valid_claim_ids: &[String]) -> String {
             }
 
             if found_close {
-                // Parse as comma-separated list of claim IDs
-                let ids: Vec<&str> = bracket_content
-                    .split(',')
-                    .map(|s| s.trim())
-                    .collect();
+                let ids: Vec<&str> = marker_ids(&bracket_content).collect();
 
                 // Determine which look like Cx markers
                 let all_cx = ids.iter().all(|id| parse_claim_marker(id).is_some());
@@ -1277,6 +1273,8 @@ mod tests {
         // The letters of the cited papers stay, and an invented claim goes with its letter.
         let result = sanitise_cx_citations("Two of them agree [C1a, C99b, C2bd].", &valid_ids);
         assert_eq!(result, "Two of them agree [C1a, C2bd].");
+        let result = sanitise_cx_citations("Two agree [C1a; C99b] and [C2 and C98].", &valid_ids);
+        assert_eq!(result, "Two agree [C1a] and [C2].");
 
         // All-hallucinated citation: entire bracket must be dropped
         let all_fake = "A statement [C50, C99] follows.";

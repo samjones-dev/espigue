@@ -334,8 +334,8 @@ fn unquoted_figure_position(sentence: &str, claims: &[Claim]) -> Option<usize> {
     while let Some(open) = sentence[from..].find('[').map(|i| from + i) {
         let Some(close) = sentence[open..].find(']').map(|i| open + i) else { break };
         prose.push_str(&sentence[from..open]);
-        for id in sentence[open + 1..close].split(',') {
-            if let Some((n, letters)) = parse_claim_marker(id.trim())
+        for id in marker_ids(&sentence[open + 1..close]) {
+            if let Some((n, letters)) = parse_claim_marker(id)
                 && let Some(claim) = n.checked_sub(1).and_then(|i| claims.get(i))
             {
                 let papers = pick(&claim_papers(claim), letters);
@@ -374,6 +374,12 @@ pub(crate) fn parse_internal_id(token: &str) -> Option<InternalId> {
     }
     let digits = token.strip_prefix("PT").or_else(|| token.strip_prefix('T'))?;
     number(digits).map(|_| InternalId::Plan)
+}
+
+/// The ids in one bracket. Every reader of markers splits it here, so that none of
+/// them misses what another one renders.
+pub(crate) fn marker_ids(bracket: &str) -> impl Iterator<Item = &str> {
+    bracket.split([',', ';']).flat_map(|part| part.split(" and ")).map(str::trim)
 }
 
 /// Read a claim marker: the claim's number and the letters of the papers it names.
@@ -435,8 +441,7 @@ fn render_marker(
 ) -> Option<String> {
     let mut pairs: Vec<Pair> = Vec::new();
     let mut plan_ids = false;
-    for id in bracket.split([',', ';']).flat_map(|part| part.split(" and ")) {
-        let id = id.trim();
+    for id in marker_ids(bracket) {
         let marker = parse_claim_marker(id);
         if round && (terms.contains(id) || marker.is_some_and(|(_, letters)| !letters.is_empty())) {
             return None;
@@ -934,7 +939,9 @@ mod tests {
     fn a_figure_is_looked_up_in_the_cited_paper_only() {
         let mut one = claim("one", &["p1", "p2"]);
         one.quotes[1].text = "It rose by 45.7 percent in all of the ten tests".into();
-        for (marker, marked) in [("[C1]", false), ("[C1b]", false), ("[C1a]", true)] {
+        for (marker, marked) in
+            [("[C1]", false), ("[C1b]", false), ("[C1a]", true), ("[C1a; C1b]", false), ("[C1a and C1a]", true)]
+        {
             let text = mark_unquoted_figures(&format!("It rose 45.7% {marker}."), &[one.clone()]);
             assert_eq!(text.contains(UNQUOTED_FIGURE_MARK), marked, "{text}");
         }

@@ -40,7 +40,7 @@ use std::sync::Arc;
 use crate::adapter::ExpertResponse;
 use crate::executor::AgentExecutor;
 use crate::ttd::artifact::{ArgumentationGraph, NarrativeStatement, SynthesisArtifact};
-use crate::ttd::citations::{claim_papers, parse_claim_marker, pick};
+use crate::ttd::citations::{claim_papers, marker_ids, parse_claim_marker, pick};
 use crate::ttd::config::TtdConfig;
 use crate::ttd::emit::{TtdEmitRecord, emit_synthesis_stamped};
 use crate::ttd::evidence::{dump_dir, dump_synthesis, log_evidence, CountedGapResolve};
@@ -1237,9 +1237,8 @@ fn parse_narrative_statements(
                 }
                 if j < chars.len() {
                     let bracket: String = chars[i + 1..j].iter().collect();
-                    // Parse comma-separated claim IDs
-                    for id in bracket.split(',') {
-                        let Some((n, letters)) = parse_claim_marker(id.trim()) else { continue };
+                    for id in marker_ids(&bracket) {
+                        let Some((n, letters)) = parse_claim_marker(id) else { continue };
                         let Some(claim) = n.checked_sub(1).and_then(|i| synthesis.claims.get(i)) else { continue };
                         add_new(&mut claim_refs, format!("C{n}"));
                         for paper in pick(&claim_papers(claim), letters) {
@@ -2047,6 +2046,8 @@ mod tests {
         assert_eq!(refs("One holds [C1c]."), pair("C1", "p3"));
         assert_eq!(refs("One holds [C1a, C1c], as does two [C2]."), pair("C1 C2", "p1 p3 p2"));
         assert_eq!(refs("One holds [C1]."), pair("C1", "p1 p2 p3"));
+        assert_eq!(refs("Both hold [C1b; C2]."), pair("C1 C2", "p2"));
+        assert_eq!(refs("Both hold [C1a and C2]."), pair("C1 C2", "p1 p2"));
         assert_eq!(refs("None holds [C3a]."), vec![]);
     }
 
