@@ -1,8 +1,9 @@
 //! Renders `review.md`, the file a person reads.
 //!
-//! It is built in code from the finished artifact, with no model call. The
-//! first screen says what was asked, how the review was made, and how much of
-//! it rests on quotes that were found in the papers.
+//! It is built in code from the finished artifact, with no model call. The text
+//! comes first, under a few lines that say what was asked, who wrote it, what the
+//! run lost and what the marks mean. How far to trust it, the findings and their
+//! quotes come after it.
 
 use crate::ttd::artifact::{Claim, SynthesisArtifact};
 use crate::ttd::citations::{
@@ -35,15 +36,21 @@ pub fn render_review(
             header.run.id,
         ),
     ];
-    sections.extend(losses_and_notes(&header.run.losses, &header.run.notes));
-    sections.push(trust_section(synthesis, header, references));
-    sections.push(findings_table(synthesis));
-    sections.extend(open_questions(synthesis, references));
-    // The narrative ends with the reference list. The quotes go before it.
+    sections.extend(losses(&header.run.losses));
+    sections.push(format!(
+        "{CITED_ONLY_MARK} marks a paper with no checked quote for the point, and \
+         {UNQUOTED_FIGURE_MARK} a figure to look up before you use it. \
+         [How far to trust this review](#how-far-to-trust-this-review) comes after the text."
+    ));
+    // The narrative ends with the reference list, and everything else goes before that.
     let narrative = synthesis.narrative.trim();
     let split = narrative.rfind("## References").unwrap_or(narrative.len());
     let (prose, reference_list) = narrative.split_at(split);
     sections.push(prose.trim().to_string());
+    sections.push(trust_section(synthesis, header, references));
+    sections.extend(notes(&header.run.notes));
+    sections.push(findings_table(synthesis));
+    sections.extend(open_questions(synthesis, references));
     sections.push(findings_in_full(synthesis, references, header.run.prose_check.as_ref()));
     sections.push(reference_list.to_string());
     sections.retain(|s| !s.is_empty());
@@ -237,28 +244,28 @@ fn finding_in_full(n: usize, claim: &Claim, references: &[Reference]) -> String 
 /// How many losses the first screen spells out.
 const LOSSES_SHOWN: usize = 3;
 
-/// What the run lost, and what else a reader should know, as one quoted block.
-fn losses_and_notes(losses: &[String], notes: &[String]) -> Option<String> {
-    let mut lines = Vec::new();
-    if !losses.is_empty() {
-        let shown = losses[..losses.len().min(LOSSES_SHOWN)].join("; ");
-        let more = match losses.len().saturating_sub(LOSSES_SHOWN) {
-            0 => String::new(),
-            n => format!("; and {n} more, listed under `run.losses` in `synthesis.yaml`"),
-        };
-        lines.push(format!("> ⚠ **Lost in this run ({}):** {}{more}.", losses.len(), one_line(&shown)));
+/// What the run lost, as a quoted block.
+fn losses(losses: &[String]) -> Option<String> {
+    let shown = losses[..losses.len().min(LOSSES_SHOWN)].join("; ");
+    let more = match losses.len().saturating_sub(LOSSES_SHOWN) {
+        0 => String::new(),
+        n => format!("; and {n} more, listed under `run.losses` in `synthesis.yaml`"),
+    };
+    (!losses.is_empty())
+        .then(|| format!("> ⚠ **Lost in this run ({}):** {}{more}.", losses.len(), one_line(&shown)))
+}
+
+/// What else a reader should know, as a quoted block.
+fn notes(notes: &[String]) -> Option<String> {
+    let (first, rest) = notes.split_first()?;
+    let mut text = one_line(first);
+    for note in rest {
+        let note = one_line(note);
+        let mut chars = note.chars();
+        let start: String = chars.next().into_iter().flat_map(char::to_uppercase).collect();
+        text += &format!(". {start}{}", chars.as_str());
     }
-    if let Some((first, rest)) = notes.split_first() {
-        let mut text = one_line(first);
-        for note in rest {
-            let note = one_line(note);
-            let mut chars = note.chars();
-            let start: String = chars.next().into_iter().flat_map(char::to_uppercase).collect();
-            text += &format!(". {start}{}", chars.as_str());
-        }
-        lines.push(format!("> **Also note:** {text}."));
-    }
-    (!lines.is_empty()).then(|| lines.join("\n>\n"))
+    Some(format!("> **Also note:** {text}."))
 }
 
 /// What the reader can and cannot rely on, in counts.
@@ -485,17 +492,26 @@ mod tests {
         );
     }
 
-    /// Everything a sceptic needs comes before the prose.
+    /// The text starts on the first screen, after who wrote it, what the run lost
+    /// and what the marks mean.
     #[test]
-    fn review_says_how_it_was_made_before_the_prose() {
+    fn the_text_comes_first_and_the_reasons_to_doubt_it_after() {
         let review = render();
-        let (top, prose) = review.split_once("## Introduction").unwrap();
+        let (top, rest) = review.split_once("## Introduction").unwrap();
         for want in [
             "Drafts: small. Final text: large. Run: `run-1`.",
             "> ⚠ **Lost in this run (4):** one source failed; draft 1 failed; draft 2 failed; and 1 \
-             more, listed under `run.losses` in `synthesis.yaml`.\n>\n\
-             > **Also note:** one thing. Another thing.",
-            "## How far to trust this review\n\n- A checked quote may not support its finding.",
+             more, listed under `run.losses` in `synthesis.yaml`.\n\n",
+            "† marks a paper with no checked quote for the point, and ‡ a figure to look up",
+            "(#how-far-to-trust-this-review) comes after the text.",
+        ] {
+            assert!(top.contains(want), "missing {want:?} in {top}");
+        }
+        assert!(!top.contains("## "), "{top}");
+        let (prose, after) = rest.split_once("## How far to trust this review\n").unwrap();
+        for want in [
+            "\n- A checked quote may not support its finding.",
+            "\n\n> **Also note:** one thing. Another thing.\n\n## Findings at a glance\n",
             "Findings with a checked quote: 1 of 2.",
             "Finding 2 has none.",
             "sentences name no paper: they are the review's own words",
@@ -503,7 +519,7 @@ mod tests {
             "Papers: 40 found in all searches, 2 of them cited. Of those 2, the run had the full text \
              of 1 and only the abstract of 1.",
         ] {
-            assert!(top.contains(want), "missing {want:?} in {top}");
+            assert!(after.contains(want), "missing {want:?} in {after}");
         }
         assert!(prose.contains("It helps (Lee, 2024; Roy, 2024†)."), "{prose}");
     }

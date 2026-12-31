@@ -212,8 +212,8 @@ is tuned against measurable quality, not just a prompt that sounds confident.
 ## The structured output
 
 `synthesis.yaml` is not just the review as text — it is the review as data. `review.md`
-is the same review laid out to read. It opens with how far to trust it and a table
-of findings, and it prints every checked quote. `graph.md` is the argument graph
+is the same review laid out to read. The text comes first. After it come how far to
+trust it, a table of the findings, and every checked quote. `graph.md` is the argument graph
 the review grew from. The YAML holds everything behind the prose in machine-readable form:
 
 - **`question`**, exactly as you asked it.
