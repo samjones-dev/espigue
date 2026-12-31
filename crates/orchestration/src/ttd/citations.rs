@@ -257,7 +257,7 @@ pub const UNQUOTED_FIGURE_MARK: &str = "‡";
 ///
 /// Years are left out, and so are digits that belong to a name, such as "Mem0",
 /// "GPT-4" or "2WikiMultiHop".
-fn figures(text: &str) -> BTreeSet<String> {
+pub(crate) fn figures(text: &str) -> BTreeSet<String> {
     let chars: Vec<char> = text.chars().collect();
     let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
     let letter = |i: usize| chars.get(i).is_some_and(|c| c.is_alphabetic());
@@ -302,16 +302,28 @@ fn is_year(chars: &[char], start: usize, end: usize) -> bool {
 
 /// Put [`UNQUOTED_FIGURE_MARK`] after the last claim marker of each sentence with
 /// a figure that no checked quote of its claims holds, from the papers it cites.
-/// `text` still has its raw `[Cx]` markers.
+/// A sentence with no marker gets it at its end, when its figure is in no claim and
+/// no checked quote at all. `text` still has its raw `[Cx]` markers.
 fn mark_unquoted_figures(text: &str, claims: &[Claim]) -> String {
+    let quotes = claims.iter().flat_map(|c| &c.quotes);
+    let known: BTreeSet<String> = claims
+        .iter()
+        .map(|c| c.text.as_str())
+        .chain(quotes.filter(|q| q.status.as_deref() == Some("verified")).map(|q| q.text.as_str()))
+        .flat_map(figures)
+        .collect();
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
+        if line.starts_with('#') {
+            out.push_str(line);
+            continue;
+        }
         let mut rest = line;
         for sentence in split_sentences(line) {
             let at = rest.find(&sentence).unwrap_or(0);
             out.push_str(&rest[..at]);
             rest = &rest[at + sentence.len()..];
-            match unquoted_figure_position(&sentence, claims) {
+            match unquoted_figure_position(&sentence, claims, &known) {
                 Some(end) => {
                     out.push_str(&sentence[..end]);
                     out.push_str(UNQUOTED_FIGURE_MARK);
@@ -326,7 +338,11 @@ fn mark_unquoted_figures(text: &str, claims: &[Claim]) -> String {
 }
 
 /// Where the mark goes in one sentence, or `None` when it needs none.
-fn unquoted_figure_position(sentence: &str, claims: &[Claim]) -> Option<usize> {
+fn unquoted_figure_position(
+    sentence: &str,
+    claims: &[Claim],
+    known: &BTreeSet<String>,
+) -> Option<usize> {
     let mut quotes: Vec<&ClaimQuote> = Vec::new();
     let mut prose = String::new();
     let mut end = None;
@@ -347,12 +363,32 @@ fn unquoted_figure_position(sentence: &str, claims: &[Claim]) -> Option<usize> {
         from = close + 1;
     }
     prose.push_str(&sentence[from..]);
+    if end.is_none() {
+        let unknown = !figures(&without_places(&prose)).is_subset(known);
+        return unknown.then(|| sentence.trim_end_matches(['.', '!', '?', '"', '”', ')', '*', '_']).len());
+    }
     let quoted: BTreeSet<String> = quotes
         .into_iter()
         .filter(|q| is_passage(q))
         .flat_map(|q| figures(&q.text))
         .collect();
     if figures(&prose).is_subset(&quoted) { None } else { end }
+}
+
+/// `text` without the numbers of its own parts, as in "Section 3" and "Sections 2 to 5".
+fn without_places(text: &str) -> String {
+    let mut in_place = false;
+    let kept = text.split_whitespace().filter(|word| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        if matches!(word.as_str(), "section" | "sections" | "table" | "figure") {
+            in_place = true;
+            return true;
+        }
+        let number = word.starts_with(|c: char| c.is_ascii_digit());
+        in_place = in_place && (number || matches!(word.as_str(), "to" | "and" | "through" | "or"));
+        !(in_place && number)
+    });
+    kept.collect::<Vec<_>>().join(" ")
 }
 
 /// An id the pipeline uses inside itself and a reader never sees defined.
@@ -395,19 +431,19 @@ pub(crate) fn parse_claim_marker(token: &str) -> Option<(usize, &str)> {
 }
 
 /// True for any id that a reader never sees defined: `C7`, `C7b`, `T2` or `PT1`.
-fn is_internal(token: &str) -> bool {
+pub(crate) fn is_internal(token: &str) -> bool {
     parse_internal_id(token).is_some() || parse_claim_marker(token).is_some()
 }
 
 /// The words of `text`, in order, for finding ids.
-fn tokens(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
 }
 
 /// Tokens that look like internal ids but come from the papers: "T1" is also a
 /// kind of MRI scan and "C3" a protein. They are read from the claims, their
 /// quotes and the titles.
-fn source_terms(
+pub(crate) fn source_terms(
     synthesis: &SynthesisArtifact,
     meta: &BTreeMap<String, PaperMeta>,
 ) -> BTreeSet<String> {
@@ -448,6 +484,10 @@ fn render_marker(
         }
         if let Some((n, letters)) = marker {
             pairs.extend(pick(claim_pairs.get(n.checked_sub(1)?)?, letters));
+        } else if labels.contains_key(id) {
+            // The writer named the paper by its own id: "[C13, arxiv:2606.24322]".
+            let quoted = claim_pairs.iter().flatten().any(|p| p.source == id && p.quoted);
+            pairs.push(Pair { source: id.to_string(), quoted });
         } else {
             parse_internal_id(id)?;
             plan_ids = true;
@@ -515,16 +555,51 @@ fn close_gap<'a>(out: &mut String, rest: &'a str) -> &'a str {
     rest
 }
 
+/// Turn a claim id in running text into the number that the review gives the
+/// finding: "In C14 the loss" becomes "In finding 14 the loss". A term from the
+/// papers and an id that names no finding stay as they are.
+fn name_findings(prose: &str, terms: &BTreeSet<String>, claim_pairs: &[Vec<Pair>]) -> String {
+    let is_id_char = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(prose.len());
+    let mut rest = prose;
+    while let Some(start) = rest.find(is_id_char) {
+        let (before, from) = rest.split_at(start);
+        let end = from.find(|c| !is_id_char(c)).unwrap_or(from.len());
+        let (token, after) = from.split_at(end);
+        out.push_str(before);
+        match parse_claim_marker(token) {
+            Some((n, _)) if !terms.contains(token) && names_a_claim(token, claim_pairs) => {
+                let lead = out.trim_end_matches([' ', '*', '_', '"', '“', '(']);
+                let said = lead.rsplit(|c: char| !c.is_alphabetic()).next().unwrap_or("").to_lowercase();
+                if matches!(said.as_str(), "claim" | "claims" | "finding" | "findings") {
+                    out.push_str(&n.to_string());
+                } else {
+                    let starts = lead.is_empty() || lead.ends_with(['.', '!', '?', '\n', '‡']);
+                    out.push_str(&format!("{} {n}", if starts { "Finding" } else { "finding" }));
+                }
+            }
+            _ => out.push_str(token),
+        }
+        rest = after;
+    }
+    out + rest
+}
+
+/// True for the id of a claim that exists. An id with a letter counts only when
+/// its claim has such a paper: "C2f" is also a term.
+fn names_a_claim(token: &str, claim_pairs: &[Vec<Pair>]) -> bool {
+    parse_claim_marker(token).is_some_and(|(n, letters)| {
+        let papers = n.checked_sub(1).and_then(|i| claim_pairs.get(i)).map(Vec::len);
+        papers.is_some_and(|papers| letters.bytes().all(|b| usize::from(b - b'a') < papers))
+    })
+}
+
 /// Internal ids still in the prose after the brackets are resolved, sorted and
 /// without repeats. They sit in running text ("this is T1"), where cutting them
-/// would break the sentence, so they are reported and not removed. An id with a
-/// letter counts only when its claim has such a paper: "C2f" is also a term.
+/// would break the sentence, so they are reported and not removed.
 fn leftover_ids(prose: &str, terms: &BTreeSet<String>, claim_pairs: &[Vec<Pair>]) -> Vec<String> {
     let is_ours = |token: &str| match parse_claim_marker(token) {
-        Some((n, letters)) if !letters.is_empty() => {
-            let papers = n.checked_sub(1).and_then(|i| claim_pairs.get(i)).map_or(0, Vec::len);
-            letters.bytes().all(|b| usize::from(b - b'a') < papers)
-        }
+        Some((_, letters)) if !letters.is_empty() => names_a_claim(token, claim_pairs),
         _ => is_internal(token),
     };
     let found: BTreeSet<&str> = tokens(prose)
@@ -569,8 +644,9 @@ fn render_references(references: &[Reference]) -> String {
     let mut blocks = vec![format!(
         "In the text, {CITED_ONLY_MARK} marks a paper with no checked quote for that finding. \
          {UNQUOTED_FIGURE_MARK} marks a sentence with a figure that is in none of the checked \
-         quotes for its findings from the papers it cites. No mark does not mean checked: a sentence with no citation was \
-         not checked at all."
+         quotes for its findings from the papers it cites or, with no citation, in no finding at \
+         all. No mark does not mean checked: of a sentence with no citation only the figures \
+         were looked up."
     )];
     for (heading, group) in [("Quoted", quoted), ("Cited, not quoted", cited_only)] {
         if group.is_empty() {
@@ -625,10 +701,14 @@ pub fn apply_author_year_citations(
 
     // 2. Replace inline markers in the narrative and its parsed statements (fork 1).
     let marked = mark_unquoted_figures(&synthesis.narrative, &synthesis.claims);
-    synthesis.narrative = replace_markers(&marked, &claim_pairs, &labels, &terms);
+    let render = |marked: &str| {
+        let prose = replace_markers(marked, &claim_pairs, &labels, &terms);
+        name_findings(&prose, &terms, &claim_pairs)
+    };
+    synthesis.narrative = render(&marked);
     for stmt in &mut synthesis.narrative_statements {
         let marked = mark_unquoted_figures(&stmt.text, &synthesis.claims);
-        stmt.text = replace_markers(&marked, &claim_pairs, &labels, &terms);
+        stmt.text = render(&marked);
     }
 
     let leftover_ids = leftover_ids(&synthesis.narrative, &terms, &claim_pairs);
@@ -880,8 +960,44 @@ mod tests {
     fn bare_ids_are_reported_and_left() {
         let raw = "This is T1. T1 and (C2 shows more) stay, as does [C9, T2].";
         let (prose, leftover) = render_prose(raw, "one");
-        assert_eq!(prose, raw);
-        assert_eq!(leftover, ["C2", "C9", "T1", "T2"]);
+        assert_eq!(prose, raw.replace("(C2", "(finding 2"));
+        assert_eq!(leftover, ["C9", "T1", "T2"]);
+    }
+
+    /// The review numbers its findings, so the number means something to a reader.
+    #[test]
+    fn a_claim_id_in_running_text_becomes_its_finding() {
+        for (raw, want) in [
+            ("In C2 it fails. C1 and C2 differ.", "In finding 2 it fails. Finding 1 and finding 2 differ."),
+            ("What claim C2 says, and findings C1 and more.", "What claim 2 says, and findings 1 and more."),
+            ("See C2's rate and C1a.", "See finding 2's rate and finding 1."),
+            ("C1b and C2f and C0 stay.", "C1b and C2f and C0 stay."),
+        ] {
+            assert_eq!(render_prose(raw, "one").0, want);
+        }
+        assert_eq!(render_prose("The C2 protein.", "C2 is a protein").0, "The C2 protein.");
+    }
+
+    #[test]
+    fn a_bracket_may_name_a_cited_paper_by_its_id() {
+        assert_eq!(render_prose("It works [C1, arxiv:s2].", "one").0, "It works (Smith, 2021; Jones, 2020).");
+        let unknown = "It works [C1, arxiv:s9].";
+        assert_eq!(render_prose(unknown, "one").0, "It works [finding 1, arxiv:s9].");
+    }
+
+    /// Issue 53: "the remaining ~43%" was in no claim.
+    #[test]
+    fn a_figure_with_no_citation_is_marked_when_no_finding_has_it() {
+        let claim = "Misalignment is 36.9% of failures.";
+        for (raw, want) in [
+            ("The remaining ~43% are other failures.", "The remaining ~43% are other failures‡."),
+            ("So 36.9% is a lot.", "So 36.9% is a lot."),
+            ("Section 3 and Sections 4 to 7 hold 12 cells.", "Section 3 and Sections 4 to 7 hold 12 cells‡."),
+            ("Section 3 and Sections 4 to 7 hold it, says 2024.", "Section 3 and Sections 4 to 7 hold it, says 2024."),
+            ("## 43 ways\n\nNone.", "## 43 ways\n\nNone."),
+        ] {
+            assert_eq!(render_prose(raw, claim).0, want);
+        }
     }
 
     /// The same letters can be a term in the papers.
@@ -926,12 +1042,11 @@ mod tests {
         for (raw, left) in [
             ("The bottleneck (C2f) helps.", vec![]),
             ("The peptide (C3a) and C2f blocks rise.", vec![]),
-            // Claim 2 has a paper "a", so this may be a marker that lost its bracket.
-            ("As C2a shows, it rises.", vec!["C2a"]),
         ] {
-            let (prose, leftover) = render_prose(raw, "one");
-            assert_eq!((prose.as_str(), leftover), (raw, left.into_iter().map(str::to_string).collect()));
+            assert_eq!(render_prose(raw, "one"), (raw.to_string(), left));
         }
+        // Claim 2 has a paper "a", so this is a marker that lost its bracket.
+        assert_eq!(render_prose("As C2a shows, it rises.", "one").0, "As finding 2 shows, it rises.");
     }
 
     /// The quote of a paper that the sentence does not cite proves nothing about it.

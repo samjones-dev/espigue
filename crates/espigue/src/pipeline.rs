@@ -17,6 +17,7 @@ use orchestration::{
         artifact::{ArgumentationGraph, SynthesisArtifact},
         citations::{apply_author_year_citations, count_quoted, PaperMeta},
         emit::{emit_review, Models, ReviewHeader, RunInfo, RunSettings},
+        prose_check::ProseCheck,
         review::render_review,
         engine::{decode_checkpoint_payload, run_engine_with_bib, EngineConfig, ResumeState},
         retrieval::{CallbackLitSearch, LitRetriever, RetrievalPolicy},
@@ -1800,6 +1801,15 @@ fn replace_ids(text: &str, ids: &[(String, String)]) -> String {
     ids.iter().fold(text.to_string(), |text, (stored, public)| text.replace(stored, public))
 }
 
+/// The same for the sentences that the prose check quotes.
+fn with_public_text(mut check: ProseCheck, ids: &[(String, String)]) -> ProseCheck {
+    let changed = check.changes.iter_mut().flat_map(|c| [&mut c.before, &mut c.after, &mut c.why]);
+    for text in check.doubtful.iter_mut().chain(changed) {
+        *text = replace_ids(text, ids);
+    }
+    check
+}
+
 /// `ids` as the review may publish them.
 fn public_names(ids: &[String], public: &[(String, String)]) -> Vec<String> {
     ids.iter().map(|id| replace_ids(id, public)).collect()
@@ -2364,6 +2374,7 @@ fn review_header(
             notes: Vec::new(),
             espigue_version: env!("CARGO_PKG_VERSION").to_string(),
             papers_collected,
+            prose_check: None,
             settings: RunSettings {
                 profile: prompt_profile_str(opts.profile).to_string(),
                 scope: scope_str(opts.scope).to_string(),
@@ -2766,6 +2777,8 @@ async fn run_engine_and_finish(
         config
     };
 
+    let config = config.with_prose_check();
+
     let engine_run_start = std::time::Instant::now();
     let engine_result = run_engine_with_bib(&panel, &config, executor, bib_store).await;
     tracing::info!(
@@ -2780,6 +2793,7 @@ async fn run_engine_and_finish(
     // arrive on the success path — captured here, folded into the notice below.
     let mut engine_degradations: Vec<String> = Vec::new();
     let mut uncovered_papers: Vec<String> = Vec::new();
+    let mut prose_check: Option<ProseCheck> = None;
     // Internal ids the writer left in running prose: a note for the reader.
     let mut leftover_ids: Vec<String> = Vec::new();
     // Cited ids with no stored paper: a mistyped id, or a failed lookup.
@@ -2806,6 +2820,7 @@ async fn run_engine_and_finish(
             let graph_markdown = replace_ids(&result.graph.to_markdown(), &public_ids);
             // The published notes name these papers, so their private names go too.
             uncovered_papers = public_names(&result.uncovered_papers, &public_ids);
+            prose_check = result.prose_check.take().map(|c| with_public_text(c, &public_ids));
             let narrative = result.synthesis.narrative.clone();
             let mut cited: Vec<String> = Vec::new();
             for c in &result.synthesis.claims {
@@ -2927,6 +2942,7 @@ async fn run_engine_and_finish(
             let mut header = review_header(question, opts, &run_id, top_k, papers_collected, degraded, &notice);
             header.run.losses = losses;
             header.run.notes = notes;
+            header.run.prose_check = prose_check;
             let yaml = match profile {
                 PromptProfile::V1Delphi => engine_yaml,
                 _ => emit_review(synthesis, &header, references).unwrap_or_else(|e| {
@@ -3293,14 +3309,33 @@ mod tests {
         }
     }
 
+    /// Passes every sentence in the check of the finished text. No other call is
+    /// expected.
+    struct PassesTheProse;
+
+    #[async_trait::async_trait]
+    impl AgentExecutor for PassesTheProse {
+        async fn execute(
+            &self,
+            _: &base::identity::AgentId,
+            _: &str,
+            _: &str,
+            task: &str,
+        ) -> base::AlzinaResult<String> {
+            assert_eq!(task, "prose_check");
+            Ok("<r n=\"1\" shows=\"C1\" not=\"\">ok</r>".into())
+        }
+    }
+
     /// A question answered from three papers, with every stage already done, so
-    /// that a run goes straight to publishing and calls no model.
+    /// that a run goes straight to the check of the text and to publishing.
     async fn publish(pre_notices: PreNotices, synthesis: &str) -> ReviewResult {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("t.db");
         let mut cfg = crate::context::ContextConfig::new(&db, "unused".into());
         cfg.rerank_model = None;
-        let ctx = LitContext::open(cfg).await.unwrap();
+        let mut ctx = LitContext::open(cfg).await.unwrap();
+        ctx.executor = Arc::new(PassesTheProse);
         sqlx::query(
             "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at) VALUES \
              ('local:Secret/a.pdf', 'local', 'a.pdf', '/Users/me/Secret/a.pdf', '[]', 'now'), \

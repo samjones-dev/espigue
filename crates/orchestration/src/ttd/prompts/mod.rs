@@ -13,5 +13,6 @@
 pub mod graph;
 pub mod lit_review;
 pub mod narrative;
+pub mod prose_check;
 pub mod render;
 pub mod synthesis;

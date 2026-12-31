@@ -7,9 +7,11 @@
 use crate::ttd::artifact::{Claim, SynthesisArtifact};
 use crate::ttd::citations::{
     CITED_ONLY_MARK, InternalId, MIN_QUOTE_WORDS, UNQUOTED_FIGURE_MARK, count_quoted,
-    is_passage, is_quoted, parse_internal_id,
+    claim_papers, is_passage, is_quoted, parse_claim_marker, parse_internal_id, pick,
 };
 use crate::ttd::emit::{Reference, ReviewHeader};
+use crate::ttd::engine::count_sentences;
+use crate::ttd::prose_check::ProseCheck;
 
 /// Render the whole review.
 ///
@@ -42,7 +44,7 @@ pub fn render_review(
     let split = narrative.rfind("## References").unwrap_or(narrative.len());
     let (prose, reference_list) = narrative.split_at(split);
     sections.push(prose.trim().to_string());
-    sections.push(findings_in_full(synthesis, references));
+    sections.push(findings_in_full(synthesis, references, header.run.prose_check.as_ref()));
     sections.push(reference_list.to_string());
     sections.retain(|s| !s.is_empty());
     sections.join("\n\n") + "\n"
@@ -142,17 +144,59 @@ fn link_findings(text: &str, synthesis: &SynthesisArtifact) -> String {
 }
 
 /// Every finding in full, with its checked quotes and the papers that have none.
-fn findings_in_full(synthesis: &SynthesisArtifact, references: &[Reference]) -> String {
+fn findings_in_full(
+    synthesis: &SynthesisArtifact,
+    references: &[Reference],
+    check: Option<&ProseCheck>,
+) -> String {
     if synthesis.claims.is_empty() {
         return String::new();
     }
     let findings = synthesis.claims.iter().enumerate();
     let blocks: Vec<String> =
-        findings.map(|(i, claim)| finding_in_full(i + 1, claim, references)).collect();
+        findings
+            .map(|(i, claim)| {
+                let mut block = finding_in_full(i + 1, claim, references);
+                for why in check.map(|c| c.corrections_to(i + 1)).unwrap_or_default() {
+                    block += &format!("\n\n**A sentence on this finding was corrected:** {}", name_papers(&one_line(why), i + 1, synthesis, references));
+                }
+                block
+            })
+            .collect();
     format!(
         "## Findings and their quotes\n\nFinding 1 is claim `C1` in `synthesis.yaml`, and so on.\n\n{}",
         blocks.join("\n\n")
     )
+}
+
+/// Put the paper's label in place of its marker: "C7d says" becomes "Yang et al.,
+/// 2026 says". Without a letter it is read as ours only when it names `finding`
+/// itself: papers call their own conditions "C1" and "C2".
+fn name_papers(text: &str, finding: usize, synthesis: &SynthesisArtifact, references: &[Reference]) -> String {
+    let is_id_char = |c: char| c.is_alphanumeric() || c == '_';
+    let name = |token: &str| {
+        let (n, letters) = parse_claim_marker(token)?;
+        let papers = claim_papers(synthesis.claims.get(n.checked_sub(1)?)?);
+        if letters.is_empty() {
+            return (n == finding).then(|| format!("finding {n}"));
+        }
+        if letters.bytes().any(|b| usize::from(b - b'a') >= papers.len()) {
+            return None;
+        }
+        let label = |id: &&str| references.iter().find(|r| r.id == *id).map(|r| r.label.clone());
+        let labels: Option<Vec<String>> = pick(&papers, letters).iter().map(label).collect();
+        labels.map(|l| l.join(" and "))
+    };
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(is_id_char) {
+        let (before, from) = rest.split_at(start);
+        let (token, after) = from.split_at(from.find(|c| !is_id_char(c)).unwrap_or(from.len()));
+        out.push_str(before);
+        out.push_str(&name(token).unwrap_or_else(|| token.to_string()));
+        rest = after;
+    }
+    out + rest
 }
 
 fn finding_in_full(n: usize, claim: &Claim, references: &[Reference]) -> String {
@@ -251,7 +295,9 @@ fn trust_section(
         Some(n) => n.to_string(),
         None => "an unknown number".to_string(),
     };
-    let lines = [
+    let prose = synthesis.narrative.split("\n## References").next().unwrap_or_default();
+    let sentences = count_sentences(prose);
+    let mut lines = vec![
         format!(
             "- A checked quote may not support its finding. The check shows only that a passage of \
              {MIN_QUOTE_WORDS} words or more is in the paper, word for word. It does not show that \
@@ -271,17 +317,48 @@ fn trust_section(
         ),
         format!(
             "- {UNQUOTED_FIGURE_MARK} in the text: the sentence has a figure that is in none of \
-             the checked quotes for its findings from the papers it cites. Look it up before you use it."
+             the checked quotes for its findings from the papers it cites or, with no citation, in \
+             no finding at all. Look it up before you use it."
         ),
-        "- No mark in the text does not mean checked. A sentence with no citation was not checked \
-         at all, even if it has a figure."
-            .to_string(),
+        format!(
+            "- No mark in the text does not mean checked. {} of its {sentences} sentences name no \
+             paper: they are the review's own words, and only their figures were looked up.",
+            sentences.saturating_sub(synthesis.narrative_statements.len()),
+        ),
         format!(
             "- Papers: {collected} found in all searches, {cited} of them cited. Of those {cited}, \
              the run had the full text of {full} and only the abstract of {abstracts}.{unknown}"
         ),
     ];
+    lines.extend(header.run.prose_check.as_ref().map(prose_check_line));
     format!("## How far to trust this review\n\n{}", lines.join("\n"))
+}
+
+/// What the check of the prose did, and what it left.
+fn prose_check_line(check: &ProseCheck) -> String {
+    let mut line = format!(
+        "- After the text was written, a model compared each of its {} cited sentences with the \
+         papers they cite. It corrected {}, took out {}, and took papers that do not show the \
+         point out of {} more. It can miss errors. It did not change the findings below, so \
+         where a finding and the text differ, trust the text.",
+        check.cited_sentences, check.corrected, check.taken_out, check.citations_narrowed,
+    );
+    if check.adjusted > 0 {
+        line += &format!(" {} other sentences were changed to fit.", check.adjusted);
+    }
+    if !check.doubtful.is_empty() {
+        line += &format!(
+            " {} failed the check and could not be corrected, so they still stand.",
+            check.doubtful.len()
+        );
+    }
+    if check.not_checked > 0 {
+        line += &format!(" {} got no answer.", check.not_checked);
+    }
+    if !(check.changes.is_empty() && check.doubtful.is_empty()) {
+        line += " `run.prose_check` in `synthesis.yaml` lists them.";
+    }
+    line
 }
 
 /// One line, with nothing in it that ends a table cell.
@@ -300,6 +377,7 @@ mod tests {
 
     use super::*;
     use crate::ttd::citations::{PaperMeta, apply_author_year_citations};
+    use crate::ttd::prose_check::ProseChange;
     use crate::ttd::emit::{Models, RunInfo, RunSettings};
 
     /// Finding 1 quotes Lee and only cites Roy. Finding 2 has no checked quote.
@@ -351,6 +429,7 @@ mod tests {
                 notes: vec!["one thing".into(), "another thing".into()],
                 espigue_version: "0.0.0".into(),
                 papers_collected: Some(40),
+                prose_check: Some(checked()),
                 settings: RunSettings {
                     profile: "v3/lit-review-long".into(),
                     scope: "corpus+web".into(),
@@ -362,6 +441,38 @@ mod tests {
             models: Models { draft: "small".into(), merge: "large".into() },
         };
         render_review(&synthesis, &header, &citations.references)
+    }
+
+    fn checked() -> ProseCheck {
+        let change = ProseChange {
+            before: "All is well [C2].".into(),
+            after: "Most is well [C2].".into(),
+            why: "C2 says most, C1b less, C1 and C9 and C1z nothing".into(),
+            reworded: true,
+            checked: true,
+        };
+        let changes = vec![change];
+        ProseCheck { cited_sentences: 80, corrected: 9, citations_narrowed: 6, changes, ..Default::default() }
+    }
+
+    #[test]
+    fn a_finding_says_that_a_sentence_on_it_was_corrected() {
+        let review = render();
+        let note = "**A sentence on this finding was corrected:** finding 2 says most, Roy, 2024 less, C1 and C9 and C1z nothing";
+        let (_, second) = review.split_once("### Finding 2\n").unwrap();
+        assert!(second.contains(note) && review.matches(note).count() == 1, "{review}");
+    }
+
+    #[test]
+    fn the_reader_learns_what_the_prose_check_did() {
+        let review = render();
+        assert!(review.contains("each of its 80 cited sentences"), "{review}");
+        assert!(review.contains("It corrected 9, took out 0, and took papers that do not show the point out of 6 more."));
+        assert!(!review.contains("got no answer") && !review.contains("could not be corrected"));
+        let check = ProseCheck { not_checked: 2, doubtful: vec!["One.".into()], ..checked() };
+        let line = prose_check_line(&check);
+        assert!(line.contains(" 1 failed the check and could not be corrected"), "{line}");
+        assert!(line.contains(" 2 got no answer.") && line.contains("`run.prose_check`"), "{line}");
     }
 
     #[test]
@@ -387,7 +498,7 @@ mod tests {
             "## How far to trust this review\n\n- A checked quote may not support its finding.",
             "Findings with a checked quote: 1 of 2.",
             "Finding 2 has none.",
-            "No mark in the text does not mean checked. A sentence with no citation",
+            "sentences name no paper: they are the review's own words",
             "Citations with a checked quote: 1 of 3.",
             "Papers: 40 found in all searches, 2 of them cited. Of those 2, the run had the full text \
              of 1 and only the abstract of 1.",

@@ -1338,7 +1338,7 @@ as it is, with its letter. Do not drop the letter, and do not add papers from an
 - When you join two statements, each keeps its marker straight after its own part.";
 
 /// One finding for the writer, with its papers when it rests on more than one.
-fn render_claim_with_papers(n: usize, claim: &Claim) -> String {
+pub(crate) fn render_claim_with_papers(n: usize, claim: &Claim) -> String {
     let support = claim.support_level.as_deref().unwrap_or("unknown");
     let mut out = format!("[C{n}] ({support}) {text}", text = claim.text);
     let papers = claim_papers(claim);
