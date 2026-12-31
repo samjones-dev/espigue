@@ -26,7 +26,8 @@
 //! so the model is never told these are survey respondents.
 
 use crate::adapter::ExpertResponse;
-use crate::ttd::artifact::{ArgumentationGraph, SynthesisArtifact};
+use crate::ttd::artifact::{ArgumentationGraph, Claim, SynthesisArtifact};
+use crate::ttd::citations::claim_papers;
 use crate::ttd::plan::{render_plan_block, PlanSection, ReviewPlan, BANNED_PHRASES};
 use crate::ttd::term_sheet::{
     EVIDENCE_GRADES, GAP_TYPES, JudgeDim, NarrativeShape, SUPPORT_LEVELS,
@@ -1307,6 +1308,56 @@ must not become \"the effect is unmeasured\" or \"the cost is unmeasured\".
 - When drafts differ on what is missing, keep the narrowest statement.
 - Do not infer a new absence by joining two statements. Ask the question instead.";
 
+/// How the writer cites one paper of a finding. Without it, a sentence about one
+/// system carried every paper of the finding: in 520 sentences read against their
+/// papers, those that cited one paper were fully supported in 5 of 6 cases, and
+/// those that cited more in 1 of 3.
+const CITE_RULE_DRAFT: &str = "\
+## Which paper to cite
+
+A finding above can rest on several papers. They stand below it as [C9a], [C9b] and so on, each with \
+what we quote from it.
+- Cite only the papers that show what your sentence says: [C9b] for that paper alone, [C9a, C9c] for \
+two of them. A reader opens the paper you cite and expects to find the statement there.
+- When a sentence uses one part of a finding, leave out the papers behind the other parts. A named \
+system, a number or a method is from one paper.
+- Use [C9] without a letter only when the finding has one paper, or when each of its papers shows \
+the whole sentence.
+- When a sentence joins what different papers show, put each marker straight after its own part, not \
+all of them at the end.";
+
+/// The same for the refine and merge prompts, which move sentences between drafts.
+const CITE_RULE_REWRITE: &str = "\
+## Which paper to cite
+
+A letter in a marker names one paper: [C9b] is the second paper behind finding 9, and [C9] is all of \
+its papers.
+- A marker belongs to the words before it. When you take over a statement, take over its own marker \
+as it is, with its letter. Do not drop the letter, and do not add papers from another sentence.
+- When drafts cite different papers for the same statement, keep the marker of the wording you keep.
+- When you join two statements, each keeps its marker straight after its own part.";
+
+/// One finding for the writer, with its papers when it rests on more than one.
+fn render_claim_with_papers(n: usize, claim: &Claim) -> String {
+    let support = claim.support_level.as_deref().unwrap_or("unknown");
+    let mut out = format!("[C{n}] ({support}) {text}", text = claim.text);
+    let papers = claim_papers(claim);
+    if papers.len() < 2 {
+        return out;
+    }
+    for (letter, paper) in ('a'..='z').zip(papers) {
+        let quotes: Vec<String> = claim
+            .quotes
+            .iter()
+            .filter(|q| q.source == paper && q.is_verified())
+            .map(|q| format!("\"{}\"", q.text.split_whitespace().collect::<Vec<_>>().join(" ")))
+            .collect();
+        let shown = if quotes.is_empty() { "no quote at hand".to_string() } else { quotes.join(" / ") };
+        out.push_str(&format!("\n  - [C{n}{letter}]: {shown}"));
+    }
+    out
+}
+
 /// Render v2/v3 Stage-3 narrative draft prompt.
 ///
 /// Voice: "you are writing the narrative of a critical literature review".
@@ -1325,10 +1376,7 @@ pub fn render_narrative_draft_v2(synthesis: &SynthesisArtifact, shape: Narrative
         .claims
         .iter()
         .enumerate()
-        .map(|(i, c)| {
-            let support = c.support_level.as_deref().unwrap_or("unknown");
-            format!("[C{n}] ({support}) {text}", n = i + 1, text = c.text)
-        })
+        .map(|(i, c)| render_claim_with_papers(i + 1, c))
         .collect::<Vec<_>>()
         .join("\n");
 
@@ -1375,12 +1423,15 @@ the state of the evidence clearly and honestly:
 
 {uncertainties}
 
+{cite_rule}
+
 {absence_rule}
 
 {guards}
 
 {closing}
 "#,
+        cite_rule = CITE_RULE_DRAFT,
         claims = claims_summary,
         agreement = synthesis.areas_of_agreement.join("; "),
         disagreement = synthesis.areas_of_disagreement.join("; "),
@@ -1503,6 +1554,8 @@ bullet lists."
 {feedback_block}
 {reweave}
 
+{cite_rule}
+
 {absence_rule}
 
 {guards}
@@ -1514,6 +1567,7 @@ If you believe a critique is wrong, argue back with evidence rather than complyi
         critique = critique,
         feedback_block = feedback_block,
         reweave = REWEAVE_BLOCK,
+        cite_rule = CITE_RULE_REWRITE,
         absence_rule = ABSENCE_RULE_REWRITE,
         guards = GUARDS_BLOCK,
     )
@@ -1561,6 +1615,8 @@ distinct argument. No fixed word cap. Flowing prose within sections — no bulle
 Inline [Cx] citation markers MUST be preserved. A citation marker that appears in ANY \
 candidate for a given sentence must appear in the merged output.
 
+{cite_rule}
+
 {absence_rule}
 
 ## Anti-formulaic
@@ -1573,6 +1629,7 @@ Banned phrases: "it is important to note", "plays a crucial role", "in conclusio
         n = candidates.len(),
         candidates = candidates_text,
         reweave = REWEAVE_BLOCK,
+        cite_rule = CITE_RULE_REWRITE,
         absence_rule = ABSENCE_RULE_REWRITE,
     )
 }
@@ -1627,7 +1684,7 @@ opposing position as explicit, attributed dissent.\n\
 concepts:\n{registry}\n\
 3. **Banned phrases.** {phrases} (the last allowed only when naming a specific typed gap).\n\
 4. **Citation preservation.** An inline [Cx] marker that appears in ANY candidate for a \
-given claim must appear in the merged output. Never emit a [Cx] id that no candidate carries.\n"
+given statement must appear in the merged output, with its letter. Never emit a [Cx] id that no candidate carries.\n"
     )
 }
 
@@ -1750,7 +1807,7 @@ Your context contains, in order, and nothing else:\n\
 4. The candidates' versions of THIS section, each annotated with its whole-document \
 fitness rank (rank 1 = best).\n\
 5. The merge rules.\n\
-6. What you may say is missing.\n\n\
+6. Which paper to cite, and what you may say is missing.\n\n\
 ## Vetoed-trajectory policy (fan-in)\n\n\
 Every trajectory's section enters this fan-in — including sections from candidates \
 that ranked low or failed validity at whole-document selection; the rank annotation \
@@ -1771,6 +1828,7 @@ override rank 1's.\n\n\
 ## Candidate versions of this section\n\n\
 {candidates_text}\n\
 {rules}\n\
+{cite_rule}\n\n\
 {absence_rule}\n\n\
 Write the merged section below. Begin with the heading line `## {heading}` exactly, \
 then flowing prose — no bullet lists. Develop only this section's assigned material, \
@@ -1780,6 +1838,7 @@ aim at its word budget, and open in continuity with the previous section's tail.
         heading = section.heading,
         purpose = section.purpose,
         rules = render_merge_rules_block(plan),
+        cite_rule = CITE_RULE_REWRITE,
         absence_rule = ABSENCE_RULE_REWRITE,
     )
 }
@@ -1999,7 +2058,8 @@ pub fn render_fitness_judge_v2_narrative(
     if let Some(digest) = synthesis_digest.filter(|d| !d.trim().is_empty()) {
         out.push_str(
             "The narrative was written from the synthesis below — its claims are the \
-             evidence base every assertion must trace to. Judge the narrative against it.\n\n",
+             evidence base every assertion must trace to. Judge the narrative against it. \
+             A letter in a marker names one paper behind a claim: [C9b] is claim C9.\n\n",
         );
         out.push_str(digest.trim_end());
         out.push_str("\n\n");
@@ -3232,6 +3292,54 @@ Notable: The use of "converging" for the permafrost claim is appropriate given i
         let plan = fixture_plan();
         let prompt = render_section_merge_v3(&plan, &plan.sections[0], &[(1, "body")], None);
         assert!(prompt.contains("This is the first section — no prior text."));
+    }
+
+    /// The writer sees which paper says what, when a finding has more than one.
+    #[test]
+    fn the_draft_prompt_lists_the_papers_of_a_shared_finding() {
+        let mut synthesis = crate::ttd::artifact::SynthesisArtifact::new("", "", "", "test", "v3");
+        synthesis.claims = serde_yaml::from_str(
+            "- text: Alone
+  sources: [p1]
+  quotes: [{source: p1, text: seen by nobody, status: verified}]
+- text: Shared
+  support_level: converging
+  sources: [p1, p2, p1, p3]
+  quotes:
+  - {source: p2, text: \"it halves\\n the cost\", status: verified}
+  - {source: p2, text: and the time, status: verified}
+  - {source: p1, text: made up, status: absent}
+",
+        )
+        .unwrap();
+        for shape in [NarrativeShape::Concise, NarrativeShape::SectionedLongForm] {
+            let prompt = render_narrative_draft_v2(&synthesis, shape);
+            assert!(
+                prompt.contains(
+                    "[C1] (unknown) Alone\n[C2] (converging) Shared\n  - [C2a]: no quote at hand\n  \
+                     - [C2b]: \"it halves the cost\" / \"and the time\"\n  - [C2c]: no quote at hand\n\n"
+                ),
+                "{prompt}"
+            );
+        }
+    }
+
+    /// Every prompt that writes or rewrites the prose says how to cite one paper.
+    #[test]
+    fn every_prose_prompt_says_which_paper_to_cite() {
+        let plan = fixture_plan();
+        let synthesis = crate::ttd::artifact::SynthesisArtifact::new("", "", "", "test", "v2");
+        for shape in [NarrativeShape::Concise, NarrativeShape::SectionedLongForm] {
+            let draft = render_narrative_draft_v2(&synthesis, shape);
+            assert!(draft.contains("Cite only the papers that show what your sentence says"));
+            for (site, prompt) in [
+                ("refine", render_narrative_refine_v2("text", "critique", shape, None)),
+                ("merge", render_narrative_final_merge_v2(&["a", "b"], shape)),
+                ("section merge", render_section_merge_v3(&plan, &plan.sections[0], &[(1, "body")], None)),
+            ] {
+                assert_eq!(prompt.matches("Do not drop the letter").count(), 1, "{shape:?} {site}");
+            }
+        }
     }
 
     /// Every prompt that writes or rewrites the prose limits what it may call

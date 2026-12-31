@@ -13,7 +13,8 @@
 //!   are parsed from the original `[Cx]` markers inside the engine BEFORE this
 //!   runs, so `claim_refs` (the machine link) survives; the rendered prose shows
 //!   author-year only. Each statement's `.text` is transformed too, to keep it
-//!   consistent with `narrative`.
+//!   consistent with `narrative`. `[C7b]` names one paper of a claim and becomes
+//!   the citation for that paper alone (see [`parse_claim_marker`]).
 //! - **Fork 2 — References: APPEND.** A `## References` markdown block is
 //!   appended to the narrative string, one entry per cited source.
 //! - **Fork 3 — per-claim citation: NEW FIELD.** `Claim.citation` is set to the
@@ -186,15 +187,35 @@ pub(crate) fn is_quoted(claim: &Claim, source: &str) -> bool {
     claim.quotes.iter().any(|q| q.source == source && is_passage(q))
 }
 
-/// The papers one claim cites, without repeats.
-fn pairs_of(claim: &Claim) -> Vec<Pair> {
-    let mut pairs: Vec<Pair> = Vec::new();
+/// The papers behind one claim, without repeats. Their order gives them their
+/// letters: the first is paper "a" of the claim.
+pub(crate) fn claim_papers(claim: &Claim) -> Vec<&str> {
+    let mut papers: Vec<&str> = Vec::new();
     for source in &claim.sources {
-        if !pairs.iter().any(|p| p.source == *source) {
-            pairs.push(Pair { source: source.clone(), quoted: is_quoted(claim, source) });
+        if !papers.contains(&source.as_str()) {
+            papers.push(source);
         }
     }
-    pairs
+    papers
+}
+
+/// The items of `all` that `letters` name: "a" is the first, "bc" the second and
+/// third. All of them when no letter names one, so a marker with a wrong letter
+/// cites the whole claim, as it would with no letter.
+pub(crate) fn pick<T: Clone>(all: &[T], letters: &str) -> Vec<T> {
+    let named: Vec<T> = letters
+        .bytes()
+        .filter_map(|b| all.get(usize::from(b.checked_sub(b'a')?)).cloned())
+        .collect();
+    if named.is_empty() { all.to_vec() } else { named }
+}
+
+/// The papers one claim cites, in the order of [`claim_papers`].
+fn pairs_of(claim: &Claim) -> Vec<Pair> {
+    claim_papers(claim)
+        .into_iter()
+        .map(|source| Pair { source: source.to_string(), quoted: is_quoted(claim, source) })
+        .collect()
 }
 
 /// How many claim and paper pairs have a checked quote, out of how many.
@@ -306,7 +327,7 @@ fn mark_unquoted_figures(text: &str, claims: &[Claim]) -> String {
 
 /// Where the mark goes in one sentence, or `None` when it needs none.
 fn unquoted_figure_position(sentence: &str, claims: &[Claim]) -> Option<usize> {
-    let mut cited: Vec<&Claim> = Vec::new();
+    let mut quotes: Vec<&ClaimQuote> = Vec::new();
     let mut prose = String::new();
     let mut end = None;
     let mut from = 0;
@@ -314,19 +335,20 @@ fn unquoted_figure_position(sentence: &str, claims: &[Claim]) -> Option<usize> {
         let Some(close) = sentence[open..].find(']').map(|i| open + i) else { break };
         prose.push_str(&sentence[from..open]);
         for id in sentence[open + 1..close].split(',') {
-            if let Some(InternalId::Claim(n)) = parse_internal_id(id.trim())
+            if let Some((n, letters)) = parse_claim_marker(id.trim())
                 && let Some(claim) = n.checked_sub(1).and_then(|i| claims.get(i))
             {
-                cited.push(claim);
+                let papers = pick(&claim_papers(claim), letters);
+                let from_them = |q: &&ClaimQuote| letters.is_empty() || papers.contains(&q.source.as_str());
+                quotes.extend(claim.quotes.iter().filter(from_them));
                 end = Some(close + 1);
             }
         }
         from = close + 1;
     }
     prose.push_str(&sentence[from..]);
-    let quoted: BTreeSet<String> = cited
-        .iter()
-        .flat_map(|c| &c.quotes)
+    let quoted: BTreeSet<String> = quotes
+        .into_iter()
         .filter(|q| is_passage(q))
         .flat_map(|q| figures(&q.text))
         .collect();
@@ -354,6 +376,23 @@ pub(crate) fn parse_internal_id(token: &str) -> Option<InternalId> {
     number(digits).map(|_| InternalId::Plan)
 }
 
+/// Read a claim marker: the claim's number and the letters of the papers it names.
+///
+/// `C7` has no letters and stands for every paper behind claim 7. `C7b` is the
+/// second of them and `C7ac` the first and third.
+pub(crate) fn parse_claim_marker(token: &str) -> Option<(usize, &str)> {
+    let (id, letters) = token.split_at(token.trim_end_matches(|c: char| c.is_ascii_lowercase()).len());
+    match parse_internal_id(id)? {
+        InternalId::Claim(n) => Some((n, letters)),
+        InternalId::Plan => None,
+    }
+}
+
+/// True for any id that a reader never sees defined: `C7`, `C7b`, `T2` or `PT1`.
+fn is_internal(token: &str) -> bool {
+    parse_internal_id(token).is_some() || parse_claim_marker(token).is_some()
+}
+
 /// The words of `text`, in order, for finding ids.
 fn tokens(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -373,7 +412,7 @@ fn source_terms(
         .chain(quotes)
         .chain(titles)
         .flat_map(tokens)
-        .filter(|t| parse_internal_id(t).is_some())
+        .filter(|t| is_internal(t))
         .map(str::to_string)
         .collect()
 }
@@ -400,11 +439,11 @@ fn render_marker(
         if round && terms.contains(id) {
             return None;
         }
-        match parse_internal_id(id)? {
-            InternalId::Claim(n) => {
-                pairs.extend_from_slice(claim_pairs.get(n.checked_sub(1)?)?);
-            }
-            InternalId::Plan => plan_ids = true,
+        if let Some((n, letters)) = parse_claim_marker(id) {
+            pairs.extend(pick(claim_pairs.get(n.checked_sub(1)?)?, letters));
+        } else {
+            parse_internal_id(id)?;
+            plan_ids = true;
         }
     }
     cite_group(&pairs, labels).or_else(|| plan_ids.then(String::new))
@@ -474,7 +513,7 @@ fn close_gap<'a>(out: &mut String, rest: &'a str) -> &'a str {
 /// would break the sentence, so they are reported and not removed.
 fn leftover_ids(prose: &str, terms: &BTreeSet<String>) -> Vec<String> {
     let found: BTreeSet<&str> = tokens(prose)
-        .filter(|t| parse_internal_id(t).is_some() && !terms.contains(*t))
+        .filter(|t| is_internal(t) && !terms.contains(*t))
         .collect();
     found.into_iter().map(str::to_string).collect()
 }
@@ -837,6 +876,45 @@ mod tests {
         let (prose, leftover) = render_prose(raw, "T1 is short");
         assert_eq!(prose, "Relaxation time (T1) is short, says T1 work (Smith, 2021).");
         assert!(leftover.is_empty(), "{leftover:?}");
+    }
+
+    /// "The first system … " must not carry the papers of the other three.
+    #[test]
+    fn a_letter_cites_one_paper_of_a_claim() {
+        let m: BTreeMap<String, PaperMeta> = ["Yang", "Kim", "Li", "Mao"]
+            .iter()
+            .map(|name| (format!("arxiv:{name}"), meta(&[name], Some(2025))))
+            .collect();
+        let sources = ["arxiv:Yang", "arxiv:Kim", "arxiv:Yang", "arxiv:Li", "arxiv:Mao"];
+        for (marker, want) in [
+            ("[C1a]", "(Yang, 2025)"),
+            // A repeated source does not shift the letters.
+            ("[C1c]", "(Li, 2025)"),
+            ("[C1a, C1d]", "(Yang, 2025; Mao, 2025)"),
+            ("[C1ad]", "(Yang, 2025; Mao, 2025)"),
+            ("[C1]", "(Yang, 2025; Kim, 2025; Li, 2025; Mao, 2025)"),
+            // No paper has this letter, so the claim is cited as a whole.
+            ("[C1z]", "(Yang, 2025; Kim, 2025; Li, 2025; Mao, 2025)"),
+            ("[C1b, T2]", "(Kim, 2025)"),
+            ("[C2a]", "[C2a]"),
+        ] {
+            let mut art = artifact_with(vec![claim("one", &sources)], &format!("It holds {marker}."));
+            let leftover = apply_author_year_citations(&mut art, &m).leftover_ids;
+            let prose = art.narrative.split("\n\n## References").next().unwrap();
+            assert_eq!(prose, format!("It holds {want}."), "{marker}");
+            assert_eq!(leftover.is_empty(), marker != "[C2a]", "{marker}: {leftover:?}");
+        }
+    }
+
+    /// The quote of a paper that the sentence does not cite proves nothing about it.
+    #[test]
+    fn a_figure_is_looked_up_in_the_cited_paper_only() {
+        let mut one = claim("one", &["p1", "p2"]);
+        one.quotes[1].text = "It rose by 45.7 percent in all of the ten tests".into();
+        for (marker, marked) in [("[C1]", false), ("[C1b]", false), ("[C1a]", true)] {
+            let text = mark_unquoted_figures(&format!("It rose 45.7% {marker}."), &[one.clone()]);
+            assert_eq!(text.contains(UNQUOTED_FIGURE_MARK), marked, "{text}");
+        }
     }
 
     #[test]
