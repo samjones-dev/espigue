@@ -1336,6 +1336,11 @@ fn add_new(items: &mut Vec<String>, item: String) {
     }
 }
 
+/// How many sentences the running prose of `markdown` has.
+pub(crate) fn count_sentences(markdown: &str) -> usize {
+    prose_blocks(markdown).iter().map(|block| split_sentences(block).len()).sum()
+}
+
 /// Cut markdown into blocks of running prose, one string per paragraph or list
 /// item. Heading lines are dropped, list marks removed and soft line breaks
 /// joined, so no sentence can run across any of them.

@@ -3309,14 +3309,33 @@ mod tests {
         }
     }
 
+    /// Passes every sentence in the check of the finished text. No other call is
+    /// expected.
+    struct PassesTheProse;
+
+    #[async_trait::async_trait]
+    impl AgentExecutor for PassesTheProse {
+        async fn execute(
+            &self,
+            _: &base::identity::AgentId,
+            _: &str,
+            _: &str,
+            task: &str,
+        ) -> base::AlzinaResult<String> {
+            assert_eq!(task, "prose_check");
+            Ok("<r n=\"1\" shows=\"C1\" not=\"\">ok</r>".into())
+        }
+    }
+
     /// A question answered from three papers, with every stage already done, so
-    /// that a run goes straight to publishing and calls no model.
+    /// that a run goes straight to the check of the text and to publishing.
     async fn publish(pre_notices: PreNotices, synthesis: &str) -> ReviewResult {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("t.db");
         let mut cfg = crate::context::ContextConfig::new(&db, "unused".into());
         cfg.rerank_model = None;
-        let ctx = LitContext::open(cfg).await.unwrap();
+        let mut ctx = LitContext::open(cfg).await.unwrap();
+        ctx.executor = Arc::new(PassesTheProse);
         sqlx::query(
             "INSERT INTO papers (paper_id, source, title, url, authors, fetched_at) VALUES \
              ('local:Secret/a.pdf', 'local', 'a.pdf', '/Users/me/Secret/a.pdf', '[]', 'now'), \

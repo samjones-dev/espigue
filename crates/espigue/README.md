@@ -192,6 +192,15 @@ invented quote is passed off as real, however confident the generator sounds. It
 does not show that a quote supports its claim. (Quote verification runs in the `v2` / `v3` lit-review profiles,
 which are the defaults.)
 
+**The finished text is compared with the papers.** After the review is written, a
+model reads each section beside the text of the papers it cites. Papers that do not
+show the point leave the citation. A sentence that says something else than its
+papers is corrected or taken out, and a correction may not bring in a figure that
+its papers do not have. In a test on one question, blind readers found 74% of 271
+cited sentences fully supported before this step and 88% after it. The readers were
+models too, so take that as a sign and not as proof. The check covers sentences with
+a citation. The rest are the review's own words, and `review.md` says how many.
+
 On top of that floor sits quality tuning. Reviews are scored by an LLM judge
 against a calibrated, per-dimension rubric — grounding, citation faithfulness,
 disagreement coverage, and argument structure are graded separately rather than
@@ -209,7 +218,8 @@ the review grew from. The YAML holds everything behind the prose in machine-read
 - **`question`**, exactly as you asked it.
 - **`run`** — the run `id`, whether it was `degraded`, the `losses` and
   `notes` one by one, the `notice` that sums them up, the `espigue_version`, how many papers were
-  collected, and the `settings`.
+  collected, and the `settings`. `prose_check` lists every sentence that the check
+  below changed, with its text before and after and the reason.
 - **`models`** — `draft` writes the candidates and `merge` writes the final text.
 - **Claims**, each a structured record: an `id` (`C1`, `C2`), the claim and its author-year citation,
   the sources behind it, a `support_level` (converging / established / contested),
@@ -222,7 +232,7 @@ the review grew from. The YAML holds everything behind the prose in machine-read
   (a checked quote of 10 words or more), `short-quote` or `cited-only`. The prose
   marks a paper that is not `quoted` with †. It marks a sentence with ‡ when a
   figure in it is in none of the checked quotes that its claims have from the papers
-  it cites. A checked quote shows that the passage exists. It does not show that the claim reads it well.
+  it cites, or, when it has no citation, in no claim or checked quote at all. A checked quote shows that the passage exists. It does not show that the claim reads it well.
 - **The shape of the field** as first-class lists: `areas_of_agreement`,
   `areas_of_disagreement`, `uncertainties`, and `minority_reports` — not buried in
   prose.

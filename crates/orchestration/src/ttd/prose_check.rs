@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::ExpertResponse;
 use crate::executor::AgentExecutor;
 use crate::ttd::artifact::{Claim, SynthesisArtifact};
-use crate::ttd::citations::{claim_papers, figures, marker_ids, parse_claim_marker, pick};
+use crate::ttd::citations::{
+    claim_papers, figures, is_internal, marker_ids, parse_claim_marker, pick, source_terms, tokens,
+};
 use crate::ttd::engine::{split_sentences, strip_list_mark};
 use crate::ttd::prompts::lit_review::render_claim_with_papers;
 use crate::ttd::prompts::prose_check::render_prose_check;
@@ -126,6 +128,11 @@ pub async fn check_prose(
     }))
     .await?;
 
+    let known = Known {
+        claims: &synthesis.claims,
+        texts: &texts,
+        terms: source_terms(synthesis, &BTreeMap::new()),
+    };
     let mut done = ProseCheck::default();
     let mut failed = Vec::new();
     let mut out = String::with_capacity(narrative.len());
@@ -133,7 +140,7 @@ pub async fn check_prose(
         if verdicts.is_none() {
             failed.push(heading(section));
         }
-        apply(section, &verdicts.unwrap_or_default(), &synthesis.claims, &texts, &mut done, &mut out);
+        apply(section, &verdicts.unwrap_or_default(), &known, &mut done, &mut out);
     }
     Ok((out, done, failed))
 }
@@ -420,12 +427,19 @@ fn element(body: &str, name: &str) -> Option<String> {
     Some(inside.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+/// What a correction is held against.
+struct Known<'a> {
+    claims: &'a [Claim],
+    texts: &'a HashMap<&'a str, &'a ExpertResponse>,
+    /// Words of the papers that look like our ids: see [`source_terms`].
+    terms: BTreeSet<String>,
+}
+
 /// Write the section to `out` with its verdicts carried out, and count them.
 fn apply(
     section: &[Piece],
     verdicts: &BTreeMap<usize, Verdict>,
-    claims: &[Claim],
-    texts: &HashMap<&str, &ExpertResponse>,
+    known: &Known,
     done: &mut ProseCheck,
     out: &mut String,
 ) {
@@ -453,7 +467,7 @@ fn apply(
                 done.not_checked += 1;
                 before.clone()
             }
-            Some(verdict) => match settle(before, verdict, claims, texts) {
+            Some(verdict) => match settle(before, verdict, known) {
                 Settled::Holds => before.clone(),
                 Settled::Narrowed(text) => {
                     done.citations_narrowed += 1;
@@ -494,12 +508,8 @@ enum Settled {
     Doubtful,
 }
 
-fn settle(
-    before: &str,
-    verdict: &Verdict,
-    claims: &[Claim],
-    texts: &HashMap<&str, &ExpertResponse>,
-) -> Settled {
+fn settle(before: &str, verdict: &Verdict, known: &Known) -> Settled {
+    let Known { claims, texts, terms } = known;
     let Some(fix) = &verdict.fix else {
         let not: Vec<Cite> = verdict.not.iter().flat_map(|id| cites(id, claims)).collect();
         if cited_papers(before, claims).iter().all(|c| not.contains(c)) {
@@ -518,14 +528,20 @@ fn settle(
         return Settled::Corrected(String::new());
     }
     // A figure that is new must come from a paper the corrected sentence cites.
-    let plain = |text: &str| figures(&map_markers(text, |_| Some(String::new())));
-    let old = plain(before);
+    let words = |text: &str| map_markers(text, |_| Some(String::new()));
+    let (old_words, new_words) = (words(before), words(&fix));
+    // "Messages (C2) leak": a term from the paper that would be read as our id.
+    let ours = |t: &str| is_internal(t) && !terms.contains(t) && !tokens(&old_words).any(|o| o == t);
+    if tokens(&new_words).any(ours) {
+        return Settled::Doubtful;
+    }
+    let old = figures(&old_words);
     let held: BTreeSet<String> = cited
         .iter()
         .filter_map(|(claim, paper)| texts.get(claim_papers(&claims[*claim])[*paper]))
         .flat_map(|p| figures(&p.prose))
         .collect();
-    if plain(&fix).iter().any(|f| !old.contains(f) && !held.contains(f)) {
+    if figures(&new_words).iter().any(|f| !old.contains(f) && !held.contains(f)) {
         return Settled::Doubtful;
     }
     Settled::Corrected(fix)
@@ -726,6 +742,14 @@ mod tests {
             assert_eq!(text, "Memory is free [C2].");
             assert_eq!((done.doubtful.len(), done.corrected), (1, 0));
         }
+    }
+
+    #[tokio::test]
+    async fn a_term_of_the_paper_that_looks_like_our_id_does_not_come_in() {
+        let reply = "<r n=\"1\"><fix>Messages (C2) leak [C1a].</fix></r>";
+        let (text, done) = one("Memory leaks [C1a].", reply).await;
+        assert_eq!((text.as_str(), done.doubtful.len()), ("Memory leaks [C1a].", 1));
+        assert_eq!(one("Memory (C2) leaks [C1a].", reply).await.0, "Messages (C2) leak [C1a].");
     }
 
     #[tokio::test]

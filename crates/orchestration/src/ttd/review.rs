@@ -10,6 +10,7 @@ use crate::ttd::citations::{
     is_passage, is_quoted, parse_internal_id,
 };
 use crate::ttd::emit::{Reference, ReviewHeader};
+use crate::ttd::engine::count_sentences;
 use crate::ttd::prose_check::ProseCheck;
 
 /// Render the whole review.
@@ -252,6 +253,8 @@ fn trust_section(
         Some(n) => n.to_string(),
         None => "an unknown number".to_string(),
     };
+    let prose = synthesis.narrative.split("\n## References").next().unwrap_or_default();
+    let sentences = count_sentences(prose);
     let mut lines = vec![
         format!(
             "- A checked quote may not support its finding. The check shows only that a passage of \
@@ -272,11 +275,14 @@ fn trust_section(
         ),
         format!(
             "- {UNQUOTED_FIGURE_MARK} in the text: the sentence has a figure that is in none of \
-             the checked quotes for its findings from the papers it cites. Look it up before you use it."
+             the checked quotes for its findings from the papers it cites or, with no citation, in \
+             no finding at all. Look it up before you use it."
         ),
-        "- No mark in the text does not mean checked. A sentence with no citation was not checked \
-         at all, even if it has a figure."
-            .to_string(),
+        format!(
+            "- No mark in the text does not mean checked. {} of its {sentences} sentences name no \
+             paper: they are the review's own words, and only their figures were looked up.",
+            sentences.saturating_sub(synthesis.narrative_statements.len()),
+        ),
         format!(
             "- Papers: {collected} found in all searches, {cited} of them cited. Of those {cited}, \
              the run had the full text of {full} and only the abstract of {abstracts}.{unknown}"
@@ -429,7 +435,7 @@ mod tests {
             "## How far to trust this review\n\n- A checked quote may not support its finding.",
             "Findings with a checked quote: 1 of 2.",
             "Finding 2 has none.",
-            "No mark in the text does not mean checked. A sentence with no citation",
+            "sentences name no paper: they are the review's own words",
             "Citations with a checked quote: 1 of 3.",
             "Papers: 40 found in all searches, 2 of them cited. Of those 2, the run had the full text \
              of 1 and only the abstract of 1.",
