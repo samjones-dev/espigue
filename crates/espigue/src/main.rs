@@ -77,7 +77,7 @@ struct Cli {
     #[arg(long, default_value = espigue::pipeline::DEFAULT_MODEL)]
     model: String,
 
-    /// Stage-2 merger model slug for v2/v3 profiles (Opus, OpenRouter-shaped).
+    /// Model that merges the findings and writes the review, for v2/v3 profiles
     #[arg(long, default_value = DEFAULT_MERGER_MODEL)]
     merger_model: String,
 

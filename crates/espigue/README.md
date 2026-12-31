@@ -42,13 +42,10 @@ trustworthy](#why-the-output-is-trustworthy)).
 Five more complete, unedited reviews — a small knowledge base on multi-agent LLM
 systems — are in [`examples/reviews/`](../../examples/reviews/).
 
-espigue has been evaluated end-to-end with **Haiku 4.5 driving the expert draft
-swarm and a single Opus 4.8 call to merge**. The surprising result is how much of
-this quality holds when the bulk of the reasoning runs on Haiku, with just one
-stronger-model call to fuse the drafts. The defaults are now Haiku 5.5 for the
-drafts and Opus 5.6 for the merge, which have not had that evaluation yet; pass
-`--model anthropic/claude-haiku-4.5 --merger-model anthropic/claude-opus-4.8` to
-reproduce the tested setup.
+By default Claude Haiku 5.5 does the bulk of the reasoning, and Claude Opus 5.6
+merges the findings and writes the text. The example reviews above were made by an
+earlier version with older models. Reviews are now shorter and more direct, and put
+the text before the notes on how far to trust it.
 
 ## Quickstart
 
@@ -149,9 +146,12 @@ Three stages, one command:
    retriever pulls fresh evidence for each gap, and the draft is rewritten to close
    them. A hard validity gate culls any draft that drifts from its sources. The
    fittest survivor moves on.
-3. **Merge.** A stronger model fuses the surviving drafts into a single review that
-   surfaces the field's disagreements and open questions instead of smoothing them
-   into false consensus, with author-year citations and a bibliography.
+3. **Merge.** A stronger model fuses the surviving drafts into one set of findings,
+   which keeps the field's disagreements and open questions instead of smoothing them
+   into false consensus.
+4. **Write.** The same model writes the review from those findings in one call. A
+   check then compares each cited sentence with its papers. The review comes with
+   author-year citations and a bibliography.
 
 Choose the depth with `--profile`: `v1`/`delphi` (concise), `v2`/`lit-review`, or
 `v3`/`lit-review-long` (the long-form, sectioned format shown above).
@@ -169,7 +169,7 @@ an essay:
 - Each round of *identify a gap → retrieve evidence → rewrite* is the **variation**
   that makes the next generation fitter than the last.
 
-What you read is the fittest survivor of that process, fused into final form —
+The findings you read about are the fittest survivors of that process, fused —
 bred against grounding, not sampled once and hoped over. (One honest caveat: the
 drafts evolve independently, with no crossover between them, so this is
 population-based refinement under selection, not a genetic algorithm. The useful
@@ -221,7 +221,8 @@ the review grew from. The YAML holds everything behind the prose in machine-read
   `notes` one by one, the `notice` that sums them up, the `espigue_version`, how many papers were
   collected, and the `settings`. `prose_check` lists every sentence that the check
   below changed, with its text before and after and the reason.
-- **`models`** — `draft` writes the candidates and `merge` writes the final text.
+- **`models`** — `draft` writes the candidates and checks the text. `merge` merges
+  the findings and writes the text.
 - **Claims**, each a structured record: an `id` (`C1`, `C2`), the claim and its author-year citation,
   the sources behind it, a `support_level` (converging / established / contested),
   an `evidence_grade`, the `method` the evidence came from, the `year`, and a
@@ -295,7 +296,7 @@ converge on a verified synthesis rather than a single confident summary.
 | `--scope` | `corpus+web` | `corpus-only` to cite only ingested docs |
 | `--seed-papers` | — | Comma-separated arXiv/DOI/S2 ids to seed the panel |
 | `--model` | `anthropic/claude-haiku-5.5` | Generation model for the draft stages |
-| `--merger-model` | `anthropic/claude-opus-5.6` | Stage-2 merge model |
+| `--merger-model` | `anthropic/claude-opus-5.6` | Model that merges the findings and writes the review |
 | `--no-rerank` | off | Keep pure RRF order (skip the cross-encoder) |
 | `--top-k` | engine default | Sources retrieved per lane |
 | `--out` | `.` | Output directory for `review.md`, `synthesis.yaml` and `graph.md` |
