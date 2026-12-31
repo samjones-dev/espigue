@@ -767,7 +767,7 @@ pub(crate) fn build_graph_evidence_with_sections(
         let Some((_, prose)) = panel_prose.iter().find(|(id, _)| id.as_str() == *src) else {
             continue;
         };
-        let sections = crate::ttd::plan::split_sections(prose);
+        let sections = split_sections(prose);
         let mut included: Vec<String> = Vec::new();
         for (heading, body) in &sections {
             if included.len() >= MAX_SECTIONS_PER_SOURCE {
@@ -793,6 +793,21 @@ pub(crate) fn build_graph_evidence_with_sections(
         }
     }
     out
+}
+
+/// Split a sectioned document into `(heading, body)` pairs on
+/// markdown `## ` headings. Text before the first heading is ignored.
+pub(crate) fn split_sections(text: &str) -> Vec<(String, String)> {
+    let mut sections: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        if let Some(heading) = line.strip_prefix("## ") {
+            sections.push((heading.trim().to_string(), String::new()));
+        } else if let Some((_, body)) = sections.last_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    sections
 }
 
 /// Ceiling fix (bench run 4): quote evidence for candidate-cited sources with
@@ -1887,7 +1902,7 @@ pub(crate) fn extract_xml_block(output: &str, tag: &str) -> Option<String> {
 /// `Err`, never a bare `Vec`). A gap is valid iff it has a non-empty
 /// `<description>`; `<query>` defaults to the description when absent.
 ///
-/// Canonical copy for all three stages — narrative.rs and graph.rs import it
+/// Canonical copy for both stages — graph.rs imports it
 /// from here, so the parse behaviour cannot drift between stages.
 pub(crate) fn parse_gaps_xml(output: &str) -> Result<Vec<IdentifiedGap>, TtdError> {
     let xml_block = match extract_xml_block(output, "gaps") {
@@ -1968,7 +1983,7 @@ pub(crate) fn parse_gaps_xml(output: &str) -> Result<Vec<IdentifiedGap>, TtdErro
 /// WR-08: delegates to the single canonical parser
 /// `fitness::parse_fitness_response`. This carries the empty/whitespace → `None`
 /// abstain (WR-03) and the integer CLAMP to `[1,5]` (CR-03). One source of truth
-/// across all three stages.
+/// across both stages.
 pub(crate) fn parse_fitness_score(output: &str) -> Option<u8> {
     crate::ttd::fitness::parse_fitness_response(output).score
 }
@@ -2557,6 +2572,14 @@ mod tests {
                 "description must equal query for heuristic gaps"
             );
         }
+    }
+
+    /// Text before the first heading is left out, and a deeper heading is body text.
+    #[test]
+    fn split_sections_pairs_headings_with_their_text() {
+        let sections = split_sections("Lead.\n## Abstract \nShort.\n### Part\n## Method\n");
+        let want = [("Abstract", "Short.\n### Part\n"), ("Method", "")];
+        assert_eq!(sections, want.map(|(h, b)| (h.to_string(), b.to_string())));
     }
 
     // ── Test 5: parse_synthesis_xml round-trip ────────────────────────────────

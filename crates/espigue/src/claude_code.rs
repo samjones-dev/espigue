@@ -103,6 +103,10 @@ impl ClaudeCodeExecutor {
     }
 
     async fn attempt(&self, system: &str, prompt: &str, model: &str, task: &str) -> Result<String, Failure> {
+        // At its start the CLI lists every file under its folder. In the shared temp
+        // folder that took 14 seconds of processor time for each call, and 0.4 here.
+        let folder = tempfile::tempdir()
+            .map_err(|e| Failure::fatal(format!("cannot make a folder for the call: {e}")))?;
         let mut cmd = Command::new(&self.program);
         cmd.args(["-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence"])
             .args(["--setting-sources", "", "--tools", ""])
@@ -110,7 +114,7 @@ impl ClaudeCodeExecutor {
             // carry the error codes that `account_refused` reads.
             .args(["--output-format", "stream-json", "--verbose", "--effort", EFFORT])
             .args(["--model", model, "--system-prompt", system])
-            .current_dir(std::env::temp_dir())
+            .current_dir(folder.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -344,6 +348,19 @@ mod tests {
         exec.execute(&AgentId::new("t"), prompt, HAIKU, "test")
             .await
             .map_err(|e| e.to_string())
+    }
+
+    #[tokio::test]
+    async fn each_call_runs_in_an_empty_folder_that_goes_away() {
+        let (dir, exec) = fake(
+            r#"cat >/dev/null; ls -A | wc -l >> "$(dirname "$0")/seen"; pwd >> "$(dirname "$0")/seen"
+echo '{"type":"result","is_error":false,"stop_reason":"end_turn","result":"ok"}'"#,
+        );
+        run(&exec, "p").await.unwrap();
+        let seen = std::fs::read_to_string(dir.path().join("seen")).unwrap();
+        let (files, folder) = seen.trim().split_once('\n').unwrap();
+        assert_eq!(files.trim(), "0");
+        assert!(!std::path::Path::new(folder).exists(), "{folder}");
     }
 
     #[tokio::test]

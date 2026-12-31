@@ -88,15 +88,6 @@ async fn await_promotions(handles: Vec<tokio::task::JoinHandle<()>>, run_id: &st
     );
 }
 
-/// Plan tournament (long-form bookends). Unset → enabled; `0`/`false`/`no`/`off`
-/// disables and restores the plan-less narrative path.
-fn plan_tournament_enabled() -> bool {
-    std::env::var("ALZINA_TTD_PLAN_TOURNAMENT")
-        .ok()
-        .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
-        .unwrap_or(true)
-}
-
 /// Lever B: cross-encoder reranker toggle. Unset → enabled (when a reranker is
 /// configured); `0`/`false`/`no`/`off` keeps pure RRF order.
 fn rerank_enabled() -> bool {
@@ -2770,13 +2761,6 @@ async fn run_engine_and_finish(
         None => config,
     };
 
-    let config = if plan_tournament_enabled() {
-        tracing::info!(run_id = %run_id, "plan tournament ENABLED (PlanMode::Tournament)");
-        config.with_plan_tournament()
-    } else {
-        config
-    };
-
     let config = config.with_prose_check();
 
     let engine_run_start = std::time::Instant::now();
@@ -4076,6 +4060,7 @@ mod tests {
                     self.0.lock().unwrap().push(instruction.to_string());
                     "<graph/>"
                 }
+                "write_review" => "A claim [C1].",
                 _ => "<fitness_evaluation><score>4</score><rationale>r</rationale></fitness_evaluation>",
             }
             .to_string())
@@ -4409,7 +4394,7 @@ mod tests {
                         <claim id=\"C1\"><text>Permafrost thaw releases methane under warming.</text>\
                         <sources><source id=\"local:thaw.md\"/></sources>\
                         <quotes><quote source=\"local:thaw.md\">Not in the file.</quote></quotes></claim></claims></synthesis>".into(),
-                    t if t.starts_with("narrative") => "Thaw releases methane [C1].".into(),
+                    "write_review" => "Thaw releases methane [C1].".into(),
                     _ => "<fitness_evaluation><score>4</score></fitness_evaluation>".into(),
                 })
             }

@@ -1,9 +1,7 @@
 //! Retrieval seam for the TTD denoise loop.
 //!
 //! The `Retriever` trait abstracts the per-gap query → dedup-by-source_id
-//! result contract. Stage 3 (narrative) uses `NoopRetriever` — it has no
-//! retrieval step (gaps are checked against the fixed synthesis, not the lit
-//! store).
+//! result contract. Stage 3 (the writer) has no retrieval step.
 //!
 //! ## Backend decision (23-BACKEND-DECISION.md)
 //!
@@ -76,7 +74,7 @@ type SearchCallback = Box<
 
 /// Per-gap query → deduped results retrieval contract.
 ///
-/// Injected into `TtdMachine<A>`. Stage 3 receives `NoopRetriever`.
+/// Injected into `TtdMachine<A>`. Stage 3 (the writer) has no retriever.
 /// Stages 1 and 2 receive the `LitRetriever` (lit-store wrapper).
 #[async_trait]
 pub trait Retriever: Send + Sync {
@@ -95,11 +93,7 @@ pub trait Retriever: Send + Sync {
 
 // ── NoopRetriever ─────────────────────────────────────────────────────────────
 
-/// Always returns empty — used for Stage 3 (narrative) which has no retrieval.
-///
-/// Stage 3 gaps are checked against the fixed synthesis artifact, not the
-/// lit store. The `NoopRetriever` keeps `TtdMachine<A>` interface uniform
-/// across all three stages (CONTEXT Open Question 3, resolved).
+/// Always returns empty — the default when no retriever is injected.
 pub struct NoopRetriever;
 
 #[async_trait]

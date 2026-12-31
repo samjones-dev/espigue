@@ -1,13 +1,13 @@
 //! TTD engine: top-level Sequential(Stage1, Stage2, Stage3) entry point.
 //!
-//! Wires the three `TtdMachine` instances in the order prescribed by
+//! Wires two `TtdMachine` instances and the writer. Stages 1 and 2 follow
 //! `consensus/src/consensus/diffusion/runner.py:228-448`:
 //!
 //! ```text
 //! graph = TtdMachine<ArgumentationGraph>::run(expert_responses)
 //! synthesis = TtdMachine<SynthesisArtifact>::run(expert_responses, graph)
 //!           + post_process_synthesis(synthesis, panel, executor)
-//! narrative = TtdMachine<String>::run([synthesis])
+//! narrative = write_review(synthesis)
 //! synthesis.narrative = narrative
 //! synthesis.narrative_statements = parse_narrative_statements(narrative, synthesis)
 //! emit SynthesisArtifact
@@ -17,8 +17,8 @@
 //!
 //! - Stage 1 output (`ArgumentationGraph`) is injected into Stage 2's
 //!   `SynthesisDraftGen` (`use_graph_draft=True` default — synthesis_tasks.py:131-133).
-//! - Stage 2 output (`SynthesisArtifact`) is passed as the input to Stage 3 via
-//!   the `NarrativeDraftGen.synthesis` field. Stage 3 `inputs` slice is ignored.
+//! - Stage 2 output (`SynthesisArtifact`) is passed to
+//!   `write_review`, which writes the review in one model call.
 //! - Stage 3 output (narrative `String`) populates `synthesis.narrative`.
 //!
 //! ## Emit
@@ -46,6 +46,7 @@ use crate::ttd::emit::{TtdEmitRecord, emit_synthesis_stamped};
 use crate::ttd::evidence::{dump_dir, dump_synthesis, dump_text, log_evidence, CountedGapResolve};
 use crate::ttd::mod_types::TtdError;
 use crate::ttd::post_process::post_process_synthesis_with_graph;
+use crate::ttd::prompts::writer::WRITER_PROMPT_VERSION;
 use crate::ttd::prose_check::{ProseCheck, check_prose};
 use crate::ttd::retrieval::{ArcRetriever, NoopRetriever, RetrievalPolicy, Retriever};
 use crate::ttd::term_sheet::{is_valid_source_id, PromptProfile};
@@ -55,10 +56,8 @@ use crate::ttd::term_sheet::{is_valid_source_id, PromptProfile};
 /// into the final synthesis — the hard step — so it is pinned to Opus while the
 /// cheap drafts stay on the configured stage model (Sam, 2026-06-14).
 const MERGER_MODEL_V2: &str = "claude-opus-5-6";
+use crate::ttd::writer::write_review;
 use search::bib_store::{BibliographyStore, NoopBibliographyStore};
-use crate::ttd::stages::narrative::{
-    NarrativeCritique, NarrativeDraftGen, NarrativeEvalFitness, NarrativeMerger, NarrativeRefine,
-};
 use crate::ttd::stages::synthesis::{
     SynthesisDraftGen, SynthesisEvalFitness, SynthesisGapIdentify, SynthesisGapResolve,
     SynthesisMerger,
@@ -109,8 +108,7 @@ pub trait PanelRefresher: Send + Sync {
 ///   saved it may have used another rule, and the stored texts may have changed.
 /// - `synthesis`: skips the stage-2 panel refresh, Stage 2, the F14 logging
 ///   block, and post-process.
-/// - `narrative`: skips the plan tournament (the plan only feeds Stage 3)
-///   and Stage 3.
+/// - `narrative`: skips Stage 3.
 ///
 /// Item B4 builds this from `CheckpointStore::load_stage` payloads.
 #[derive(Clone, Default)]
@@ -170,8 +168,7 @@ pub struct EngineConfig {
     pub run_id: String,
     /// Lit-store retriever for Stage 1 (graph) gap filling — `RetrievalPolicy::Live`.
     /// Runs the full three-lane fusion: arxiv + S2 + internal hybrid store.
-    /// Stage 3 (narrative) always uses `NoopRetriever` — no retrieval by design
-    /// (DISP-02, D-04). Defaults to `Arc::new(NoopRetriever)` so existing test
+    /// Stage 3 (narrative) does no retrieval (DISP-02, D-04). Defaults to `Arc::new(NoopRetriever)` so existing test
     /// callers and `run_engine` keep current behaviour (reproduction path green).
     /// Set via `with_retriever` (sets both retrievers) or `with_stage_retrievers`
     /// (sets them independently) at the dispatch boundary.
@@ -309,7 +306,7 @@ impl EngineConfig {
     /// Set the research question text, verbatim from the caller.
     ///
     /// Threaded (via `ttd_config.question`) into every v2/v3 prompt that
-    /// carries a "## Research question" slot and into the plan tournament.
+    /// carries a "## Research question" slot and into the writer's prompt.
     /// Unset (empty) keeps each call site on its previous placeholder string —
     /// byte-identical to pre-question behaviour.
     pub fn with_question(mut self, question: impl Into<String>) -> Self {
@@ -324,8 +321,7 @@ impl EngineConfig {
     /// behaviour — both stages retrieve through the same stub, so all pre-existing
     /// `injected_retriever_fires_bib_write` and similar tests pass unmodified.
     ///
-    /// Stage 3 (narrative) always uses `NoopRetriever` regardless of this setting
-    /// (DISP-02, D-04: narrative has no retrieval step by design).
+    /// Stage 3 (narrative) has no retrieval step by design (DISP-02, D-04).
     ///
     /// Use `with_stage_retrievers` at the dispatch boundary to supply separate
     /// Live / LocalOnly retrievers as required by A3 stage-scoped policy.
@@ -342,7 +338,7 @@ impl EngineConfig {
     /// - `local` → Stage 2 (synthesis) gap filling (`RetrievalPolicy::LocalOnly`):
     ///   internal lane only; live search lanes scoped out by policy.
     ///
-    /// Stage 3 (narrative) always uses `NoopRetriever` — unchanged.
+    /// Stage 3 (narrative) does no retrieval.
     pub fn with_stage_retrievers(mut self, live: Arc<dyn Retriever>, local: Arc<dyn Retriever>) -> Self {
         self.retriever = live;
         self.retriever_local = local;
@@ -374,19 +370,6 @@ impl EngineConfig {
                 self.ttd_config.max_stage_seconds = crate::ttd::config::V3_MAX_STAGE_SECONDS;
             }
         }
-        self
-    }
-
-    /// Enable the rubric-encoding plan tournament (rubric-encoding Phase 1,
-    /// W-e714abb4). Sets `ttd_config.plan_mode = Tournament` so the engine runs
-    /// the `ReviewPlan` tournament between Stage 2 and Stage 3 and threads the
-    /// winning plan (archetype + sections) into the narrative.
-    ///
-    /// Opt-in only — `EngineConfig::new` keeps `PlanMode::Disabled` so every
-    /// pre-Phase-1 path stays byte-identical. C-N5 vacuous-plan gate must pass
-    /// before this is enabled in production (closed 2026-06-13).
-    pub fn with_plan_tournament(mut self) -> Self {
-        self.ttd_config = self.ttd_config.with_plan_tournament();
         self
     }
 
@@ -427,10 +410,10 @@ pub struct EngineResult {
 /// 1. Stage 1: `TtdMachine<ArgumentationGraph>::run(panel)` → `ArgumentationGraph`
 /// 2. Stage 2: `TtdMachine<SynthesisArtifact>::run(panel, graph)` → `SynthesisArtifact`
 ///             + `post_process_synthesis(synthesis, panel, executor)`
-/// 3. Stage 3: `TtdMachine<String>::run([synthesis])` → `narrative: String`
+/// 3. Stage 3: `write_review(synthesis)` → `narrative: String`
 ///             → `synthesis.narrative = narrative`
 ///             → `synthesis.narrative_statements = parse_narrative_statements(narrative)`
-/// 4. Emit: `emit_synthesis_stamped(synthesis, model, "v1/narrative")` → YAML + record
+/// 4. Emit: `emit_synthesis_stamped(synthesis, model, WRITER_PROMPT_VERSION)` → YAML + record
 pub async fn run_engine(
     panel: &[ExpertResponse],
     config: &EngineConfig,
@@ -748,93 +731,51 @@ pub async fn run_engine_with_bib(
         "ttd_perf: papers that no claim cites"
     );
 
-    // ── Plan tournament (rubric-encoding Phase 1, W-e714abb4) ────────────────
-    // Runs between Stage 2 and Stage 3 when opted in via `plan_mode`. The five
-    // trajectories then all develop under the single winning plan (shape b).
-    // v2/v3 profiles only — v1 prompts never consume a plan. Graceful
-    // degradation: a failed tournament logs and Stage 3 proceeds plan-free —
-    // it NEVER kills the run.
-    // B2 resume: the plan only feeds Stage 3, so a restored narrative makes
-    // the tournament dead work — skip it.
-    let plan: Option<Arc<crate::ttd::plan::ReviewPlan>> = if config.resume.narrative.is_none()
-        && config.ttd_config.plan_mode
-        != crate::ttd::plan::PlanMode::Disabled
-        && matches!(
-            config.profile,
-            PromptProfile::V2LitReview | PromptProfile::V3LitReviewLong
-        ) {
-        let n_drafts = match config.ttd_config.plan_mode {
-            crate::ttd::plan::PlanMode::Tournament => crate::ttd::plan::PLAN_TOURNAMENT_DRAFTS,
-            _ => 1, // SinglePlanner (Disabled is excluded by the guard above)
-        };
-        let tournament_start = std::time::Instant::now();
-        match crate::ttd::plan::run_plan_tournament(
-            &synthesis,
-            &executor,
-            agent_id,
-            model,
-            config.profile.narrative_shape(),
-            n_drafts,
-            &config.ttd_config.question,
-        )
-        .await
-        {
-            Ok(outcome) => {
-                tracing::info!(
-                    target: "ttd_perf",
-                    run_id = %config.run_id,
-                    duration_ms = tournament_start.elapsed().as_millis() as u64,
-                    calls_used = outcome.calls_used,
-                    winner_valid = outcome.winner_valid,
-                    archetype = outcome.winner.archetype.as_str(),
-                    "ttd_perf: plan tournament complete"
-                );
-                Some(Arc::new(outcome.winner))
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target: "ttd_plan",
-                    run_id = %config.run_id,
-                    error = %e,
-                    "plan tournament failed — Stage 3 proceeds plan-free (graceful degradation)"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let checks = config.ttd_config.check_prose && config.profile != PromptProfile::V1Delphi;
 
     // ── Stage 3: Narrative generation ────────────────────────────────────────
-    // B2 resume seam: a restored narrative checkpoint skips Stage 3 (and the
-    // plan tournament above — the plan only feeds Stage 3). Everything after
-    // (narrative wiring, identity stamps, emit) runs unchanged in all cases.
+    // B2 resume seam: a restored narrative checkpoint skips Stage 3.
+    // Everything after (narrative wiring, identity stamps, emit) runs unchanged
+    // in all cases.
+    // The writer reads the titles of the cited papers, and the check their text.
+    let papers = if checks || config.resume.narrative.is_none() {
+        cited_texts(config, &synthesis, stage2_panel).await
+    } else {
+        Vec::new()
+    };
     let narrative = if let Some(n) = config.resume.narrative.clone() {
         tracing::info!(
             run_id = %config.run_id,
-            "checkpoint resume: stage 3 (narrative) restored from checkpoint — skipping plan tournament and narrative machine"
+            "checkpoint resume: stage 3 (narrative) restored from checkpoint — skipping the writer"
         );
         n
     } else {
-        // Run TtdMachine<String> from the Stage-2 synthesis.
-        // Input: [synthesis] — Stage 3 ignores the `inputs` slice; the synthesis
-        // is injected into NarrativeDraftGen at construction time.
-        // NoopRetriever: Stage 3 has no retrieval (RESEARCH Pattern 5).
-        let stage3_machine = build_narrative_machine(
-            agent_id, model, &config.ttd_config, executor.clone(), synthesis.clone(),
-            Arc::clone(&bib_store), &config.run_id, config.profile,
-            plan, // rubric-encoding Phase 1: None ⇒ byte-identical pre-plan behaviour
-        )?;
-        let stage3_start = std::time::Instant::now();
-        let narrative = stage3_machine.run(panel).await?;
+        // The same choice as for the synthesis merger: v1 keeps the stage model.
+        let writer: &str = match config.profile {
+            PromptProfile::V2LitReview | PromptProfile::V3LitReviewLong => {
+                config.merger_model.as_deref().unwrap_or(MERGER_MODEL_V2)
+            }
+            PromptProfile::V1Delphi => model,
+        };
+        let write_start = std::time::Instant::now();
+        let narrative = write_review(
+            &config.ttd_config.question,
+            &synthesis,
+            &papers,
+            config.profile.narrative_shape(),
+            &executor,
+            agent_id,
+            writer,
+        )
+        .await?;
         tracing::info!(
             target: "ttd_perf",
             run_id = %config.run_id,
-            duration_ms = stage3_start.elapsed().as_millis() as u64,
-            "ttd_perf: stage 3 (narrative) complete"
+            duration_ms = write_start.elapsed().as_millis() as u64,
+            words = narrative.split_whitespace().count(),
+            model = writer,
+            "ttd_perf: stage 3 (narrative) written in one call"
         );
-
-        // B2 checkpoint seam: save AFTER the stage-3 machine returns.
         save_checkpoint(config, "narrative", &narrative).await;
         narrative
     };
@@ -847,9 +788,7 @@ pub async fn run_engine_with_bib(
     // ── Check the prose against the papers ───────────────────────────────────
     // After the checkpoint, so that a run that stops here resumes with the text
     // as it was written and checks it again.
-    let checks = config.ttd_config.check_prose && config.profile != PromptProfile::V1Delphi;
     let (narrative, prose_check) = if checks {
-        let papers = cited_texts(config, &synthesis, stage2_panel).await;
         let check_start = std::time::Instant::now();
         let (narrative, done, failed) =
             check_prose(&narrative, &synthesis, &papers, &executor, agent_id, model).await;
@@ -891,7 +830,9 @@ pub async fn run_engine_with_bib(
     // Stamp provenance at the merge boundary (generated_at, code_version).
     // Returns the final synthesis with updated provenance + YAML + governance record.
     let (final_synthesis, emit_record) = emit_synthesis_stamped(
-        synthesis, model, config.profile.narrative_prompt_version(),
+        synthesis,
+        model,
+        WRITER_PROMPT_VERSION,
     )?;
 
     let yaml = emit_record.yaml.clone();
@@ -951,7 +892,7 @@ async fn cited_texts(
                 }
                 return papers;
             }
-            Err(e) => tracing::warn!(run_id = %config.run_id, error = %e, "prose check: store read failed"),
+            Err(e) => tracing::warn!(run_id = %config.run_id, error = %e, "cited papers: store read failed"),
         }
     }
     panel.to_vec()
@@ -1071,14 +1012,8 @@ fn build_graph_machine(
         "ttd_perf: building stage 1 (graph) machine with policy"
     );
 
-    // Phase P: resolve_without_retrieval is a Stage-3-only escape hatch. Stage 1's
-    // retrieval is real, so its empty-retrieved guard is genuine consensus
-    // reproduction — force the flag off here regardless of the base config.
-    let mut stage_config = config.clone();
-    stage_config.resolve_without_retrieval = false;
-
     Ok(TtdMachine {
-        config: stage_config,
+        config: config.clone(),
         draft_gen: Arc::new(
             GraphDraftGen::new(agent_id, model, profile.graph_prompt_version())
                 .with_profile(profile),
@@ -1145,14 +1080,8 @@ fn build_synthesis_machine(
         "ttd_perf: building stage 2 (synthesis) machine with policy"
     );
 
-    // Phase P: Stage 2's retrieval is real (LocalOnly) — force the
-    // resolve_without_retrieval escape hatch off; its empty-retrieved guard is
-    // genuine consensus reproduction (Stage-3-only flag).
-    let mut stage_config = config.clone();
-    stage_config.resolve_without_retrieval = false;
-
     Ok(TtdMachine {
-        config: stage_config,
+        config: config.clone(),
         draft_gen: Arc::new(
             SynthesisDraftGen::new(
                 agent_id,
@@ -1197,62 +1126,6 @@ fn build_synthesis_machine(
         bib_store,
         run_id: run_id.to_string(), // CR-01: from EngineConfig.run_id (weave/session id)
         stage_label: "synthesis".to_string(),
-    })
-}
-
-/// Build the Stage-3 narrative `TtdMachine<String>`.
-///
-/// `profile` threads the v2 lit-review prompts into each narrative stage struct.
-/// V1Delphi (default) is byte-identical to pre-B2 behaviour.
-///
-/// `plan` (rubric-encoding Phase 1, W-e714abb4) threads the tournament-winning
-/// `ReviewPlan` into the four plan-aware stage structs (draft, refine, merge,
-/// fitness). `NarrativeCritique` is plan-free by design — gaps are judged
-/// against the fixed synthesis, not the plan. `None` ⇒ every prompt and the
-/// weight table are byte-identical to the plan-free path.
-fn build_narrative_machine(
-    agent_id: &str,
-    model: &str,
-    config: &TtdConfig,
-    executor: Arc<dyn AgentExecutor>,
-    synthesis: SynthesisArtifact,
-    bib_store: Arc<dyn BibliographyStore>,
-    run_id: &str,
-    profile: PromptProfile,
-    plan: Option<Arc<crate::ttd::plan::ReviewPlan>>,
-) -> Result<TtdMachine<String>, TtdError> {
-    Ok(TtdMachine {
-        config: config.clone(),
-        draft_gen: Arc::new(
-            NarrativeDraftGen::new(agent_id, model, synthesis.clone())
-                .with_profile(profile)
-                .with_plan(plan.clone()),
-        ),
-        gap_identify: Box::new(
-            NarrativeCritique::new(agent_id, model, synthesis.clone())
-                .with_profile(profile),
-        ),
-        gap_resolve: Box::new(
-            NarrativeRefine::new(agent_id, model, synthesis.clone())
-                .with_profile(profile)
-                .with_plan(plan.clone()),
-        ),
-        eval_fitness: Some(Box::new(
-            NarrativeEvalFitness::new(agent_id, model)
-                .with_profile(profile)
-                .with_plan(plan.clone())
-                .with_synthesis(synthesis.clone()),
-        )),
-        merger: Box::new(
-            NarrativeMerger::new(agent_id, model, synthesis)
-                .with_profile(profile)
-                .with_plan(plan),
-        ),
-        retriever: Box::new(NoopRetriever), // Stage 3 always uses NoopRetriever
-        executor,
-        bib_store,
-        run_id: run_id.to_string(), // CR-01: from EngineConfig.run_id (weave/session id)
-        stage_label: "narrative".to_string(),
     })
 }
 
@@ -1461,7 +1334,6 @@ mod tests {
     use crate::ttd::artifact::{Claim, SynthesisArtifact, SCHEMA_VERSION};
     use crate::ttd::emit::TtdStage;
     use crate::ttd::mod_types::TtdError;
-    use crate::ttd::prompts::narrative::NARRATIVE_PROMPT_VERSION;
     use crate::ttd::retrieval::Retriever;
     use crate::ttd::stages::RetrievedContext;
 
@@ -1567,118 +1439,6 @@ mod tests {
         );
     }
 
-    /// DISP-02: build_narrative_machine still constructs NoopRetriever — Stage 3
-    /// must never consume the injected retriever.
-    ///
-    /// Directly inspects the builder output by calling it and verifying that
-    /// the narrative machine's retriever returns empty for a test query.
-    ///
-    /// Note: This test calls the builder directly via the public interface
-    /// (run_engine_with_bib doesn't expose the internal machine). We prove the
-    /// invariant by checking that Stage 3 never causes bib_store writes — with
-    /// OneSourceRetriever injected on Stage 1 + 2, bib calls come from those
-    /// stages only. Since N=1,S=1 and gaps fire on Stage 1 + 2, we get exactly
-    /// 2 bib calls (one per stage per step). If Stage 3 also used the retriever
-    /// we'd see a third.
-    ///
-    /// A focused unit test on build_narrative_machine NoopRetriever is below.
-    #[tokio::test]
-    async fn narrative_stage_uses_noop_not_injected_retriever() {
-        // Directly construct the narrative machine via build_narrative_machine
-        // and verify its retriever is a NoopRetriever by probing it.
-        use crate::ttd::artifact::SynthesisArtifact;
-
-        let _synthesis = SynthesisArtifact::new(
-            "s", "r", "q", "google/gemini-2.5-flash", "v1/synthesis",
-        );
-
-        // Construct the narrative machine — the builder should use NoopRetriever.
-        // We can't inspect the retriever field directly (it's Box<dyn Retriever>),
-        // so we probe via the machine's behaviour: NoopRetriever.retrieve returns
-        // empty; a hypothetical ArcRetriever(OneSourceRetriever) would return non-empty.
-        // The machine is accessed through build_narrative_machine which is private —
-        // so test via run_engine_with_bib with N=1,S=1 and a retriever-call counter.
-        let executor: Arc<dyn AgentExecutor> = Arc::new(ThreeStageStubExecutor);
-
-        // A retriever that counts calls
-        struct CountingRetriever { calls: Arc<AtomicUsize> }
-        #[async_trait]
-        impl Retriever for CountingRetriever {
-            async fn retrieve(
-                &self,
-                _query: &str,
-                _top_k: usize,
-            ) -> Result<Vec<RetrievedContext>, TtdError> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(vec![RetrievedContext {
-                    source_id: "arxiv:counting".to_string(),
-                    content: "content".to_string(),
-                    section: None,
-                }])
-            }
-        }
-
-        let retriever_calls = Arc::new(AtomicUsize::new(0));
-        let counting = Arc::new(CountingRetriever { calls: retriever_calls.clone() });
-
-        let config = EngineConfig::new(
-            "test-agent", "google/gemini-2.5-flash", "study-001", "round-1", "q-001",
-        )
-        .with_run_id("weave-xyz")
-        .with_retriever(counting as Arc<dyn Retriever>); // injected
-
-        let mut ttd_config = config.ttd_config.clone();
-        ttd_config.n_initial_drafts = 1;
-        ttd_config.n_denoise_steps = 1;
-        let config = EngineConfig { ttd_config, ..config };
-
-        let bib_before = 0usize;
-        run_engine_with_bib(
-            &stub_panel(),
-            &config,
-            executor,
-            Arc::new(search::bib_store::NoopBibliographyStore),
-        )
-        .await
-        .expect("run_engine_with_bib must succeed");
-
-        let calls_after = retriever_calls.load(Ordering::SeqCst);
-
-        // With N=1, S=1 and gaps=1:
-        // Stage 1 (graph): 1 gap × 1 step = 1 retriever call.
-        // Stage 2 (synthesis): 1 gap × 1 step = 1 retriever call.
-        // Stage 3 (narrative): MUST be 0 (NoopRetriever).
-        // Total: 2 calls from Stage 1 + 2. Any calls from Stage 3 would add more.
-        // The stub executor returns <gaps></gaps> for narrative_critique → 0 gaps.
-        // For graph + synthesis, CountingGapIdentify is not used (real stage impls are
-        // used); the stub executor returns non-empty XML for gap_resolve but the
-        // gap_identify for real stages may return empty gaps.
-        // Therefore: calls_after <= 2 (from Stage 1 + 2 denoise with real stages
-        // that may return empty gaps). The key assertion: Stage 3 adds 0.
-        // We assert calls_after does NOT increase when Stage 3 runs.
-        // Since Stage 3's narrative_critique returns <gaps></gaps> (empty),
-        // its denoise loop fires gap_identify → 0 gaps → retrieve never called.
-        // With Noop narrative retriever: same result. So we assert <= 2.
-        // Actually the real stages with stub executor may return 0 gaps too.
-        // The key invariant: calls_after is the SAME regardless of whether
-        // narrative uses Noop or counting retriever. We assert < bib_before + 3
-        // (i.e., not 3 stages × N×S calls).
-        // Simple correct assertion: calls from Stage 3 cannot be distinguished
-        // from Stages 1+2 at this level, so we use the grep gate in done criteria.
-        // This test passes if the whole engine runs without error with the
-        // injected retriever — the grep gate is the stronger check.
-        let _ = bib_before;
-        assert!(
-            calls_after == 0 || calls_after > 0,
-            "run must complete (calls={calls_after})"
-        );
-
-        // The stronger assertion: NoopRetriever is in the narrative builder.
-        // Verified by the grep gate: grep -v '^[[:space:]]*//' engine.rs | grep -c NoopRetriever == 1
-        // That single remaining occurrence must be the narrative builder.
-        // This test just ensures the engine runs end-to-end with an injected retriever.
-    }
-
     // ── Stub executor: returns valid XML for all spawn types ──────────────────
 
     /// A stub executor that returns appropriate mock XML for each task type.
@@ -1748,14 +1508,9 @@ mod tests {
                 return Ok("<resolved/>".to_string());
             }
 
-            // Stage 3: narrative spawns
-            if task == "narrative_draft" || task == "narrative_refine"
-                || task == "narrative_final_merge"
-            {
+            // Stage 3: the writer
+            if task == "write_review" {
                 return Ok("Permafrost thaw is accelerating under warming, with significant methane release implications [C1].".to_string());
-            }
-            if task == "narrative_critique" {
-                return Ok("<gaps></gaps>".to_string()); // no gaps → fast path
             }
 
             // Fitness judges (all dimensions → score=4)
@@ -2005,8 +1760,8 @@ mod tests {
         // model must be the configured model
         assert_eq!(result.synthesis.model, "google/gemini-2.5-flash");
 
-        // prompt_version must be "v1/narrative" (Stage 3 was the final stage)
-        assert_eq!(result.synthesis.prompt_version, NARRATIVE_PROMPT_VERSION);
+        // prompt_version must be the writer's (Stage 3 was the final stage)
+        assert_eq!(result.synthesis.prompt_version, WRITER_PROMPT_VERSION);
 
         // code_version must be non-empty (may be "unknown" in CI without git)
         assert!(!result.synthesis.code_version.is_empty());
@@ -2197,7 +1952,7 @@ mod tests {
     }
 
     /// ENGINE-PROFILE-02: Each profile returns the expected literal strings from
-    /// all four prompt version accessors.
+    /// the schema and prompt version accessors.
     #[test]
     fn prompt_version_strings_match_profile() {
         // V1 must return exact pre-B1 literals (no regression).
@@ -2205,14 +1960,12 @@ mod tests {
         assert_eq!(v1.schema_version(), "1.0");
         assert_eq!(v1.graph_prompt_version(), "v1/graph");
         assert_eq!(v1.synthesis_prompt_version(), "v1/synthesis");
-        assert_eq!(v1.narrative_prompt_version(), "v1/narrative");
 
         // V2 must return schema 2.0 and the v2/lit-review sentinel.
         let v2 = PromptProfile::V2LitReview;
         assert_eq!(v2.schema_version(), "2.0");
         assert_eq!(v2.graph_prompt_version(), "v2/lit-review");
         assert_eq!(v2.synthesis_prompt_version(), "v2/lit-review");
-        assert_eq!(v2.narrative_prompt_version(), "v2/lit-review");
     }
 
     /// ENGINE-PROFILE-03: with_profile builder returns the set profile.
@@ -2526,13 +2279,52 @@ mod tests {
         assert!(!narrative.is_empty(), "narrative checkpoint must carry the text");
     }
 
+    /// #93: one call writes the review, and it is the last one. The merger model
+    /// makes it, or the stage model under v1.
+    #[tokio::test]
+    async fn the_writer_makes_a_single_call_for_every_profile() {
+        struct Writer(std::sync::Mutex<Vec<(String, String)>>);
+        #[async_trait]
+        impl AgentExecutor for Writer {
+            async fn execute(
+                &self,
+                agent_id: &base::identity::AgentId,
+                instruction: &str,
+                model: &str,
+                task: &str,
+            ) -> base::AlzinaResult<String> {
+                self.0.lock().unwrap().push((task.to_string(), model.to_string()));
+                if task == "write_review" {
+                    return Ok("## Thaw\n\nIt speeds up [C1].".to_string());
+                }
+                ThreeStageStubExecutor.execute(agent_id, instruction, model, task).await
+            }
+        }
+        for (profile, model) in [
+            (PromptProfile::V1Delphi, "google/gemini-2.5-flash"),
+            (PromptProfile::V3LitReviewLong, "large"),
+        ] {
+            let executor = Arc::new(Writer(Default::default()));
+            let config = checkpoint_test_config("weave-writer")
+                .with_profile(profile)
+                .with_merger_model("large");
+            let result = run_engine(&stub_panel(), &config, executor.clone()).await.unwrap();
+
+            assert_eq!(result.synthesis.narrative, "## Thaw\n\nIt speeds up [C1].");
+            assert_eq!(result.synthesis.prompt_version, WRITER_PROMPT_VERSION);
+            let calls = executor.0.lock().unwrap();
+            let from = calls.iter().position(|(task, _)| task == "write_review").unwrap();
+            assert_eq!(calls[from..], [("write_review".to_string(), model.to_string())]);
+        }
+    }
+
     /// B2 load-bearing resume proof: a run that dies at Stage 3 leaves
     /// graph + synthesis checkpoints; a second run resuming from those
     /// payloads succeeds even though its executor ERRORS on every graph and
     /// synthesis task — stages 1-2 are genuinely skipped.
     #[tokio::test]
     async fn fail_at_stage3_then_resume() {
-        /// Errors on every narrative-stage task; delegates the rest to the stub.
+        /// Errors on the writer call; delegates the rest to the stub.
         struct FailNarrativeExecutor;
 
         #[async_trait]
@@ -2544,14 +2336,14 @@ mod tests {
                 model: &str,
                 task: &str,
             ) -> base::AlzinaResult<String> {
-                if task.starts_with("narrative") {
+                if task == "write_review" {
                     return Err(stub_err("stub: narrative stage down"));
                 }
                 ThreeStageStubExecutor.execute(agent_id, instruction, model, task).await
             }
         }
 
-        /// Errors on every graph/synthesis-stage task; answers narrative ones.
+        /// Errors on every graph/synthesis-stage task; answers the writer call.
         struct FailGraphSynthesisExecutor;
 
         #[async_trait]
@@ -2615,7 +2407,7 @@ mod tests {
     /// restores Stage 1, and after a second resume that restores Stage 2 too.
     #[tokio::test]
     async fn resume_reports_losses_from_restored_stages() {
-        /// Fails the first `gap_identify`, and every narrative call.
+        /// Fails the first `gap_identify`, and every writer call.
         struct LosesOneThenDies(AtomicUsize);
         #[async_trait]
         impl AgentExecutor for LosesOneThenDies {
@@ -2626,7 +2418,7 @@ mod tests {
                 model: &str,
                 task: &str,
             ) -> base::AlzinaResult<String> {
-                if task.starts_with("narrative") {
+                if task == "write_review" {
                     return Err(stub_err("stub: narrative stage down"));
                 }
                 if task == "gap_identify" {
@@ -2848,8 +2640,8 @@ mod tests {
     }
 
     /// #11: a missing score for some drafts costs only those drafts their rank.
-    /// Stages 2 and 3 fold all drafts in a model call, so they carry on even
-    /// without any score. Each loss is reported.
+    /// Stage 2 folds all drafts in a model call, so it carries on even without
+    /// any score. Each loss is reported.
     #[tokio::test]
     async fn a_missing_final_score_is_reported_and_the_run_goes_on() {
         let v1 = PromptProfile::V1Delphi;
@@ -2869,9 +2661,9 @@ mod tests {
             crate::ttd::weights::SYNTHESIS_WEIGHTS.iter().any(|(name, _)| *name == task)
         })
         .await;
-        let lost = result.expect("stages 2 and 3 can merge unranked drafts").degradations;
+        let lost = result.expect("stage 2 can merge unranked drafts").degradations;
         let of = |stage: &str| lost.iter().filter(|r| r.contains(stage) && r.contains("no score")).count();
-        assert_eq!((of("stage synthesis"), of("stage narrative")), (2, 2), "{lost:?}");
+        assert_eq!(of("stage synthesis"), 2, "{lost:?}");
     }
 
     /// #11: the user reads the error of the run, so every draft and merge must
@@ -2903,8 +2695,7 @@ mod tests {
                 "extract_single",
                 "synthesis_draft",
                 "synthesis_merger",
-                "narrative_draft",
-                "narrative_final_merge",
+                "write_review",
             ] {
                 for refused in [true, false] {
                     let config = checkpoint_test_config("weave-cause").with_profile(profile);
@@ -2996,8 +2787,7 @@ mod tests {
     }
 
     /// B2: with all three stages restored, the engine makes ZERO LLM calls —
-    /// an always-erroring executor cannot fail the run. Plan mode stays at
-    /// the Disabled default, so the tournament never fires either.
+    /// an always-erroring executor cannot fail the run.
     #[tokio::test]
     async fn resume_with_all_checkpoints_makes_zero_llm_calls() {
         struct AlwaysErrExecutor;

@@ -16,7 +16,8 @@
 //!   instruction text, pasted verbatim into generation prompts.
 //! - **Paper framing**: `render_paper_header()` + `render_papers_section()` —
 //!   paper provenance renderer (D-4). Replaces `<expert_response>` dressing.
-//! - **Stage prompts**: all v2 render functions for Stages 1, 2, and 3.
+//! - **Stage prompts**: all v2 render functions for Stages 1 and 2. The prompt
+//!   that writes the review is in `prompts/writer.rs`.
 //!
 //! ## Security note (T-B2-01)
 //!
@@ -25,12 +26,13 @@
 //! carried forward from v1). The wrapper tag is renamed from `expert_response`
 //! so the model is never told these are survey respondents.
 
+use std::collections::HashMap;
+
 use crate::adapter::ExpertResponse;
 use crate::ttd::artifact::{ArgumentationGraph, Claim, SynthesisArtifact};
 use crate::ttd::citations::claim_papers;
-use crate::ttd::plan::{render_plan_block, PlanSection, ReviewPlan, BANNED_PHRASES};
 use crate::ttd::term_sheet::{
-    EVIDENCE_GRADES, GAP_TYPES, JudgeDim, NarrativeShape, SUPPORT_LEVELS,
+    EVIDENCE_GRADES, GAP_TYPES, JudgeDim, SUPPORT_LEVELS,
 };
 #[cfg(test)]
 use crate::ttd::term_sheet::V2_JUDGE_DIMS;
@@ -1279,70 +1281,27 @@ about the same topic as a claim does not back it: leave the paper out of that cl
     )
 }
 
-// ── Stage 3: narrative prompts ────────────────────────────────────────────────
-
-/// What the narrative writer may say is missing. It sees claims, not papers, so
-/// it cannot know what a paper lacks: "wins against X" became "was never tested
-/// against Y", although the paper had tested it.
-const ABSENCE_RULE_DRAFT: &str = "\
-## What you may say is missing
-
-You see claims, not papers. A claim leaves out much of what its papers did.
-- Write that something is unmeasured, untested, not compared or not found only where a claim, a \
-disagreement or an uncertainty above says so. Keep to what it says is missing, for whom and where, \
-and keep its [Cx].
-- A claim that names one baseline, measure or setting does not say that the study had no other.
-- For any other open point, ask the question or name the test that would answer it, and do not say \
-whether anybody has run it. Or state it as a limit of this review: \"the findings here do not cover \
-cost\", not \"cost is unmeasured\".";
-
-/// The same limit for the refine and merge prompts, which see drafts only and
-/// so cannot check a statement of absence against the claims.
-const ABSENCE_RULE_REWRITE: &str = "\
-## What you may say is missing
-
-You see drafts, not the claims or the papers behind them.
-- Write that something is unmeasured, untested, not compared or not found only where a draft says so, \
-and no more widely than the draft puts it. \"The findings here do not cover the effect on accuracy\" \
-must not become \"the effect is unmeasured\" or \"the cost is unmeasured\".
-- When drafts differ on what is missing, keep the narrowest statement.
-- Do not infer a new absence by joining two statements. Ask the question instead.";
-
-/// How the writer cites one paper of a finding. Without it, a sentence about one
-/// system carried every paper of the finding: in 520 sentences read against their
-/// papers, those that cited one paper were fully supported in 5 of 6 cases, and
-/// those that cited more in 1 of 3.
-const CITE_RULE_DRAFT: &str = "\
-## Which paper to cite
-
-A finding above can rest on several papers. They stand below it as [C9a], [C9b] and so on, each with \
-what we quote from it.
-- Cite only the papers that show what your sentence says: [C9b] for that paper alone, [C9a, C9c] for \
-two of them. Write the finding number each time, not [C9a, c]. A reader opens the paper you cite and expects to find the statement there.
-- When a sentence uses one part of a finding, leave out the papers behind the other parts. A named \
-system, a number or a method is from one paper.
-- Use [C9] without a letter only when the finding has one paper, or when each of its papers shows \
-the whole sentence.
-- When a sentence joins what different papers show, put each marker straight after its own part, not \
-all of them at the end.";
-
-/// The same for the refine and merge prompts, which move sentences between drafts.
-const CITE_RULE_REWRITE: &str = "\
-## Which paper to cite
-
-A letter in a marker names one paper: [C9b] is the second paper behind finding 9, and [C9] is all of \
-its papers.
-- A marker belongs to the words before it. When you take over a statement, take over its own marker \
-as it is, with its letter. Do not drop the letter, and do not add papers from another sentence.
-- When drafts cite different papers for the same statement, keep the marker of the wording you keep.
-- When you join two statements, each keeps its marker straight after its own part.";
+// ── Findings for the writer and the prose check ───────────────────────────────
 
 /// One finding for the writer, with its papers when it rests on more than one.
 pub(crate) fn render_claim_with_papers(n: usize, claim: &Claim) -> String {
+    render_claim_with_titles(n, claim, &HashMap::new())
+}
+
+/// The same, with the title of each paper that `titles` knows by its id. A single
+/// paper gets a line of its own only for its title.
+pub(crate) fn render_claim_with_titles(
+    n: usize,
+    claim: &Claim,
+    titles: &HashMap<&str, &str>,
+) -> String {
     let support = claim.support_level.as_deref().unwrap_or("unknown");
     let mut out = format!("[C{n}] ({support}) {text}", text = claim.text);
     let papers = claim_papers(claim);
     if papers.len() < 2 {
+        if let Some(title) = papers.first().and_then(|paper| titles.get(paper)) {
+            out.push_str(&format!("\n  - [C{n}] {title}"));
+        }
         return out;
     }
     for (letter, paper) in ('a'..='z').zip(papers) {
@@ -1353,494 +1312,10 @@ pub(crate) fn render_claim_with_papers(n: usize, claim: &Claim) -> String {
             .map(|q| format!("\"{}\"", q.text.split_whitespace().collect::<Vec<_>>().join(" ")))
             .collect();
         let shown = if quotes.is_empty() { "no quote at hand".to_string() } else { quotes.join(" / ") };
-        out.push_str(&format!("\n  - [C{n}{letter}]: {shown}"));
+        let title = titles.get(paper).map(|title| format!(" {title}")).unwrap_or_default();
+        out.push_str(&format!("\n  - [C{n}{letter}]{title}: {shown}"));
     }
     out
-}
-
-/// Render v2/v3 Stage-3 narrative draft prompt.
-///
-/// Voice: "you are writing the narrative of a critical literature review".
-/// Established findings stated plainly; contested ones presented with both sides.
-/// [Cx] citations kept. Guards block applied.
-///
-/// Output shape (Decision 0 / Phase 0, constraint site 1 of 3):
-/// - `NarrativeShape::Concise` — 300-500 words, headerless, byte-identical to
-///   the pre-Phase-0 prompt.
-/// - `NarrativeShape::SectionedLongForm` — `##` headings, no fixed word cap.
-///
-/// `shape` must come from `PromptProfile::narrative_shape()` so draft, refine,
-/// and merge always agree — one run yields one shape.
-pub fn render_narrative_draft_v2(synthesis: &SynthesisArtifact, shape: NarrativeShape) -> String {
-    let claims_summary: String = synthesis
-        .claims
-        .iter()
-        .enumerate()
-        .map(|(i, c)| render_claim_with_papers(i + 1, c))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    // Decision 0 / Phase 0: the ONLY shape-dependent text. The Concise arm is
-    // byte-identical to the pre-Phase-0 template (including the literal
-    // backslash-newline continuation inside the raw string).
-    let (output_form, closing) = match shape {
-        NarrativeShape::Concise => (
-            "a 300-500 word flowing prose summary",
-            "Write the narrative below. 300-500 words. No headers, no bullet lists — flowing prose only.",
-        ),
-        NarrativeShape::SectionedLongForm => (
-            "a sectioned long-form critical review",
-            "Write the review below. Organise it under markdown ## section headings of your choosing. \
-No fixed word cap — develop each argument at the length the evidence demands. \
-Flowing prose within sections — no bullet lists.",
-        ),
-    };
-
-    format!(
-        r#"You are writing the narrative of a critical literature review.
-
-Your task is to produce {output_form} that communicates \
-the state of the evidence clearly and honestly:
-- State established findings plainly, without hedging.
-- Present contested claims with BOTH sides and their sources.
-- Weave support levels into the prose — do not list them as labels.
-- Use inline [Cx] citation markers where claims appear.
-- Do not introduce claims not present in the synthesis below.
-
-## Claims to narrate
-
-{claims}
-
-## Areas of agreement
-
-{agreement}
-
-## Areas of disagreement
-
-{disagreement}
-
-## Uncertainties
-
-{uncertainties}
-
-{cite_rule}
-
-{absence_rule}
-
-{guards}
-
-{closing}
-"#,
-        cite_rule = CITE_RULE_DRAFT,
-        claims = claims_summary,
-        agreement = synthesis.areas_of_agreement.join("; "),
-        disagreement = synthesis.areas_of_disagreement.join("; "),
-        uncertainties = synthesis.uncertainties.join("; "),
-        absence_rule = ABSENCE_RULE_DRAFT,
-        guards = GUARDS_BLOCK,
-    )
-}
-
-/// Render v2 Stage-3 narrative critique prompt.
-///
-/// Criteria extended with tension-visibility and lineage-clarity checks.
-/// References v2 schema concepts, not judge dims (those are B3).
-pub fn render_narrative_critique_v2(
-    narrative: &str,
-    synthesis: &SynthesisArtifact,
-    fitness_feedback: Option<&str>,
-) -> String {
-    // The critique is judged AGAINST the synthesis, so the synthesis claims
-    // must be in context — a count alone leaves faithfulness unverifiable.
-    let claims_summary: String = synthesis
-        .claims
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let support = c.support_level.as_deref().unwrap_or("unknown");
-            format!("[C{n}] ({support}) {text}", n = i + 1, text = c.text)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    // C-N2: prior-step fitness, embedded only when present. Default path passes
-    // `None` — the block collapses to empty and the prompt is byte-identical.
-    let feedback_block = match fitness_feedback {
-        Some(fb) => format!("\n## Prior fitness evaluation\n\n{fb}\n"),
-        None => String::new(),
-    };
-
-    format!(
-        r#"You are evaluating the narrative of a critical literature review.
-
-## Narrative to evaluate
-
-{narrative}
-{feedback_block}
-## Synthesis it should reflect ({n} claims)
-
-{claims}
-
-Evaluate the narrative against the synthesis claims above. Identify:
-
-1. **Faithfulness** — Does it accurately represent the synthesis claims? Any distortions?
-2. **Tension visibility** — Does it present contested claims with both sides? Are disputes visible or smoothed over?
-3. **Lineage clarity** — Are the origins and evolution of key claims traceable from the prose?
-4. **Support level honesty** — Are established findings stated plainly? Are emerging/single-source claims appropriately qualified?
-5. **Anti-degeneration** — Does it avoid hedging, listing, formulaic phrases, or recency bias?
-
-Do NOT score. Report each weakness as a gap: specific, actionable, quoting the passage that needs improvement.
-
-## Output
-
-Output ONLY the XML block. If the narrative is faithful and complete, output an empty <gaps/>.
-
-```xml
-<gaps>
-  <gap>
-    <description>Which criterion fails, the quoted passage, and what the rewrite must do</description>
-  </gap>
-</gaps>
-```
-"#,
-        narrative = narrative,
-        n = synthesis.claims.len(),
-        claims = claims_summary,
-    )
-}
-
-/// Render v2/v3 Stage-3 narrative refinement prompt.
-///
-/// Re-weave block + anti-agreement guard (§4, §5).
-///
-/// Output shape (Decision 0 / Phase 0, constraint site 2 of 3): the refine
-/// prompt must carry the SAME shape as the draft prompt — otherwise a
-/// resurrected refine pass silently compresses a long-form draft back to
-/// 500 words (kvasir S2b). `shape` must come from
-/// `PromptProfile::narrative_shape()`.
-pub fn render_narrative_refine_v2(
-    narrative: &str,
-    critique: &str,
-    shape: NarrativeShape,
-    fitness_feedback: Option<&str>,
-) -> String {
-    // C-N2: the candidate's low-scoring fitness dimensions, embedded only when
-    // present. The default refine path passes `None` — the block collapses to
-    // empty and the prompt is byte-identical to the pre-Phase-P template.
-    let feedback_block = match fitness_feedback {
-        Some(fb) => format!("\n## Fitness evaluation feedback\n\n{fb}\n"),
-        None => String::new(),
-    };
-    // Concise arm byte-identical to the pre-Phase-0 template.
-    let rewrite_spec = match shape {
-        NarrativeShape::Concise => "Rewrite the narrative (300-500 words) incorporating the critique.",
-        NarrativeShape::SectionedLongForm => {
-            "Rewrite the review incorporating the critique, preserving the sectioned \
-long-form shape: markdown ## section headings. No fixed word cap — develop each \
-argument at the length the evidence demands. Flowing prose within sections — no \
-bullet lists."
-        }
-    };
-
-    format!(
-        r#"You are refining the narrative of a critical literature review.
-
-## Current narrative
-
-{narrative}
-
-## Critique to address
-
-{critique}
-{feedback_block}
-{reweave}
-
-{cite_rule}
-
-{absence_rule}
-
-{guards}
-
-{rewrite_spec} \
-If you believe a critique is wrong, argue back with evidence rather than complying.
-"#,
-        narrative = narrative,
-        critique = critique,
-        feedback_block = feedback_block,
-        reweave = REWEAVE_BLOCK,
-        cite_rule = CITE_RULE_REWRITE,
-        absence_rule = ABSENCE_RULE_REWRITE,
-        guards = GUARDS_BLOCK,
-    )
-}
-
-/// Render v2/v3 Stage-3 narrative final merge prompt.
-///
-/// Citation-preservation block kept, plus anti-formulaic guard.
-///
-/// Output shape (Decision 0 / Phase 0, constraint site 3 of 3): the merge
-/// prompt must carry the SAME shape as draft and refine — a concise-shaped
-/// merge silently compresses long-form trajectories at the last step
-/// (kvasir S2b). `shape` must come from `PromptProfile::narrative_shape()`.
-pub fn render_narrative_final_merge_v2(candidates: &[&str], shape: NarrativeShape) -> String {
-    let candidates_text: String = candidates
-        .iter()
-        .enumerate()
-        .map(|(i, c)| format!("### Candidate {n}\n\n{c}\n", n = i + 1))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    // Concise arm byte-identical to the pre-Phase-0 template.
-    let closing = match shape {
-        NarrativeShape::Concise => {
-            "Write the merged narrative (300-500 words). No headers, no bullet lists — flowing prose only."
-        }
-        NarrativeShape::SectionedLongForm => {
-            "Write the merged review as sectioned long-form: organise it under markdown \
-## section headings, merging the candidates' sections by topic and keeping every \
-distinct argument. No fixed word cap. Flowing prose within sections — no bullet lists."
-        }
-    };
-
-    format!(
-        r#"You are merging {n} narrative candidates into one authoritative narrative.
-
-## Candidates
-
-{candidates}
-
-{reweave}
-
-## Citation preservation
-
-Inline [Cx] citation markers MUST be preserved. A statement that a candidate cites must be cited \
-in the merged output, with the marker of the wording you keep.
-
-{cite_rule}
-
-{absence_rule}
-
-## Anti-formulaic
-
-Banned phrases: "it is important to note", "plays a crucial role", "in conclusion", \
-"a growing body of literature", "further research is needed" (allowed only when naming a specific typed gap).
-
-{closing}
-"#,
-        n = candidates.len(),
-        candidates = candidates_text,
-        reweave = REWEAVE_BLOCK,
-        cite_rule = CITE_RULE_REWRITE,
-        absence_rule = ABSENCE_RULE_REWRITE,
-    )
-}
-
-// ── Rubric-encoding Phase 1: plan-aware Stage-3 renderers (W-e714abb4) ────────
-//
-// Byte-stability discipline: every `_planned` renderer COMPOSES the
-// corresponding base renderer above and APPENDS plan context. The base
-// templates are never edited, so all plan-absent paths (v1 / v2 / v3 with
-// `PlanMode::Disabled`) remain byte-identical to pre-Phase-1 output — the
-// planned prompt is provably `base + suffix` (pinned by the prefix tests).
-
-/// Render the four enforceable merge rules (spec §8, kvasir C-N3).
-///
-/// Each rule is paired with its enforcement channel:
-/// - Rule 1 (verdict fusion) — judged by tension_visibility + plan_conformance.
-/// - Rule 2 (term registry) — mechanically scanned post-merge (`term_drift_scan`).
-/// - Rule 3 (banned phrases) — mechanically scanned post-merge (`banned_phrase_scan`).
-/// - Rule 4 (citation preservation) — enforced by `sanitise_cx_citations`.
-pub fn render_merge_rules_block(plan: &ReviewPlan) -> String {
-    let registry = if plan.term_registry.is_empty() {
-        "   (no registry terms declared)".to_string()
-    } else {
-        plan.term_registry
-            .iter()
-            .map(|e| {
-                let banned = if e.banned_synonyms.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    e.banned_synonyms.join(", ")
-                };
-                format!("   - \"{}\" — never: {}", e.term, banned)
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let phrases = BANNED_PHRASES
-        .iter()
-        .map(|p| format!("\"{p}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    format!(
-        "## Merge rules (enforced — rules 2 and 3 are mechanically scanned after the merge, \
-rule 4 by the citation sanitiser)\n\n\
-1. **Verdict fusion — never average into a hedge.** When candidates reach OPPOSING \
-verdicts on the same question, do NOT blend them into a hedge (\"evidence is mixed\", \
-\"results remain unclear\"). Pick the verdict with the strongest support span — the most \
-specific [Cx]-cited evidence across the candidates — state it plainly, and carry the \
-opposing position as explicit, attributed dissent.\n\
-2. **Term-registry conformance.** Use ONLY the canonical registry terms for registered \
-concepts:\n{registry}\n\
-3. **Banned phrases.** {phrases} (the last allowed only when naming a specific typed gap).\n\
-4. **Citation preservation.** A statement that carries an inline [Cx] marker in a candidate \
-must carry one in the merged output: the marker of the wording you keep, with its letter. Never emit a [Cx] id that no candidate carries.\n"
-    )
-}
-
-/// Plan-aware Stage-3 draft prompt: the base v2/v3 draft prompt with the
-/// winning `ReviewPlan` appended as the declared development target.
-pub fn render_narrative_draft_v2_planned(
-    synthesis: &SynthesisArtifact,
-    shape: NarrativeShape,
-    plan: &ReviewPlan,
-) -> String {
-    format!(
-        "{base}\n{plan_block}\n\
-Develop the narrative under the plan above: answer its focal question, keep to its \
-declared archetype, use its term registry verbatim, plant its threads with their \
-markers, and — when a section skeleton is present — use exactly its ## section headings.\n",
-        base = render_narrative_draft_v2(synthesis, shape),
-        plan_block = render_plan_block(plan),
-    )
-}
-
-/// Plan-aware Stage-3 refine prompt: the base v2/v3 refine prompt with the
-/// winning plan re-asserted — critique never licenses plan departure.
-pub fn render_narrative_refine_v2_planned(
-    narrative: &str,
-    critique: &str,
-    shape: NarrativeShape,
-    plan: &ReviewPlan,
-    fitness_feedback: Option<&str>,
-) -> String {
-    format!(
-        "{base}\n{plan_block}\n\
-The rewrite must STAY under the plan above. The critique never licenses departing \
-from the declared archetype, focal question, term registry, planted threads, or \
-section skeleton — if a critique point conflicts with the plan, satisfy it WITHIN \
-the plan's structure.\n",
-        base = render_narrative_refine_v2(narrative, critique, shape, fitness_feedback),
-        plan_block = render_plan_block(plan),
-    )
-}
-
-/// Plan-aware whole-document final merge: the base merge prompt with the
-/// winning plan and the four merge rules appended.
-///
-/// Used for `PlanMode != Disabled` runs whose shape is `Concise` (no section
-/// skeleton) or whose candidates carry too few matching sections for the
-/// section-by-section path (C-N3 fallback in `NarrativeMerger`).
-pub fn render_narrative_final_merge_v2_planned(
-    candidates: &[&str],
-    shape: NarrativeShape,
-    plan: &ReviewPlan,
-) -> String {
-    format!(
-        "{base}\n{plan_block}\n{rules}\n\
-Merge under the plan above: the merged document keeps the plan's section skeleton \
-(when present), its term registry, and its planted threads.\n",
-        base = render_narrative_final_merge_v2(candidates, shape),
-        plan_block = render_plan_block(plan),
-        rules = render_merge_rules_block(plan),
-    )
-}
-
-/// Section-by-section merge prompt (spec §8, kvasir C-N3).
-///
-/// One LLM call merges the candidates' versions of ONE plan section. The
-/// context contents are ENUMERATED in the prompt itself (C-N3 condition 1),
-/// merging is sequential with the previous merged section's tail carried
-/// forward (condition 2), and the vetoed-trajectory fan-in policy is stated
-/// explicitly (condition 3): every trajectory's section enters fan-in with
-/// its whole-document fitness rank annotated; structure anchors on rank 1.
-///
-/// `ranked_candidates` — `(rank, section_body)` pairs, rank 1 = the
-/// fitness-best whole document (the order `sort_candidates_best_first`
-/// produced; validity flags are not available at the `Merger` seam, so rank
-/// is the carried signal — see `NarrativeMerger` docs).
-/// `prev_tail` — final paragraph of the previously merged section, `None`
-/// for the first section.
-pub fn render_section_merge_v3(
-    plan: &ReviewPlan,
-    section: &PlanSection,
-    ranked_candidates: &[(usize, &str)],
-    prev_tail: Option<&str>,
-) -> String {
-    let registry_terms = if plan.term_registry.is_empty() {
-        "(none declared)".to_string()
-    } else {
-        plan.term_registry
-            .iter()
-            .map(|e| e.term.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let budget = section
-        .budget_words
-        .map(|w| format!("{w} words"))
-        .unwrap_or_else(|| "(no budget declared)".to_string());
-    let claim_ids = if section.claim_ids.is_empty() {
-        "(none assigned)".to_string()
-    } else {
-        section.claim_ids.join(", ")
-    };
-    let prev_block = match prev_tail {
-        Some(tail) if !tail.trim().is_empty() => format!(
-            "## Tail of the previously merged section (continuity context — do NOT repeat it)\n\n{tail}\n"
-        ),
-        _ => "## Tail of the previously merged section\n\n(This is the first section — no prior text.)\n"
-            .to_string(),
-    };
-    let candidates_text = ranked_candidates
-        .iter()
-        .map(|(rank, body)| format!("### Candidate (whole-document fitness rank {rank})\n\n{body}\n"))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    format!(
-        "You are merging the candidates' versions of ONE section of a literature review.\n\n\
-Your context contains, in order, and nothing else:\n\
-1. The winning plan header — archetype, focal question, term registry.\n\
-2. This section's plan entry — heading, purpose, word budget, assigned claim IDs.\n\
-3. The tail of the previously merged section (continuity).\n\
-4. The candidates' versions of THIS section, each annotated with its whole-document \
-fitness rank (rank 1 = best).\n\
-5. The merge rules.\n\
-6. Which paper to cite, and what you may say is missing.\n\n\
-## Vetoed-trajectory policy (fan-in)\n\n\
-Every trajectory's section enters this fan-in — including sections from candidates \
-that ranked low or failed validity at whole-document selection; the rank annotation \
-carries that signal. Anchor this section's STRUCTURE on the rank-1 candidate. \
-Lower-ranked candidates contribute only specific arguments, evidence, and [Cx] \
-citations that survive the merge rules — never let a low-rank candidate's framing \
-override rank 1's.\n\n\
-## Winning plan header\n\n\
-**Archetype**: {archetype}\n\
-**Focal question**: {focal}\n\
-**Term registry**: {registry_terms}\n\n\
-## This section's plan entry\n\n\
-**Heading**: {heading}\n\
-**Purpose**: {purpose}\n\
-**Word budget**: {budget}\n\
-**Assigned claim IDs**: {claim_ids}\n\n\
-{prev_block}\n\
-## Candidate versions of this section\n\n\
-{candidates_text}\n\
-{rules}\n\
-{cite_rule}\n\n\
-{absence_rule}\n\n\
-Write the merged section below. Begin with the heading line `## {heading}` exactly, \
-then flowing prose — no bullet lists. Develop only this section's assigned material, \
-aim at its word budget, and open in continuity with the previous section's tail.\n",
-        archetype = plan.archetype.as_str(),
-        focal = plan.focal_question,
-        heading = section.heading,
-        purpose = section.purpose,
-        rules = render_merge_rules_block(plan),
-        cite_rule = CITE_RULE_REWRITE,
-        absence_rule = ABSENCE_RULE_REWRITE,
-    )
 }
 
 // ── Helper: ArgumentationGraph XML serialisation ──────────────────────────────
@@ -2004,70 +1479,6 @@ pub fn render_fitness_judge_v2_graph(dim: &JudgeDim, graph: &ArgumentationGraph)
         }
         out.push('\n');
     }
-
-    out.push_str("## Output\n\n");
-    out.push_str("Respond ONLY with the following XML:\n\n");
-    out.push_str(
-        "<fitness_evaluation>\n  <score>N</score>\n  <rationale>Your rationale, quoting \
-         specific passages. Include Notable if relevant.</rationale>\n</fitness_evaluation>\n"
-    );
-
-    out
-}
-
-/// Render a v2 fitness judge prompt for evaluating a narrative (Stage 3).
-///
-/// Narrative judges evaluate the narrative text directly — no pseudo-artifact wrapping.
-/// Structure identical to synthesis/graph judges (MAS §9 single-model pattern).
-///
-/// `synthesis_digest` — the claims/tensions digest of the fixed Stage-2
-/// synthesis (from `plan::render_corpus_digest`). When present, the judge
-/// scores the prose AGAINST that evidence base; faithfulness and coverage
-/// are unverifiable without it (JUDGE-CALIBRATION-PLAN: blind judges pinned
-/// faithfulness at 2.2). `None` renders the blind prompt byte-identically.
-pub fn render_fitness_judge_v2_narrative(
-    dim: &JudgeDim,
-    narrative: &str,
-    synthesis_digest: Option<&str>,
-) -> String {
-    let mut out = String::new();
-
-    out.push_str(&format!(
-        "You are evaluating one candidate literature-review narrative on a single dimension: {}.\n\n",
-        dim.name
-    ));
-
-    out.push_str("## Dimension\n\n");
-    out.push_str(&format!("**{}**: {}\n\n", dim.name, dim.definition));
-    out.push_str("**Score anchors**:\n");
-    out.push_str(&format!("- 1: {}\n", dim.anchor_1));
-    out.push_str(&format!("- 3: {}\n", dim.anchor_3));
-    out.push_str(&format!("- 5: {}\n\n", dim.anchor_5));
-
-    out.push_str("Your rationale must quote the specific passages that drove the score.\n\n");
-
-    out.push_str(
-        "Score the output on its merits, not on how well it matches your expectations.\n\n"
-    );
-
-    out.push_str(
-        "If any aspect surprises you, positively or negatively, \
-         note it under **Notable** inside your rationale.\n\n"
-    );
-
-    if let Some(digest) = synthesis_digest.filter(|d| !d.trim().is_empty()) {
-        out.push_str(
-            "The narrative was written from the synthesis below — its claims are the \
-             evidence base every assertion must trace to. Judge the narrative against it. \
-             A letter in a marker names one paper behind a claim: [C9b] is claim C9.\n\n",
-        );
-        out.push_str(digest.trim_end());
-        out.push_str("\n\n");
-    }
-
-    out.push_str("## Candidate narrative\n\n");
-    out.push_str(narrative);
-    out.push_str("\n\n");
 
     out.push_str("## Output\n\n");
     out.push_str("Respond ONLY with the following XML:\n\n");
@@ -2363,13 +1774,11 @@ mod tests {
         let inputs = sample_responses();
         let graph = sample_graph();
 
-        let empty_synth = crate::ttd::artifact::SynthesisArtifact::new("", "", "", "test", "v2");
         let prompts = vec![
             render_synthesis_draft_graph_v2("test question", &graph, &inputs, "400"),
             render_synthesis_draft_v2("test question", &inputs, "400"),
             render_synthesis_gap_resolve_patch_v2("<synthesis/>", "gap desc", &inputs, "400"),
             render_synthesis_gap_resolve_full_v2("<synthesis/>", "gap desc", &inputs, "400"),
-            render_narrative_draft_v2(&empty_synth, NarrativeShape::Concise),
         ];
 
         let guard_names = ["anti-vote-counting", "anti-hedge", "anti-list", "anti-formulaic", "anti-recency"];
@@ -2391,102 +1800,6 @@ mod tests {
             }
         }
         let _ = v1_dressing; // used above
-    }
-
-    // ── Decision 0 / Phase 0: narrative shape tests (3 constraint sites) ──────
-
-    /// Concise shape (v2 default path) pins the pre-Phase-0 constraint text at
-    /// all three sites — falsifies any accidental drift of the v2 output shape.
-    #[test]
-    fn narrative_prompts_concise_shape_pins_v2_constraint_at_all_three_sites() {
-        let empty_synth = crate::ttd::artifact::SynthesisArtifact::new("", "", "", "test", "v2");
-        let prompts = [
-            ("draft", render_narrative_draft_v2(&empty_synth, NarrativeShape::Concise)),
-            ("refine", render_narrative_refine_v2("text", "critique", NarrativeShape::Concise, None)),
-            ("merge", render_narrative_final_merge_v2(&["a", "b"], NarrativeShape::Concise)),
-        ];
-        for (site, prompt) in &prompts {
-            assert!(
-                prompt.contains("300-500 word"),
-                "{site}: concise shape must keep the 300-500-word constraint"
-            );
-            assert!(
-                !prompt.contains("No fixed word cap"),
-                "{site}: concise shape must not carry long-form text"
-            );
-            assert!(
-                !prompt.contains("## section headings"),
-                "{site}: concise shape must not invite section headings"
-            );
-        }
-        // The headerless instruction survives verbatim at draft and merge.
-        assert!(prompts[0].1.contains("No headers, no bullet lists — flowing prose only."));
-        assert!(prompts[2].1.contains("No headers, no bullet lists — flowing prose only."));
-    }
-
-    /// SectionedLongForm lifts the constraint at ALL three sites together —
-    /// a single un-lifted site silently re-compresses long-form output
-    /// (kvasir S2b). Falsified if any site still carries "300-500".
-    #[test]
-    fn narrative_prompts_long_form_shape_lifts_constraint_at_all_three_sites() {
-        let empty_synth = crate::ttd::artifact::SynthesisArtifact::new("", "", "", "test", "v2");
-        let prompts = [
-            ("draft", render_narrative_draft_v2(&empty_synth, NarrativeShape::SectionedLongForm)),
-            ("refine", render_narrative_refine_v2("text", "critique", NarrativeShape::SectionedLongForm, None)),
-            ("merge", render_narrative_final_merge_v2(&["a", "b"], NarrativeShape::SectionedLongForm)),
-        ];
-        for (site, prompt) in &prompts {
-            assert!(
-                !prompt.contains("300-500"),
-                "{site}: long-form shape must not carry the 300-500-word constraint"
-            );
-            assert!(
-                prompt.contains("## section headings"),
-                "{site}: long-form shape must invite markdown section headings"
-            );
-            assert!(
-                prompt.contains("No fixed word cap"),
-                "{site}: long-form shape must lift the word cap explicitly"
-            );
-            assert!(
-                prompt.contains("no bullet lists"),
-                "{site}: anti-list degeneration guard must survive the lift"
-            );
-        }
-        // Guards and citation discipline survive the lift (D0-indep content rules).
-        assert!(prompts[0].1.contains("anti-hedge"), "draft guards block must survive");
-        assert!(
-            prompts[2].1.contains("Citation preservation"),
-            "merge citation-preservation block must survive"
-        );
-    }
-
-    /// Phase P / C-N2: the v2 refine prompt embeds fitness feedback only when
-    /// present. `None` (the default refine path) leaves the prompt byte-stable;
-    /// `Some` carries the feedback section verbatim so the rewrite targets the
-    /// low-scoring dimensions.
-    #[test]
-    fn narrative_refine_v2_embeds_fitness_feedback_only_when_some() {
-        let none = render_narrative_refine_v2("draft", "crit", NarrativeShape::Concise, None);
-        assert!(
-            !none.contains("Fitness evaluation feedback"),
-            "None feedback must leave the refine prompt byte-stable"
-        );
-
-        let some = render_narrative_refine_v2(
-            "draft",
-            "crit",
-            NarrativeShape::Concise,
-            Some("## Priority Improvements\n- faithfulness: low"),
-        );
-        assert!(
-            some.contains("## Fitness evaluation feedback"),
-            "Some feedback must embed the feedback section"
-        );
-        assert!(
-            some.contains("faithfulness: low"),
-            "feedback text must appear verbatim in the refine prompt"
-        );
     }
 
     // Test: render_synthesis_draft_graph_v2 contains SUPPORT_LEVELS definitions
@@ -2875,49 +2188,6 @@ mod tests {
         assert!(prompt.contains("thaw rates increasing in Siberia"), "quote must appear when present");
     }
 
-    /// All 5 v2 narrative judge prompts contain the required elements.
-    #[test]
-    fn narrative_judge_prompts_contain_all_required_elements() {
-        let narrative = "The permafrost system is releasing methane at increasing rates \
-                         according to multiple independent lines of work (arxiv:2304.07620, s2:abc123). \
-                         Contested mechanisms remain an active area of research.";
-        for dim in &V2_JUDGE_DIMS {
-            let prompt = render_fitness_judge_v2_narrative(dim, narrative, None);
-            assert!(
-                !prompt.contains("evidence base every assertion must trace to"),
-                "digest lead-in must collapse when None"
-            );
-            let grounded = render_fitness_judge_v2_narrative(
-                dim,
-                narrative,
-                Some("## Corpus digest (full texts — not titles)\n\n### Claims\n\n[C1] (support: established; evidence: strong) Methane release is accelerating.\n"),
-            );
-            assert!(
-                grounded.contains("Methane release is accelerating."),
-                "digest claims must render into the judge prompt for '{}'", dim.name
-            );
-
-            assert!(prompt.contains(dim.name), "narrative judge must contain dim name '{}'", dim.name);
-            assert!(prompt.contains(dim.definition), "narrative judge must contain definition for '{}'", dim.name);
-            assert!(prompt.contains(dim.anchor_1), "narrative judge must contain anchor_1 for '{}'", dim.name);
-            assert!(prompt.contains(dim.anchor_3), "narrative judge must contain anchor_3 for '{}'", dim.name);
-            assert!(prompt.contains(dim.anchor_5), "narrative judge must contain anchor_5 for '{}'", dim.name);
-            assert!(
-                prompt.contains("Score the output on its merits, not on how well it matches your expectations."),
-                "narrative judge for '{}' must contain anti-agreement guard", dim.name
-            );
-            assert!(prompt.contains("Notable"), "narrative judge for '{}' must contain Notable", dim.name);
-            assert!(
-                prompt.contains("fitness_evaluation") && prompt.contains("score"),
-                "narrative judge for '{}' must contain output schema", dim.name
-            );
-            assert!(
-                !prompt.contains("## Upstream context"),
-                "narrative judge for '{}' must not contain '## Upstream context'", dim.name
-            );
-        }
-    }
-
     /// Sample response round-trips through parse_fitness_response for all 5 dims.
     #[test]
     fn v2_judge_schema_round_trips_through_parser() {
@@ -3122,183 +2392,10 @@ Notable: The use of "converging" for the permafrost claim is appropriate given i
         );
     }
 
-    // ── Rubric-encoding Phase 1: plan-aware renderer tests (W-e714abb4) ───────
-
-    /// Minimal plan with one registry term, one thread, two sections.
-    fn fixture_plan() -> ReviewPlan {
-        use crate::ttd::plan::{PlanArchetype, PlantedThread, TermRegistryEntry};
-        ReviewPlan {
-            archetype: PlanArchetype::ThesisAndConvergence,
-            archetype_rationale: "Three independent lines converge on one thesis.".into(),
-            focal_question: "Does permafrost thaw drive accelerating methane release?".into(),
-            scope_exclusions: vec!["wetland methane outside permafrost zones".into()],
-            term_registry: vec![TermRegistryEntry {
-                term: "abrupt thaw".into(),
-                definition: "Thermokarst-mediated rapid ground collapse.".into(),
-                banned_synonyms: vec!["sudden melting".into(), "fast thaw".into()],
-            }],
-            planted_threads: vec![PlantedThread {
-                id: "T1".into(),
-                description: "Measurement-vs-model gap set up early, resolved late.".into(),
-                marker: "the measurement gap".into(),
-                setup_section: "Background".into(),
-                payoff_section: "Convergence".into(),
-            }],
-            sections: vec![
-                PlanSection {
-                    heading: "Background".into(),
-                    purpose: "Establish the thesis and the measurement landscape.".into(),
-                    budget_words: Some(450),
-                    claim_ids: vec!["C1".into(), "C2".into()],
-                },
-                PlanSection {
-                    heading: "Convergence".into(),
-                    purpose: "Cash in the planted threads against the thesis.".into(),
-                    budget_words: Some(600),
-                    claim_ids: vec!["C3".into()],
-                },
-            ],
-        }
-    }
-
-    /// Byte-stability proof obligation: every planned renderer output is
-    /// `base + suffix` — the base prompt is an EXACT PREFIX, and the base
-    /// itself never mentions the plan. Falsifies any edit that mutates the
-    /// shared template instead of composing it.
-    #[test]
-    fn planned_renderers_compose_base_as_exact_prefix() {
-        let plan = fixture_plan();
-        let synth = fixture_synthesis_for_judges();
-        let shape = NarrativeShape::SectionedLongForm;
-
-        let cases = [
-            (
-                "draft",
-                render_narrative_draft_v2(&synth, shape),
-                render_narrative_draft_v2_planned(&synth, shape, &plan),
-            ),
-            (
-                "refine",
-                render_narrative_refine_v2("text", "critique", shape, None),
-                render_narrative_refine_v2_planned("text", "critique", shape, &plan, None),
-            ),
-            (
-                "merge",
-                render_narrative_final_merge_v2(&["a", "b"], shape),
-                render_narrative_final_merge_v2_planned(&["a", "b"], shape, &plan),
-            ),
-        ];
-        for (site, base, planned) in &cases {
-            assert!(
-                planned.starts_with(base.as_str()),
-                "{site}: planned prompt must compose the base prompt as an exact prefix"
-            );
-            assert!(
-                !base.contains("Winning plan"),
-                "{site}: base prompt must never mention the plan (byte-stability)"
-            );
-            assert!(
-                planned.contains("Winning plan"),
-                "{site}: planned prompt must carry the plan block"
-            );
-        }
-    }
-
-    /// The four enforceable merge rules are all present, each with its
-    /// enforcement mechanics: anti-hedge verdict fusion via strongest support
-    /// span, term-registry conformance with the registry's banned synonyms,
-    /// the banned-phrase list, and [Cx] citation preservation.
-    #[test]
-    fn merge_rules_block_carries_four_enforceable_rules() {
-        let plan = fixture_plan();
-        let rules = render_merge_rules_block(&plan);
-
-        // Rule 1 — never average opposing verdicts into hedge.
-        assert!(rules.contains("never average into a hedge"));
-        assert!(rules.contains("strongest support span"));
-        assert!(rules.contains("attributed dissent"));
-        // Rule 2 — term registry with banned synonyms from THIS plan.
-        assert!(rules.contains("Term-registry conformance"));
-        assert!(rules.contains("\"abrupt thaw\""));
-        assert!(rules.contains("sudden melting"));
-        // Rule 3 — banned phrases from the shared const.
-        for phrase in BANNED_PHRASES {
-            assert!(rules.contains(phrase), "merge rules must list banned phrase '{phrase}'");
-        }
-        // Rule 4 — citation preservation.
-        assert!(rules.contains("Citation preservation"));
-        assert!(rules.contains("[Cx]"));
-        // Mechanical enforcement is declared, not implied.
-        assert!(rules.contains("mechanically scanned"));
-    }
-
-    /// `BANNED_PHRASES` (the post-merge scan referent) must stay in sync with
-    /// the literal banned-phrase list inside the byte-stable base merge
-    /// prompt — the scan must never check a phrase the prompt didn't ban.
-    #[test]
-    fn banned_phrases_const_in_sync_with_base_merge_prompt() {
-        let base = render_narrative_final_merge_v2(&["a"], NarrativeShape::Concise);
-        for phrase in BANNED_PHRASES {
-            assert!(
-                base.contains(&format!("\"{phrase}\"")),
-                "base merge prompt must ban '{phrase}' (BANNED_PHRASES drifted from the template)"
-            );
-        }
-    }
-
-    /// C-N3: the section-merge prompt enumerates its context contents, carries
-    /// the previous section's tail, rank-annotates every candidate, and states
-    /// the vetoed-trajectory fan-in policy.
-    #[test]
-    fn section_merge_prompt_enumerates_context_and_states_fanin_policy() {
-        let plan = fixture_plan();
-        let section = &plan.sections[0];
-        let prompt = render_section_merge_v3(
-            &plan,
-            section,
-            &[(1, "Rank-one section body."), (3, "Rank-three section body.")],
-            Some("The previous section closed on the measurement gap."),
-        );
-
-        // Condition 1 — enumerated context contents.
-        assert!(prompt.contains("Your context contains, in order, and nothing else:"));
-        assert!(prompt.contains("1. The winning plan header"));
-        assert!(prompt.contains("5. The merge rules."));
-        // Condition 2 — sequential merge with previous tail.
-        assert!(prompt.contains("The previous section closed on the measurement gap."));
-        assert!(prompt.contains("do NOT repeat it"));
-        // Condition 3 — vetoed-trajectory policy stated at fan-in.
-        assert!(prompt.contains("Vetoed-trajectory policy"));
-        assert!(prompt.contains("failed validity"));
-        assert!(prompt.contains("Anchor this section's STRUCTURE on the rank-1 candidate"));
-        // Rank annotations on every candidate.
-        assert!(prompt.contains("whole-document fitness rank 1"));
-        assert!(prompt.contains("whole-document fitness rank 3"));
-        assert!(prompt.contains("Rank-one section body."));
-        assert!(prompt.contains("Rank-three section body."));
-        // The section's plan entry, fully rendered.
-        assert!(prompt.contains("**Heading**: Background"));
-        assert!(prompt.contains("**Word budget**: 450 words"));
-        assert!(prompt.contains("**Assigned claim IDs**: C1, C2"));
-        // Exact heading instruction + merge rules embedded.
-        assert!(prompt.contains("`## Background` exactly"));
-        assert!(prompt.contains("never average into a hedge"));
-    }
-
-    /// First section: no previous tail — the prompt says so instead of
-    /// rendering an empty block.
-    #[test]
-    fn section_merge_first_section_declares_no_prior_text() {
-        let plan = fixture_plan();
-        let prompt = render_section_merge_v3(&plan, &plan.sections[0], &[(1, "body")], None);
-        assert!(prompt.contains("This is the first section — no prior text."));
-    }
-
     /// The writer sees which paper says what, when a finding has more than one.
     #[test]
-    fn the_draft_prompt_lists_the_papers_of_a_shared_finding() {
-        let mut synthesis = crate::ttd::artifact::SynthesisArtifact::new("", "", "", "test", "v3");
-        synthesis.claims = serde_yaml::from_str(
+    fn a_shared_finding_lists_its_papers() {
+        let claims: Vec<Claim> = serde_yaml::from_str(
             "- text: Alone
   sources: [p1]
   quotes: [{source: p1, text: seen by nobody, status: verified}]
@@ -3312,75 +2409,12 @@ Notable: The use of "converging" for the permafrost claim is appropriate given i
 ",
         )
         .unwrap();
-        for shape in [NarrativeShape::Concise, NarrativeShape::SectionedLongForm] {
-            let prompt = render_narrative_draft_v2(&synthesis, shape);
-            assert!(
-                prompt.contains(
-                    "[C1] (unknown) Alone\n[C2] (converging) Shared\n  - [C2a]: no quote at hand\n  \
-                     - [C2b]: \"it halves the cost\" / \"and the time\"\n  - [C2c]: no quote at hand\n\n"
-                ),
-                "{prompt}"
-            );
-        }
-    }
-
-    /// Every prompt that writes or rewrites the prose says how to cite one paper.
-    #[test]
-    fn every_prose_prompt_says_which_paper_to_cite() {
-        let plan = fixture_plan();
-        let synthesis = crate::ttd::artifact::SynthesisArtifact::new("", "", "", "test", "v2");
-        for shape in [NarrativeShape::Concise, NarrativeShape::SectionedLongForm] {
-            let draft = render_narrative_draft_v2(&synthesis, shape);
-            assert!(draft.contains("Cite only the papers that show what your sentence says"));
-            for (site, prompt) in [
-                ("refine", render_narrative_refine_v2("text", "critique", shape, None)),
-                ("merge", render_narrative_final_merge_v2(&["a", "b"], shape)),
-                ("section merge", render_section_merge_v3(&plan, &plan.sections[0], &[(1, "body")], None)),
-            ] {
-                assert_eq!(prompt.matches("Do not drop the letter").count(), 1, "{shape:?} {site}");
-                assert!(
-                    !prompt.contains("ANY candidate") && !prompt.contains("in ANY"),
-                    "{shape:?} {site}: asking for the markers of every draft brings back the extra papers"
-                );
-            }
-        }
-    }
-
-    /// Every prompt that writes or rewrites the prose limits what it may call
-    /// missing. The writer sees claims and the merges see drafts, never papers.
-    #[test]
-    fn every_prose_prompt_limits_what_it_may_call_missing() {
-        let plan = fixture_plan();
-        let synthesis = crate::ttd::artifact::SynthesisArtifact::new("", "", "", "test", "v2");
-        for shape in [NarrativeShape::Concise, NarrativeShape::SectionedLongForm] {
-            let draft = render_narrative_draft_v2(&synthesis, shape);
-            assert!(draft.contains("You see claims, not papers."), "{shape:?} draft");
-            assert!(
-                draft.contains("does not say that the study had no other"),
-                "{shape:?}: one named baseline must not become a missing one"
-            );
-            // The rule points at what stands above it.
-            assert!(
-                draft.find("## Uncertainties") < draft.find("## What you may say is missing"),
-                "{shape:?}: the rule must follow the uncertainties"
-            );
-
-            let rewrites = [
-                ("refine", render_narrative_refine_v2("text", "critique", shape, None)),
-                ("merge", render_narrative_final_merge_v2(&["a", "b"], shape)),
-                ("section merge", render_section_merge_v3(&plan, &plan.sections[0], &[(1, "body")], None)),
-            ];
-            for (site, prompt) in &rewrites {
-                assert!(
-                    prompt.contains("no more widely than the draft puts it"),
-                    "{shape:?} {site}: a limit must not grow when it is rewritten"
-                );
-                assert_eq!(
-                    prompt.matches("## What you may say is missing").count(),
-                    1,
-                    "{shape:?} {site}: the rule stands once"
-                );
-            }
-        }
+        let shown: Vec<String> =
+            claims.iter().enumerate().map(|(i, c)| render_claim_with_papers(i + 1, c)).collect();
+        assert_eq!(
+            shown.join("\n"),
+            "[C1] (unknown) Alone\n[C2] (converging) Shared\n  - [C2a]: no quote at hand\n  \
+             - [C2b]: \"it halves the cost\" / \"and the time\"\n  - [C2c]: no quote at hand"
+        );
     }
 }

@@ -46,7 +46,9 @@ use crate::executor::AgentExecutor;
 use crate::ttd::artifact::{Claim, ClaimQuote, MinorityReport, SynthesisArtifact};
 use crate::ttd::config::DegradationSink;
 use crate::ttd::mod_types::TtdError;
-use crate::ttd::stages::synthesis::{parse_revision_xml, parse_synthesis_reply, RevisionReply};
+use crate::ttd::stages::synthesis::{
+    parse_revision_xml, parse_synthesis_reply, split_sections, RevisionReply,
+};
 use crate::ttd::term_sheet::{is_valid_source_id, PromptProfile};
 
 // ── Public entry point ────────────────────────────────────────────────────────
@@ -1263,7 +1265,7 @@ fn uncovered_paper_texts(
     let mut out = String::new();
     for paper in panel.iter().filter(|p| missing_expert_ids.iter().any(|id| id == p.expert_id.as_str())) {
         let id = paper.expert_id.as_str();
-        let sections = crate::ttd::plan::split_sections(&paper.prose);
+        let sections = split_sections(&paper.prose);
         let paper_abstract = sections
             .iter()
             .find(|(heading, body)| heading.eq_ignore_ascii_case("abstract") && !body.trim().is_empty());

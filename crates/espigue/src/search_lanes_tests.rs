@@ -841,7 +841,7 @@ impl AgentExecutor for WholeRun {
                  <text>Bees dance to tell others where food is.</text>\
                  <sources><source id=\"arxiv:2401.00001\"/></sources></claim></claims></synthesis>"
             }
-            t if t.starts_with("narrative") => "Bees dance [C1].",
+            "write_review" => "Bees dance [C1].",
             _ => "<fitness_evaluation><score>4</score></fitness_evaluation>",
         }
         .to_string())
@@ -1028,7 +1028,7 @@ async fn a_killed_run_ends_with_the_counts_of_an_unbroken_one() {
         Some("gap_identify"),
         Some("synthesis_draft"),
         Some("synthesis_gap_identify"),
-        Some("narrative_draft"),
+        Some("write_review"),
         Some("the end"),
     ] {
         let mut r = rig(20).await;
